@@ -1,5 +1,7 @@
 {
   "projects": {
     "default": "sistec-gatepass-9481"
-  }
+  },
+  "targets": {},
+  "etags": {}
 }

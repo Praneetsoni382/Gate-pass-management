@@ -34,3 +34,4 @@ if (import.meta.env.VITE_USE_FIREBASE_EMULATORS === 'true') {
     console.warn('[Firebase] Emulator connection warning:', err);
   }
 }
+

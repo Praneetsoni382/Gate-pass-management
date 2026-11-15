@@ -24,3 +24,4 @@ export const ping = functions.https.onCall(async (data, context) => {
     institution: 'Sagar Institute of Science and Technology (SISTec), Bhopal'
   };
 });
+

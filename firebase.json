@@ -1,5 +1,7 @@
 {
   "firestore": {
+    "database": "(default)",
+    "location": "asia-south1",
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
@@ -7,6 +9,7 @@
     "rules": "storage.rules"
   },
   "hosting": {
+    "site": "sistec-gatepass-9481",
     "public": "dist",
     "ignore": [
       "firebase.json",
@@ -38,5 +41,10 @@
       "port": 4000
     },
     "singleProjectMode": true
+  },
+  "auth": {
+    "providers": {
+      "emailPassword": true
+    }
   }
 }

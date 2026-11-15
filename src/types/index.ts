@@ -162,3 +162,4 @@ export const changePasswordSchema = z.object({
   message: "Passwords do not match",
   path: ["confirmPassword"],
 });
+

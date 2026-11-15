@@ -56,3 +56,4 @@ export function generateTemporaryPassword(): string {
   // Shuffle characters
   return pwd.split('').sort(() => 0.5 - Math.random()).join('');
 }
+
