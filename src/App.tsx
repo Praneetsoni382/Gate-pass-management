@@ -1,18 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { 
   ShieldCheck, 
   Clock, 
   CheckCircle2, 
   Calendar, 
-  GraduationCap, 
   Users, 
-  FileText, 
   Check, 
   AlertCircle,
-  PlusCircle,
-  Eye,
-  LogOut,
-  Sparkles
+  PlusCircle
 } from 'lucide-react';
 import { formatIST, formatTimeOnlyIST, formatCountdown, getRemainingSeconds } from './utils/date';
 import { GatePassRequest, UserRole } from './types';
@@ -348,3 +343,4 @@ export default function App() {
     </div>
   );
 }
+
