@@ -1,26 +1,31 @@
 import { useState, useEffect } from 'react';
-import { 
-  Clock, 
-  CheckCircle2, 
-  Users, 
+import {
+  Clock,
+  CheckCircle2,
   PlusCircle,
   FileSpreadsheet,
   Layers,
   Search,
   Filter,
   User,
-  Smartphone,
-  Laptop,
+  LogOut,
   GraduationCap,
-  AlertTriangle
+  AlertTriangle,
 } from 'lucide-react';
 import { formatIST, getRemainingSeconds } from './utils/date';
-import { GatePassRequest, UserRole, UserAccount, AcademicBatch, TGProfile, AuditEvent } from './types';
+import {
+  GatePassRequest,
+  UserAccount,
+  AcademicBatch,
+  TGProfile,
+  AuditEvent,
+} from './types';
 import { authService } from './services/authService';
 import { passService } from './services/passService';
 import { batchService } from './services/batchService';
 import { auditService } from './services/auditService';
 
+import { LoginPage } from './pages/LoginPage';
 import { DigitalGatePassView } from './components/pass/DigitalGatePassView';
 import { CreateRequestModal } from './components/student/CreateRequestModal';
 import { ExcelImportModal } from './components/hod/ExcelImportModal';
@@ -29,70 +34,40 @@ import { AuditLogsView } from './components/hod/AuditLogsView';
 import { ProfileSetupModal } from './components/auth/ProfileSetupModal';
 
 export default function App() {
-  const [currentRole, setCurrentRole] = useState<UserRole>('STUDENT');
-  const [currentUser, setCurrentUser] = useState<UserAccount>(() => authService.getCurrentUser() || authService.getAllUsers()[2]);
-  
-  // Data State
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() =>
+    authService.getCurrentUser()
+  );
+
+  // Data state
   const [requests, setRequests] = useState<GatePassRequest[]>(() => passService.getRequests());
-  const [batches, setBatches] = useState<AcademicBatch[]>(() => batchService.getBatches());
-  const [tgs, setTgs] = useState<TGProfile[]>(() => authService.getAllTGs());
+  const [batches, setBatches]   = useState<AcademicBatch[]>(() => batchService.getBatches());
+  const [tgs, setTgs]           = useState<TGProfile[]>(() => authService.getAllTGs());
   const [auditLogs, setAuditLogs] = useState<AuditEvent[]>(() => auditService.getAuditLogs());
   const [currentTime, setCurrentTime] = useState<string>(formatIST(Date.now()));
 
-  // Modals
-  const [isCreateOpen, setIsCreateOpen] = useState(false);
-  const [isImportOpen, setIsImportOpen] = useState(false);
-  const [isBatchOpen, setIsBatchOpen] = useState(false);
+  // Modal visibility
+  const [isCreateOpen, setIsCreateOpen]   = useState(false);
+  const [isImportOpen, setIsImportOpen]   = useState(false);
+  const [isBatchOpen, setIsBatchOpen]     = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
 
-  // HOD View Filters
+  // HOD tabs / filters
   const [hodTab, setHodTab] = useState<'QUEUE' | 'ALL_REQUESTS' | 'AUDIT' | 'SETTINGS'>('QUEUE');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
 
-  // TG Tab
+  // TG / Student tabs
   const [tgTab, setTgTab] = useState<'PENDING' | 'HISTORY' | 'STUDENTS'>('PENDING');
-
-  // Student Tab
   const [studentTab, setStudentTab] = useState<'ACTIVE_PASS' | 'MY_REQUESTS' | 'PROFILE'>('ACTIVE_PASS');
 
-  // Active pass for the current student
-  const studentProfile = authService.getStudentProfile(currentUser.uid) || {
-    uid: currentUser.uid,
-    loginId: currentUser.loginId,
-    fullName: currentUser.displayName,
-    contactNumber: '9876543210',
-    branch: 'Artificial Intelligence & Data Science',
-    batchId: 'batch_2025_29',
-    batchName: '2025 – 29',
-    assignedTgUid: 'tg_1',
-    assignedTgName: 'Prof. Rajesh Sharma',
-    parentContact: '9876543210',
-    photoUrl: '/assets/gatepass-reference.jpg',
-    photoPath: 'students/student_1/profile_photo.jpg',
-    recoveryEmail: 'student.personal@example.com',
-    recoveryEmailVerified: true,
-    profileCompletedAt: Date.now(),
-    createdAt: Date.now()
-  };
-
-  const studentRequests = requests.filter(r => r.studentUid === currentUser.uid);
-  const activeStudentPass = studentRequests.find(r => r.status === 'APPROVED_ACTIVE' && (!r.expiresAt || getRemainingSeconds(r.expiresAt) > 0));
-  const latestStudentRequest = studentRequests[0];
-
-  // Refresh clock every second
+  // ── Realtime clocks & auto-expiry ─────────────────────────────────────────
   useEffect(() => {
-    const timer = setInterval(() => {
-      setCurrentTime(formatIST(Date.now()));
-    }, 1000);
+    const timer = setInterval(() => setCurrentTime(formatIST(Date.now())), 1000);
     return () => clearInterval(timer);
   }, []);
 
-  // Periodic pass state checker (for 30-min auto-expiry)
   useEffect(() => {
-    const interval = setInterval(() => {
-      setRequests(passService.getRequests());
-    }, 2000);
+    const interval = setInterval(() => setRequests(passService.getRequests()), 2000);
     return () => clearInterval(interval);
   }, []);
 
@@ -103,22 +78,26 @@ export default function App() {
     setAuditLogs(auditService.getAuditLogs());
   };
 
-  // Switch Role
-  const handleRoleSwitch = (role: UserRole) => {
-    setCurrentRole(role);
-    const allUsers = authService.getAllUsers();
-    const userForRole = allUsers.find(u => u.role === role) || currentUser;
-    setCurrentUser(userForRole);
-    authService.setCurrentUser(userForRole);
+  // ── Auth handlers ────────────────────────────────────────────────────────
+  const handleLoginSuccess = (user: UserAccount) => {
+    setCurrentUser(user);
+    refreshData();
   };
 
-  // TG Actions
+  const handleLogout = () => {
+    authService.logout();
+    setCurrentUser(null);
+  };
+
+  // ── TG / HOD actions ─────────────────────────────────────────────────────
   const handleTgApprove = (reqId: string) => {
+    if (!currentUser) return;
     passService.tgApprove(reqId, currentUser.uid, currentUser.displayName);
     refreshData();
   };
 
   const handleTgReject = (reqId: string) => {
+    if (!currentUser) return;
     const reason = prompt('Please enter the reason for rejection:', 'Not permitted during instructional hours');
     if (reason !== null) {
       passService.tgReject(reqId, currentUser.uid, currentUser.displayName, reason);
@@ -126,13 +105,14 @@ export default function App() {
     }
   };
 
-  // HOD Actions
   const handleHodApprove = (reqId: string) => {
+    if (!currentUser) return;
     passService.hodApprove(reqId, currentUser.uid, currentUser.displayName);
     refreshData();
   };
 
   const handleHodReject = (reqId: string) => {
+    if (!currentUser) return;
     const reason = prompt('Please enter the reason for rejection:', 'Departmental absence policy');
     if (reason !== null) {
       passService.hodReject(reqId, currentUser.uid, currentUser.displayName, reason);
@@ -140,24 +120,58 @@ export default function App() {
     }
   };
 
-  // KPI calculations for HOD
-  const totalStudents = authService.getAllUsers().filter(u => u.role === 'STUDENT').length;
-  const totalTGs = tgs.length;
-  const pendingTgCount = requests.filter(r => r.status === 'PENDING_TG').length;
-  const pendingHodCount = requests.filter(r => r.status === 'PENDING_HOD').length;
-  const approvedTodayCount = requests.filter(r => r.status === 'APPROVED_ACTIVE' || (r.hodDecision === 'APPROVED')).length;
-  const rejectedCount = requests.filter(r => r.status === 'REJECTED_TG' || r.status === 'REJECTED_HOD').length;
+  // ── Routing ───────────────────────────────────────────────────────────────
+  if (!currentUser) {
+    return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+  }
 
+  // Student profile (with safe fallback)
+  const studentProfile = authService.getStudentProfile(currentUser.uid) || {
+    uid: currentUser.uid,
+    loginId: currentUser.loginId,
+    fullName: currentUser.displayName,
+    contactNumber: '—',
+    branch: 'Artificial Intelligence & Data Science',
+    batchId: 'batch_2025_29',
+    batchName: '2025 – 29',
+    assignedTgUid: 'tg_1',
+    assignedTgName: 'Prof. Rajesh Sharma',
+    parentContact: '—',
+    photoUrl: '/assets/gatepass-reference.jpg',
+    photoPath: '',
+    recoveryEmail: '',
+    recoveryEmailVerified: false,
+    profileCompletedAt: Date.now(),
+    createdAt: Date.now(),
+  };
+
+  const studentRequests    = requests.filter((r) => r.studentUid === currentUser.uid);
+  const activeStudentPass  = studentRequests.find(
+    (r) => r.status === 'APPROVED_ACTIVE' && (!r.expiresAt || getRemainingSeconds(r.expiresAt) > 0)
+  );
+  const latestStudentRequest = studentRequests[0];
+
+  // HOD KPIs
+  const totalStudents     = authService.getAllUsers().filter((u) => u.role === 'STUDENT').length;
+  const totalTGs          = tgs.length;
+  const pendingTgCount    = requests.filter((r) => r.status === 'PENDING_TG').length;
+  const pendingHodCount   = requests.filter((r) => r.status === 'PENDING_HOD').length;
+  const approvedTodayCount = requests.filter((r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED').length;
+  const rejectedCount     = requests.filter((r) => r.status === 'REJECTED_TG' || r.status === 'REJECTED_HOD').length;
+
+  // ── Shared App Shell ─────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
-      {/* Top Main Navigation Header */}
+
+      {/* ── Top Navigation Header ── */}
       <header className="bg-slate-900 text-white border-b border-slate-800 shadow-md sticky top-0 z-40">
         <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          {/* Logo & College Details */}
+
+          {/* Logo & College */}
           <div className="flex items-center space-x-3">
-            <img 
-              src="/assets/sistec-logo.png" 
-              alt="SISTec Logo" 
+            <img
+              src="/assets/sistec-logo.png"
+              alt="SISTec Logo"
               className="h-10 w-auto bg-white p-0.5 rounded shadow"
               onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }}
             />
@@ -166,32 +180,13 @@ export default function App() {
                 <span>SISTec</span>
                 <span className="text-yellow-400 font-semibold text-xs sm:text-sm">Digital Gate Pass</span>
               </div>
-              <p className="text-[11px] text-slate-300 hidden sm:block">Sagar Institute of Science & Technology, Bhopal</p>
+              <p className="text-[11px] text-slate-300 hidden sm:block">
+                Sagar Institute of Science &amp; Technology, Bhopal
+              </p>
             </div>
           </div>
 
-          {/* Role Switcher (Simulating Authenticated Role Views) */}
-          <div className="flex items-center gap-1.5 bg-slate-800 p-1 rounded-xl border border-slate-700">
-            <span className="text-[11px] text-slate-400 px-2 font-medium hidden sm:inline">Role View:</span>
-            {(['STUDENT', 'TG', 'HOD'] as UserRole[]).map(role => (
-              <button
-                key={role}
-                onClick={() => handleRoleSwitch(role)}
-                className={`text-xs px-3 py-1 rounded-lg font-bold transition-all flex items-center gap-1.5 ${
-                  currentRole === role
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-700'
-                }`}
-              >
-                {role === 'STUDENT' && <Smartphone className="w-3.5 h-3.5" />}
-                {role === 'TG' && <Users className="w-3.5 h-3.5" />}
-                {role === 'HOD' && <Laptop className="w-3.5 h-3.5" />}
-                <span>{role}</span>
-              </button>
-            ))}
-          </div>
-
-          {/* Current IST Timestamp & User Pill */}
+          {/* IST clock + user pill + logout */}
           <div className="flex items-center gap-3">
             <div className="hidden lg:flex items-center text-xs text-slate-300 bg-slate-800/80 px-3 py-1.5 rounded-lg border border-slate-700">
               <Clock className="w-3.5 h-3.5 mr-1.5 text-yellow-400" />
@@ -201,20 +196,36 @@ export default function App() {
             <div className="flex items-center gap-2 bg-slate-800 px-3 py-1 rounded-xl border border-slate-700 text-xs">
               <User className="w-3.5 h-3.5 text-slate-300" />
               <span className="font-medium text-slate-200">{currentUser.displayName}</span>
+              <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+                currentUser.role === 'HOD'     ? 'bg-purple-600 text-white' :
+                currentUser.role === 'TG'      ? 'bg-blue-600 text-white'   :
+                                                  'bg-emerald-600 text-white'
+              }`}>
+                {currentUser.role}
+              </span>
             </div>
+
+            <button
+              onClick={handleLogout}
+              title="Sign out"
+              className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-rose-400 transition-colors px-2 py-1.5 rounded-lg hover:bg-slate-800"
+            >
+              <LogOut className="w-4 h-4" />
+              <span className="hidden sm:inline">Sign out</span>
+            </button>
           </div>
         </div>
       </header>
 
-      {/* Main Container */}
+      {/* ── Main Content ── */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 sm:pb-8">
-        
-        {/* ========================================================= */}
-        {/* STUDENT PORTAL (MOBILE-FIRST)                             */}
-        {/* ========================================================= */}
-        {currentRole === 'STUDENT' && (
+
+        {/* =========================================================
+            STUDENT PORTAL (MOBILE-FIRST)
+        ========================================================= */}
+        {currentUser.role === 'STUDENT' && (
           <div className="max-w-xl mx-auto space-y-5">
-            {/* Student Profile Overview Card */}
+            {/* Profile Card */}
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="w-12 h-14 bg-slate-100 rounded-lg border border-slate-300 overflow-hidden flex-shrink-0">
@@ -226,7 +237,6 @@ export default function App() {
                   <p className="text-[11px] text-blue-700 font-medium mt-0.5">TG: {studentProfile.assignedTgName}</p>
                 </div>
               </div>
-
               <button
                 onClick={() => setIsProfileModalOpen(true)}
                 className="text-xs text-slate-500 hover:text-blue-600 font-semibold px-2 py-1 rounded-lg border border-slate-200"
@@ -235,7 +245,7 @@ export default function App() {
               </button>
             </div>
 
-            {/* Navigation Tabs for Student */}
+            {/* Nav Tabs */}
             <div className="flex bg-slate-200/80 p-1 rounded-xl text-xs font-bold text-slate-600">
               <button
                 onClick={() => setStudentTab('ACTIVE_PASS')}
@@ -251,11 +261,11 @@ export default function App() {
                   studentTab === 'MY_REQUESTS' ? 'bg-white text-blue-700 shadow-sm' : 'hover:text-slate-900'
                 }`}
               >
-                Requests & Timeline ({studentRequests.length})
+                Requests &amp; Timeline ({studentRequests.length})
               </button>
             </div>
 
-            {/* TAB: ACTIVE PASS VIEW */}
+            {/* ACTIVE PASS TAB */}
             {studentTab === 'ACTIVE_PASS' && (
               <div className="space-y-4">
                 {activeStudentPass ? (
@@ -271,12 +281,14 @@ export default function App() {
                         You do not currently hold an approved active gate pass. Submit a request to your Teacher Guardian to obtain digital authorization.
                       </p>
                     </div>
-
-                    {/* Pending Request Notification if one is in flight */}
-                    {latestStudentRequest && (latestStudentRequest.status === 'PENDING_TG' || latestStudentRequest.status === 'PENDING_HOD') ? (
+                    {latestStudentRequest &&
+                      (latestStudentRequest.status === 'PENDING_TG' || latestStudentRequest.status === 'PENDING_HOD') ? (
                       <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs flex items-center justify-center gap-2">
                         <AlertTriangle className="w-4 h-4 text-amber-600" />
-                        <span>Request <strong>{latestStudentRequest.gatePassNo}</strong> is currently {latestStudentRequest.status.replace('_', ' ')}.</span>
+                        <span>
+                          Request <strong>{latestStudentRequest.gatePassNo}</strong> is currently{' '}
+                          {latestStudentRequest.status.replace('_', ' ')}.
+                        </span>
                       </div>
                     ) : (
                       <button
@@ -292,7 +304,7 @@ export default function App() {
               </div>
             )}
 
-            {/* TAB: REQUESTS & TIMELINE */}
+            {/* MY REQUESTS TAB */}
             {studentTab === 'MY_REQUESTS' && (
               <div className="space-y-3">
                 <div className="flex justify-between items-center px-1">
@@ -320,23 +332,19 @@ export default function App() {
                         </div>
                         <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
                           req.status === 'APPROVED_ACTIVE' ? 'bg-emerald-100 text-emerald-800' :
-                          req.status === 'PENDING_TG' ? 'bg-amber-100 text-amber-800' :
-                          req.status === 'PENDING_HOD' ? 'bg-blue-100 text-blue-800' :
-                          req.status === 'EXPIRED' ? 'bg-slate-200 text-slate-700' :
+                          req.status === 'PENDING_TG'      ? 'bg-amber-100 text-amber-800' :
+                          req.status === 'PENDING_HOD'     ? 'bg-blue-100 text-blue-800' :
+                          req.status === 'EXPIRED'          ? 'bg-slate-200 text-slate-700' :
                           'bg-rose-100 text-rose-800'
                         }`}>
                           {req.status.replace('_', ' ')}
                         </span>
                       </div>
-
-                      {/* Timeline row */}
                       <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
                         <span>Submitted: {formatIST(req.createdAt)}</span>
                         {req.tgDecidedAt && <span>TG Decision: {formatIST(req.tgDecidedAt)}</span>}
                         {req.hodDecidedAt && <span>HOD Decision: {formatIST(req.hodDecidedAt)}</span>}
                       </div>
-
-                      {/* Rejection notice */}
                       {(req.status === 'REJECTED_TG' || req.status === 'REJECTED_HOD') && (
                         <div className="p-2 bg-rose-50 text-rose-700 text-xs rounded-lg mt-1">
                           Rejection Reason: {req.tgRejectionReason || req.hodRejectionReason || 'Declined'}
@@ -350,10 +358,10 @@ export default function App() {
           </div>
         )}
 
-        {/* ========================================================= */}
-        {/* TEACHER GUARDIAN PORTAL (MOBILE-FIRST)                    */}
-        {/* ========================================================= */}
-        {currentRole === 'TG' && (
+        {/* =========================================================
+            TEACHER GUARDIAN PORTAL (MOBILE-FIRST)
+        ========================================================= */}
+        {currentUser.role === 'TG' && (
           <div className="max-w-xl mx-auto space-y-5">
             {/* TG Profile Card */}
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
@@ -369,7 +377,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* TG Navigation Tabs */}
+            {/* TG Nav Tabs */}
             <div className="flex bg-slate-200/80 p-1 rounded-xl text-xs font-bold text-slate-600">
               <button
                 onClick={() => setTgTab('PENDING')}
@@ -377,7 +385,7 @@ export default function App() {
                   tgTab === 'PENDING' ? 'bg-white text-blue-700 shadow-sm' : 'hover:text-slate-900'
                 }`}
               >
-                Pending Verification ({requests.filter(r => r.status === 'PENDING_TG').length})
+                Pending Verification ({requests.filter((r) => r.status === 'PENDING_TG').length})
               </button>
               <button
                 onClick={() => setTgTab('HISTORY')}
@@ -389,10 +397,10 @@ export default function App() {
               </button>
             </div>
 
-            {/* Pending Requests Queue */}
+            {/* PENDING queue */}
             {tgTab === 'PENDING' && (
               <div className="space-y-4">
-                {requests.filter(r => r.status === 'PENDING_TG').length === 0 ? (
+                {requests.filter((r) => r.status === 'PENDING_TG').length === 0 ? (
                   <div className="bg-white rounded-2xl p-8 border border-slate-200 text-center text-xs text-slate-400 space-y-2">
                     <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
                     <p className="font-semibold text-slate-700">All pending requests are resolved!</p>
@@ -400,14 +408,13 @@ export default function App() {
                   </div>
                 ) : (
                   requests
-                    .filter(r => r.status === 'PENDING_TG')
+                    .filter((r) => r.status === 'PENDING_TG')
                     .map((req) => (
                       <div key={req.id} className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-4">
                         <div className="flex items-start gap-4">
                           <div className="w-16 h-20 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0">
                             <img src={req.photoUrl} alt="Student" className="w-full h-full object-cover" />
                           </div>
-
                           <div className="flex-1 text-xs space-y-1">
                             <div className="flex justify-between items-start">
                               <h4 className="font-bold text-slate-900 text-sm">{req.studentName}</h4>
@@ -419,23 +426,19 @@ export default function App() {
                               <span className="text-slate-400">Reason: </span>
                               <strong className="text-indigo-900">{req.reason}</strong>
                             </div>
-                            <div className="text-[10px] text-slate-400 pt-1">
-                              Submitted: {formatIST(req.createdAt)}
-                            </div>
+                            <div className="text-[10px] text-slate-400 pt-1">Submitted: {formatIST(req.createdAt)}</div>
                           </div>
                         </div>
-
-                        {/* Actions */}
                         <div className="pt-2 border-t border-slate-100 grid grid-cols-2 gap-3">
                           <button
                             onClick={() => handleTgReject(req.id)}
-                            className="py-2.5 px-3 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-bold transition-all text-center"
+                            className="py-2.5 px-3 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-bold transition-all"
                           >
                             Reject Request
                           </button>
                           <button
                             onClick={() => handleTgApprove(req.id)}
-                            className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all text-center"
+                            className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all"
                           >
                             Approve to HOD
                           </button>
@@ -446,15 +449,15 @@ export default function App() {
               </div>
             )}
 
-            {/* Decision History */}
+            {/* HISTORY */}
             {tgTab === 'HISTORY' && (
               <div className="space-y-3">
-                {requests.filter(r => r.tgDecidedAt).length === 0 ? (
+                {requests.filter((r) => r.tgDecidedAt).length === 0 ? (
                   <div className="p-6 bg-white rounded-2xl border border-slate-200 text-center text-xs text-slate-400">
                     No past decisions recorded yet.
                   </div>
                 ) : (
-                  requests.filter(r => r.tgDecidedAt).map(req => (
+                  requests.filter((r) => r.tgDecidedAt).map((req) => (
                     <div key={req.id} className="bg-white p-4 rounded-xl border border-slate-200 text-xs space-y-1">
                       <div className="flex justify-between">
                         <span className="font-bold text-slate-800">{req.studentName} ({req.gatePassNo})</span>
@@ -474,72 +477,45 @@ export default function App() {
           </div>
         )}
 
-        {/* ========================================================= */}
-        {/* HEAD OF DEPARTMENT (HOD) PORTAL (DESKTOP-FIRST 1440px)    */}
-        {/* ========================================================= */}
-        {currentRole === 'HOD' && (
+        {/* =========================================================
+            HOD PORTAL (DESKTOP-FIRST 1440px)
+        ========================================================= */}
+        {currentUser.role === 'HOD' && (
           <div className="space-y-6">
-            {/* HOD Top KPI Cards Row */}
+            {/* KPI Cards */}
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-                <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">Students</span>
-                <span className="text-2xl font-black text-slate-900 mt-1 block">{totalStudents}</span>
-                <span className="text-[10px] text-slate-500">Enrolled roster</span>
-              </div>
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-                <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">TGs</span>
-                <span className="text-2xl font-black text-slate-900 mt-1 block">{totalTGs}</span>
-                <span className="text-[10px] text-slate-500">Guardians active</span>
-              </div>
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-                <span className="text-[11px] font-bold text-amber-600 uppercase tracking-wider block">Pending TG</span>
-                <span className="text-2xl font-black text-amber-600 mt-1 block">{pendingTgCount}</span>
-                <span className="text-[10px] text-slate-500">With Guardians</span>
-              </div>
-              <div className="bg-white p-4 rounded-2xl border border-blue-200 bg-blue-50/40 shadow-sm">
-                <span className="text-[11px] font-bold text-blue-700 uppercase tracking-wider block">HOD Queue</span>
-                <span className="text-2xl font-black text-blue-700 mt-1 block">{pendingHodCount}</span>
-                <span className="text-[10px] text-blue-600 font-semibold">Requires Final Action</span>
-              </div>
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-                <span className="text-[11px] font-bold text-emerald-600 uppercase tracking-wider block">Approved</span>
-                <span className="text-2xl font-black text-emerald-600 mt-1 block">{approvedTodayCount}</span>
-                <span className="text-[10px] text-slate-500">Authorized passes</span>
-              </div>
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-                <span className="text-[11px] font-bold text-rose-600 uppercase tracking-wider block">Rejected</span>
-                <span className="text-2xl font-black text-rose-600 mt-1 block">{rejectedCount}</span>
-                <span className="text-[10px] text-slate-500">Declined requests</span>
-              </div>
+              {[
+                { label: 'Students',  value: totalStudents,       color: 'text-slate-900',    sub: 'Enrolled roster' },
+                { label: 'TGs',       value: totalTGs,             color: 'text-slate-900',    sub: 'Guardians active' },
+                { label: 'Pending TG', value: pendingTgCount,      color: 'text-amber-600',    sub: 'With Guardians' },
+                { label: 'HOD Queue', value: pendingHodCount,      color: 'text-blue-700',     sub: 'Requires Final Action' },
+                { label: 'Approved',  value: approvedTodayCount,   color: 'text-emerald-600',  sub: 'Authorized passes' },
+                { label: 'Rejected',  value: rejectedCount,        color: 'text-rose-600',     sub: 'Declined requests' },
+              ].map((card) => (
+                <div key={card.label} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">{card.label}</span>
+                  <span className={`text-2xl font-black mt-1 block ${card.color}`}>{card.value}</span>
+                  <span className="text-[10px] text-slate-500">{card.sub}</span>
+                </div>
+              ))}
             </div>
 
-            {/* Action Bar (Batch Management & Excel Import) */}
+            {/* Action Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setHodTab('QUEUE')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    hodTab === 'QUEUE' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  Final Approval Queue ({pendingHodCount})
-                </button>
-                <button
-                  onClick={() => setHodTab('ALL_REQUESTS')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    hodTab === 'ALL_REQUESTS' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  All Requests ({requests.length})
-                </button>
-                <button
-                  onClick={() => setHodTab('AUDIT')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    hodTab === 'AUDIT' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  Audit Trail
-                </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                {(['QUEUE', 'ALL_REQUESTS', 'AUDIT'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    onClick={() => setHodTab(tab)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      hodTab === tab ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {tab === 'QUEUE'       ? `Final Approval Queue (${pendingHodCount})` :
+                     tab === 'ALL_REQUESTS'? `All Requests (${requests.length})` :
+                     'Audit Trail'}
+                  </button>
+                ))}
               </div>
 
               <div className="flex items-center gap-2">
@@ -550,21 +526,20 @@ export default function App() {
                   <Layers className="w-3.5 h-3.5" />
                   <span>Batches ({batches.length})</span>
                 </button>
-
                 <button
                   onClick={() => setIsImportOpen(true)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-sm transition-all"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
-                  <span>Excel Import & Credentials</span>
+                  <span>Excel Import &amp; Credentials</span>
                 </button>
               </div>
             </div>
 
-            {/* TAB: FINAL APPROVAL QUEUE */}
+            {/* QUEUE Tab */}
             {hodTab === 'QUEUE' && (
               <div className="space-y-4">
-                {requests.filter(r => r.status === 'PENDING_HOD').length === 0 ? (
+                {requests.filter((r) => r.status === 'PENDING_HOD').length === 0 ? (
                   <div className="bg-white rounded-2xl p-12 border border-slate-200 text-center text-xs text-slate-400 space-y-2">
                     <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
                     <p className="font-bold text-base text-slate-800">Final Approval Queue is Clear!</p>
@@ -573,7 +548,7 @@ export default function App() {
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {requests
-                      .filter(r => r.status === 'PENDING_HOD')
+                      .filter((r) => r.status === 'PENDING_HOD')
                       .map((req) => (
                         <div key={req.id} className="bg-white rounded-2xl p-5 border-2 border-blue-200 shadow-sm flex flex-col justify-between space-y-4">
                           <div className="space-y-3">
@@ -581,7 +556,6 @@ export default function App() {
                               <div className="w-16 h-20 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0">
                                 <img src={req.photoUrl} alt="Student" className="w-full h-full object-cover" />
                               </div>
-
                               <div className="text-xs space-y-1">
                                 <span className="font-mono text-[10px] text-blue-700 font-bold">{req.gatePassNo}</span>
                                 <h4 className="font-bold text-slate-900 text-sm leading-tight">{req.studentName}</h4>
@@ -589,7 +563,6 @@ export default function App() {
                                 <p className="text-slate-500 font-mono text-[11px]">Batch: {req.academicBatch}</p>
                               </div>
                             </div>
-
                             <div className="p-3 bg-slate-50 border border-slate-100 rounded-xl text-xs space-y-1.5">
                               <div>
                                 <span className="text-slate-400 block text-[10px] uppercase font-bold">Reason for Leaving:</span>
@@ -601,17 +574,16 @@ export default function App() {
                               </div>
                             </div>
                           </div>
-
                           <div className="pt-2 border-t border-slate-100 grid grid-cols-2 gap-2">
                             <button
                               onClick={() => handleHodReject(req.id)}
-                              className="py-2 px-3 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-bold transition-all text-center"
+                              className="py-2 px-3 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-bold transition-all"
                             >
                               Reject
                             </button>
                             <button
                               onClick={() => handleHodApprove(req.id)}
-                              className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all text-center"
+                              className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all"
                             >
                               Final Approve (30m)
                             </button>
@@ -623,7 +595,7 @@ export default function App() {
               </div>
             )}
 
-            {/* TAB: ALL REQUESTS TABLE */}
+            {/* ALL REQUESTS Tab */}
             {hodTab === 'ALL_REQUESTS' && (
               <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
                 <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
@@ -633,11 +605,10 @@ export default function App() {
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search by student name or pass #..."
+                      placeholder="Search by student name or pass #…"
                       className="w-full text-xs pl-9 pr-3 py-2 border border-slate-300 rounded-xl outline-none focus:ring-1 focus:ring-blue-500"
                     />
                   </div>
-
                   <div className="flex items-center gap-2">
                     <Filter className="w-3.5 h-3.5 text-slate-400" />
                     <select
@@ -655,7 +626,6 @@ export default function App() {
                     </select>
                   </div>
                 </div>
-
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
@@ -671,8 +641,10 @@ export default function App() {
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
                       {requests
-                        .filter(r => {
-                          const matchesSearch = r.studentName.toLowerCase().includes(searchQuery.toLowerCase()) || r.gatePassNo.toLowerCase().includes(searchQuery.toLowerCase());
+                        .filter((r) => {
+                          const matchesSearch =
+                            r.studentName.toLowerCase().includes(searchQuery.toLowerCase()) ||
+                            r.gatePassNo.toLowerCase().includes(searchQuery.toLowerCase());
                           const matchesStatus = statusFilter === 'ALL' || r.status === statusFilter;
                           return matchesSearch && matchesStatus;
                         })
@@ -686,9 +658,9 @@ export default function App() {
                             <td className="p-3.5">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                                 req.status === 'APPROVED_ACTIVE' ? 'bg-emerald-100 text-emerald-800' :
-                                req.status === 'PENDING_TG' ? 'bg-amber-100 text-amber-800' :
-                                req.status === 'PENDING_HOD' ? 'bg-blue-100 text-blue-800' :
-                                req.status === 'EXPIRED' ? 'bg-slate-200 text-slate-700' :
+                                req.status === 'PENDING_TG'      ? 'bg-amber-100 text-amber-800' :
+                                req.status === 'PENDING_HOD'     ? 'bg-blue-100 text-blue-800' :
+                                req.status === 'EXPIRED'          ? 'bg-slate-200 text-slate-700' :
                                 'bg-rose-100 text-rose-800'
                               }`}>
                                 {req.status.replace('_', ' ')}
@@ -703,29 +675,25 @@ export default function App() {
               </div>
             )}
 
-            {/* TAB: AUDIT LOGS */}
-            {hodTab === 'AUDIT' && (
-              <AuditLogsView logs={auditLogs} />
-            )}
+            {/* AUDIT Tab */}
+            {hodTab === 'AUDIT' && <AuditLogsView logs={auditLogs} />}
           </div>
         )}
       </main>
 
-      {/* MODALS */}
+      {/* ── MODALS ── */}
       <CreateRequestModal
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
         studentProfile={studentProfile}
         onRequestCreated={() => refreshData()}
       />
-
       <ExcelImportModal
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}
         batches={batches}
         onImportComplete={() => refreshData()}
       />
-
       <BatchManagementModal
         isOpen={isBatchOpen}
         onClose={() => setIsBatchOpen(false)}
@@ -734,7 +702,6 @@ export default function App() {
         hodName={currentUser.displayName}
         onBatchUpdated={() => refreshData()}
       />
-
       <ProfileSetupModal
         isOpen={isProfileModalOpen}
         currentUser={currentUser}

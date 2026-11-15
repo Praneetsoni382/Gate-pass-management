@@ -21,7 +21,7 @@ const DEFAULT_HOD: UserAccount = {
 
 const DEFAULT_TG: UserAccount = {
   uid: 'tg_1',
-  loginId: 'rajesh+101@tg.com',
+  loginId: 'rajesh101@tg.com',
   displayName: 'Prof. Rajesh Sharma',
   role: 'TG',
   accountStatus: 'ACTIVE',
@@ -33,7 +33,7 @@ const DEFAULT_TG: UserAccount = {
 
 const DEFAULT_TG_PROFILE: TGProfile = {
   uid: 'tg_1',
-  loginId: 'rajesh+101@tg.com',
+  loginId: 'rajesh101@tg.com',
   fullName: 'Prof. Rajesh Sharma',
   contactNumber: '9876543210',
   assignedBatchIds: ['batch_2025_29', 'batch_2024_28'],
@@ -42,7 +42,7 @@ const DEFAULT_TG_PROFILE: TGProfile = {
 
 const DEFAULT_STUDENT: UserAccount = {
   uid: 'student_1',
-  loginId: 'abc+527@sistec.com',
+  loginId: 'abc527@sistec.com',
   displayName: 'ABC Sharma',
   role: 'STUDENT',
   accountStatus: 'ACTIVE',
@@ -56,7 +56,7 @@ const DEFAULT_STUDENT: UserAccount = {
 
 const DEFAULT_STUDENT_PROFILE: StudentProfile = {
   uid: 'student_1',
-  loginId: 'abc+527@sistec.com',
+  loginId: 'abc527@sistec.com',
   fullName: 'ABC Sharma',
   contactNumber: '9876543210',
   branch: 'Artificial Intelligence & Data Science',
@@ -117,13 +117,51 @@ export const authService = {
     }
   },
 
+  /**
+   * Authenticate by loginId + password.
+   * In dev mode: accepts 'TestPass@2025' for the three default accounts.
+   * Returns the authenticated UserAccount or an error string.
+   */
+  login(loginId: string, password: string): { success: boolean; user?: UserAccount; error?: string } {
+    this.initDefaults();
+    const trimmedId = loginId.trim().toLowerCase();
+
+    const allUsers = this.getAllUsers();
+    const user = allUsers.find((u) => u.loginId.toLowerCase() === trimmedId);
+
+    if (!user) {
+      return { success: false, error: 'No account found with this login ID. Please contact HOD.' };
+    }
+
+    if (user.accountStatus === 'SUSPENDED') {
+      return { success: false, error: 'Your account has been suspended. Please contact HOD.' };
+    }
+
+    // Dev / test mode: accept a fixed password for seeded accounts
+    const devPassword = 'TestPass@2025';
+    const isDevAccount = ['hod_1', 'tg_1', 'student_1'].includes(user.uid);
+    const passwordOk = password === devPassword && isDevAccount;
+
+    if (!passwordOk) {
+      return { success: false, error: 'Incorrect password. Please try again or contact HOD.' };
+    }
+
+    this.setCurrentUser(user);
+    return { success: true, user };
+  },
+
+  /** Sign out the current user. */
+  logout() {
+    localStorage.removeItem(CURRENT_USER_KEY);
+  },
+
   getCurrentUser(): UserAccount | null {
     this.initDefaults();
     try {
       const data = localStorage.getItem(CURRENT_USER_KEY);
-      return data ? JSON.parse(data) : DEFAULT_STUDENT;
+      return data ? JSON.parse(data) : null;
     } catch {
-      return DEFAULT_STUDENT;
+      return null;
     }
   },
 

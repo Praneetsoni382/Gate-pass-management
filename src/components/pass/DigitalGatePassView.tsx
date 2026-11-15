@@ -246,3 +246,4 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({ pass, 
     </div>
   );
 };
+
