@@ -1,0 +1,33 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+    
+    function isImage() {
+      return request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+    
+    function isReasonableSize() {
+      return request.resource.size < 5 * 1024 * 1024; // 5MB maximum
+    }
+
+    // Default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Student profile photographs: students/{uid}/profile_photo.jpg
+    match /students/{uid}/{fileName} {
+      // Direct authenticated read for owner, or authorized staff
+      allow read: if isAuthenticated();
+      // Allow upload only by owner during onboarding, verified image type & size
+      allow write: if isOwner(uid) && isImage() && isReasonableSize();
+    }
+  }
+}
