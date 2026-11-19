@@ -17,11 +17,22 @@ import {
   AcademicBatch,
   TGProfile,
   AuditEvent,
+  AppNotification,
+  ForegroundToastItem,
 } from './types';
 import { authService, FIXED_HOD_EMAIL } from './services/authService';
 import { passService } from './services/passService';
 import { batchService } from './services/batchService';
 import { auditService } from './services/auditService';
+import { notificationService } from './services/notificationService';
+import {
+  getBrowserPermissionState,
+  isBrowserPushSupported,
+  isNotificationBannerDismissed,
+  isValidSafeInternalPath,
+  pushService,
+  setNotificationBannerDismissed,
+} from './services/pushService';
 
 import { LoginPage } from './pages/LoginPage';
 import { CreateRequestModal } from './components/student/CreateRequestModal';
@@ -35,6 +46,9 @@ import { ProfileSetupModal } from './components/auth/ProfileSetupModal';
 import { MandatoryPasswordChangeScreen } from './components/auth/MandatoryPasswordChangeScreen';
 import { TGOnboardingModal } from './components/auth/TGOnboardingModal';
 import { ResetPasswordScreen } from './components/auth/ResetPasswordScreen';
+import { NotificationBellInbox } from './components/notifications/NotificationBellInbox';
+import { NotificationEnableBanner } from './components/notifications/NotificationEnableBanner';
+import { ForegroundToastContainer } from './components/notifications/ForegroundToastContainer';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -73,6 +87,28 @@ export default function App() {
   // TG / Student tabs
   const [tgTab, setTgTab] = useState<'PENDING' | 'HISTORY' | 'STUDENTS'>('PENDING');
   const [studentTab, setStudentTab] = useState<StudentTab>('ACTIVE_PASS');
+
+  // Notifications & FCM state
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [pushSupported, setPushSupported] = useState(false);
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserPermissionState()
+  );
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(true);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
+  const [foregroundToasts, setForegroundToasts] = useState<ForegroundToastItem[]>([]);
+  const [highlightedRequestId, setHighlightedRequestId] = useState<string | null>(null);
+  const pendingDeepLinkRef = useRef<string | null>(
+    typeof window !== 'undefined' &&
+      window.location.search &&
+      !window.location.search.includes('resetPassword') &&
+      !window.location.search.includes('recoveryVerify') &&
+      !window.location.search.includes('passwordRecoveryVerify') &&
+      isValidSafeInternalPath(window.location.pathname + window.location.search)
+      ? window.location.pathname + window.location.search
+      : null
+  );
 
   // Password reset route (?mode=resetPassword&oobCode=...)
   const [resetOobCode, setResetOobCode] = useState<string | null>(() => {
@@ -196,6 +232,9 @@ export default function App() {
     if (isOperational) {
       unsubs.push(passService.subscribeRequests(currentUser.uid, currentUser.role, setRequests));
       unsubs.push(auditService.subscribeAuditLogs(currentUser.uid, currentUser.role, setAuditLogs));
+      unsubs.push(notificationService.subscribeMyNotifications(currentUser.uid, setNotifications));
+    } else {
+      setNotifications([]);
     }
 
     if (currentUser.role === 'STUDENT') {
@@ -224,6 +263,166 @@ export default function App() {
     currentUser?.mustChangePassword,
     currentUser?.profileCompleted,
   ]);
+
+  // ── FCM Push Sync (Silent only when already granted), Foreground Listener & SW Clicks ──
+  const navigateNotificationUrl = (safeUrl: string) => {
+    if (!currentUser || !isValidSafeInternalPath(safeUrl)) return;
+    try {
+      const parsed = new URL(safeUrl, window.location.origin);
+      const section = parsed.searchParams.get('section');
+      const tab = parsed.searchParams.get('tab');
+      const reqId = parsed.searchParams.get('requestId');
+
+      if (reqId) {
+        setHighlightedRequestId(reqId);
+      }
+
+      if (currentUser.role === 'HOD') {
+        if (section === 'HOME' || !section) setHodSection('HOME');
+        if (tab === 'ALL_REQUESTS') setHodHomeTab('ALL_REQUESTS');
+        else setHodHomeTab('PENDING_APPROVAL');
+        if (reqId) {
+          const match = requests.find((r) => r.id === reqId && r.status === 'PENDING_HOD');
+          if (match) setInspectPassTarget(match);
+        }
+      } else if (currentUser.role === 'TG') {
+        if (section === 'HISTORY') setTgTab('HISTORY');
+        else setTgTab('PENDING');
+      } else if (currentUser.role === 'STUDENT') {
+        if (tab === 'MY_REQUESTS') setStudentTab('MY_REQUESTS');
+        else if (tab === 'PROFILE') setStudentTab('PROFILE');
+        else setStudentTab('ACTIVE_PASS');
+      }
+    } catch {
+      // Ignore malformed path
+    }
+  };
+
+  useEffect(() => {
+    if (!authReady || !currentUser) {
+      setForegroundToasts([]);
+      setPushStatusMessage(null);
+      return;
+    }
+
+    const isOperational =
+      currentUser.role === 'HOD' ||
+      (!currentUser.mustChangePassword && currentUser.profileCompleted);
+    if (!isOperational) return;
+
+    let cancelled = false;
+    let unsubForeground: (() => void) | null = null;
+
+    const initPush = async () => {
+      const supported = await isBrowserPushSupported();
+      const perm = getBrowserPermissionState();
+      const dismissed = await isNotificationBannerDismissed(currentUser.uid);
+
+      if (cancelled) return;
+      setPushSupported(supported);
+      setPushPermission(perm);
+      setPushBannerDismissed(dismissed);
+
+      // Silent automatic registration ONLY if user already granted permission previously
+      if (supported && perm === 'granted') {
+        const res = await pushService.syncDevicePushToken({ requestPermission: false });
+        if (!cancelled) {
+          setPushPermission(getBrowserPermissionState());
+          if (!res.ok && res.message) {
+            setPushStatusMessage(res.message);
+          } else if (res.ok) {
+            setPushStatusMessage(null);
+          }
+        }
+      }
+
+      if (supported) {
+        unsubForeground = await pushService.subscribeForegroundMessages((toast) => {
+          if (cancelled) return;
+          setForegroundToasts((prev) => {
+            if (prev.some((t) => t.id === toast.id)) return prev;
+            return [toast, ...prev].slice(0, 3);
+          });
+          setTimeout(() => {
+            setForegroundToasts((prev) => prev.filter((t) => t.id !== toast.id));
+          }, 8000);
+        });
+      }
+    };
+
+    void initPush();
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload = event.data as
+        | { type?: string; url?: string; notificationId?: string }
+        | undefined;
+      if (payload?.type === 'GATEPASS_NOTIFICATION_CLICK' && payload.url) {
+        if (payload.notificationId) {
+          void notificationService.markAsRead(payload.notificationId);
+        }
+        navigateNotificationUrl(payload.url);
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
+    return () => {
+      cancelled = true;
+      if (unsubForeground) unsubForeground();
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
+  }, [
+    authReady,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.mustChangePassword,
+    currentUser?.profileCompleted,
+  ]);
+
+  // Apply initial URL deep-link once requests and user are loaded
+  useEffect(() => {
+    if (!currentUser || !pendingDeepLinkRef.current) return;
+    const isOperational =
+      currentUser.role === 'HOD' ||
+      (!currentUser.mustChangePassword && currentUser.profileCompleted);
+    if (!isOperational) return;
+
+    const targetUrl = pendingDeepLinkRef.current;
+    pendingDeepLinkRef.current = null;
+    navigateNotificationUrl(targetUrl);
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [currentUser, requests]);
+
+  const handleEnablePushNotifications = async () => {
+    if (!currentUser) return;
+    setPushBusy(true);
+    setPushStatusMessage(null);
+    try {
+      const res = await pushService.syncDevicePushToken({ requestPermission: true });
+      setPushPermission(getBrowserPermissionState());
+      if (res.ok) {
+        setPushBannerDismissed(true);
+        await setNotificationBannerDismissed(currentUser.uid);
+        setPushStatusMessage('Browser push notifications enabled for this device.');
+      } else if (res.message) {
+        setPushStatusMessage(res.message);
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDismissPushBanner = () => {
+    if (!currentUser) return;
+    setPushBannerDismissed(true);
+    void setNotificationBannerDismissed(currentUser.uid);
+  };
 
   // ── Auto-expire active passes after 30 minutes (server-validated) ─────────
   useEffect(() => {
@@ -483,6 +682,32 @@ export default function App() {
     (u) => u.role === 'HOD' && u.loginId.toLowerCase() !== FIXED_HOD_EMAIL
   );
 
+  const renderNotificationBanner = () => (
+    <NotificationEnableBanner
+      permission={pushPermission}
+      supported={pushSupported}
+      dismissed={pushBannerDismissed}
+      busy={pushBusy}
+      statusMessage={pushStatusMessage}
+      onEnable={handleEnablePushNotifications}
+      onDismiss={handleDismissPushBanner}
+    />
+  );
+
+  const renderNotificationBell = (variant: 'dark' | 'light') => (
+    <NotificationBellInbox
+      notifications={notifications}
+      onMarkRead={(id) => void notificationService.markAsRead(id)}
+      onMarkAllRead={() => void notificationService.markAllAsRead(notifications)}
+      onNavigateUrl={(safeUrl) => navigateNotificationUrl(safeUrl)}
+      pushPermission={pushPermission}
+      pushStatusMessage={pushStatusMessage}
+      pushBusy={pushBusy}
+      onRequestEnablePush={handleEnablePushNotifications}
+      variant={variant}
+    />
+  );
+
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
       {currentUser.role === 'HOD' ? (
@@ -518,6 +743,8 @@ export default function App() {
           allTgProfiles={allTgProfiles}
           tgs={tgs}
           auditLogs={auditLogs}
+          notificationBell={renderNotificationBell('light')}
+          notificationBanner={renderNotificationBanner()}
         />
       ) : currentUser.role === 'STUDENT' ? (
         <StudentDashboardShell
@@ -535,6 +762,8 @@ export default function App() {
           onChangeStudentTab={setStudentTab}
           onOpenSetupProfile={() => setIsProfileModalOpen(true)}
           onOpenCreateRequest={() => setIsCreateOpen(true)}
+          notificationBell={renderNotificationBell('dark')}
+          notificationBanner={renderNotificationBanner()}
         />
       ) : (
         <>
@@ -564,7 +793,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* IST clock + user pill + logout */}
+              {/* IST clock + user pill + bell + logout */}
               <div className="flex items-center gap-3">
                 <div className="hidden lg:flex items-center text-xs text-slate-300 bg-slate-800/80 px-3 py-1.5 rounded-lg border border-slate-700">
                   <Clock className="w-3.5 h-3.5 mr-1.5 text-yellow-400" />
@@ -585,6 +814,8 @@ export default function App() {
                   </span>
                 </div>
 
+                {renderNotificationBell('dark')}
+
                 <button
                   onClick={handleLogout}
                   title="Sign out"
@@ -598,7 +829,8 @@ export default function App() {
           </header>
 
           {/* ── Main Content (TG) ── */}
-          <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 sm:pb-8">
+          <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 sm:pb-8 space-y-4">
+            {renderNotificationBanner()}
             {actionError && (
               <div className="mb-4 p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center justify-between gap-2 no-print">
                 <div className="flex items-center gap-2">
@@ -693,7 +925,11 @@ export default function App() {
                   tgPendingRequests.map((req) => (
                     <div
                       key={req.id}
-                      className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-4"
+                      className={`bg-white rounded-2xl p-5 border shadow-sm space-y-4 transition-all ${
+                        highlightedRequestId === req.id
+                          ? 'border-[#1768eb] ring-2 ring-[#1768eb]/25'
+                          : 'border-slate-200'
+                      }`}
                     >
                       <div className="flex items-start gap-4">
                         <div className="w-16 h-20 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0">
@@ -943,6 +1179,21 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Foreground In-App Push Toast Alerts */}
+      <ForegroundToastContainer
+        toasts={foregroundToasts}
+        onDismiss={(id) =>
+          setForegroundToasts((prev) => prev.filter((t) => t.id !== id))
+        }
+        onAction={(toast) => {
+          if (toast.notificationId) {
+            void notificationService.markAsRead(toast.notificationId);
+          }
+          navigateNotificationUrl(toast.safeInternalUrl);
+          setForegroundToasts((prev) => prev.filter((t) => t.id !== toast.id));
+        }}
+      />
     </div>
   );
 }

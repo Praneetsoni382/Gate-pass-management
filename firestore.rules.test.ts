@@ -143,9 +143,9 @@ describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
     );
   });
 
-  it('covers all 12 blueprint Firestore collections inside firestore.rules', () => {
+  it('covers all 16 blueprint Firestore collections inside firestore.rules', () => {
     const collections = Object.keys(blueprint.firestore).map((p) => p.split('/')[1]);
-    expect(collections.length).toBe(12);
+    expect(collections.length).toBe(16);
     for (const col of collections) {
       expect(rulesText).toContain(`match /${col}/`);
     }
@@ -526,3 +526,173 @@ describe('8. Firebase Email Link Verification, Immutable Profiles & Institutiona
     expect(authServiceText).toContain('normalizeFirebaseVerificationUrl');
   });
 });
+
+describe('9. Role-Based FCM Web Push Notifications, Routing & Service Worker Contracts', () => {
+  it('enforces server-only creation on notifications, notificationDevices, and notificationEventLocks in firestore.rules', () => {
+    expect(rulesText).toMatch(
+      /match \/notifications\/\{notificationId\}[\s\S]*allow create: if false;/
+    );
+    expect(rulesText).toMatch(
+      /match \/notifications\/\{notificationId\}[\s\S]*existing\(\)\.recipientUserId == request\.auth\.uid/
+    );
+    expect(rulesText).toMatch(
+      /match \/notifications\/\{notificationId\}[\s\S]*affectedKeys\(\)\.hasOnly\(\['read', 'readAt', 'updatedAt'\]\)/
+    );
+    expect(rulesText).toMatch(
+      /match \/notificationDevices\/\{deviceDocId\}[\s\S]*allow create, update, delete: if false;/
+    );
+    expect(rulesText).toMatch(
+      /match \/notificationEventLocks\/\{lockId\}[\s\S]*allow read, write: if false;/
+    );
+  });
+
+  it('ships a root firebase-messaging-sw.js without private keys and without localStorage in src/', () => {
+    const swPath = path.join(rootDir, 'public/firebase-messaging-sw.js');
+    expect(fs.existsSync(swPath)).toBe(true);
+    const swText = fs.readFileSync(swPath, 'utf8');
+    expect(swText).toContain('onBackgroundMessage');
+    expect(swText).toContain('notificationclick');
+    expect(swText).toContain('showNotification');
+    expect(swText).not.toContain('PRIVATE KEY');
+    expect(swText).not.toContain('FIREBASE_SERVICE_ACCOUNT_JSON');
+
+    const vercelConfig = JSON.parse(fs.readFileSync(path.join(rootDir, 'vercel.json'), 'utf8'));
+    const hasSwHeader = Array.isArray(vercelConfig.headers) &&
+      vercelConfig.headers.some((h: { source?: string }) => h.source === '/firebase-messaging-sw.js');
+    expect(hasSwHeader).toBe(true);
+  });
+
+  it('enforces strict role-based notification routing (Student->TG, TG->HOD, HOD->Student) and rejects unauthorized callers', async () => {
+    const {
+      validateDispatchRequestEligibility,
+      buildGatePassNotificationCopy,
+      isValidSafeInternalUrl,
+      isPermanentInvalidTokenError,
+      chunkArray,
+    } = await import('./server/pushService');
+
+    const baseReq = {
+      id: 'GP2026-12345',
+      gatePassNo: 'GP2026-12345',
+      studentUid: 'stu_1',
+      studentName: 'Aarav Patel',
+      branch: 'CSE',
+      academicBatch: '2025-29',
+      reason: 'Medical checkup with family',
+      status: 'PENDING_TG',
+      tgUid: 'tg_assigned',
+      tgName: 'Prof. Sharma',
+    };
+
+    // Event 1: GATE_PASS_CREATED -> ONLY assigned TG
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'GATE_PASS_CREATED',
+        callerUid: 'stu_1',
+        callerRole: 'STUDENT',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: false,
+        reqData: baseReq,
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'GATE_PASS_CREATED',
+        callerUid: 'stu_other',
+        callerRole: 'STUDENT',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: false,
+        reqData: baseReq,
+      }).allowed
+    ).toBe(false);
+
+    const copy1 = buildGatePassNotificationCopy('GATE_PASS_CREATED', baseReq);
+    expect(copy1.recipientRole).toBe('TG');
+    expect(copy1.safeInternalUrl).toBe('/?section=PENDING&requestId=GP2026-12345');
+    expect(copy1.dedupeKey).toBe('GATE_PASS_CREATED_GP2026-12345');
+
+    // Event 2: TG_APPROVED -> ONLY HOD (never non-assigned TG or student)
+    const pendingHodReq = {
+      ...baseReq,
+      status: 'PENDING_HOD',
+      tgDecision: 'APPROVED',
+    };
+
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'TG_APPROVED',
+        callerUid: 'tg_assigned',
+        callerRole: 'TG',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: false,
+        reqData: pendingHodReq,
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'TG_APPROVED',
+        callerUid: 'tg_unrelated',
+        callerRole: 'TG',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: false,
+        reqData: pendingHodReq,
+      }).allowed
+    ).toBe(false);
+
+    const copy2 = buildGatePassNotificationCopy('TG_APPROVED', pendingHodReq);
+    expect(copy2.recipientRole).toBe('HOD');
+    expect(copy2.safeInternalUrl).toBe('/?section=HOME&tab=PENDING_APPROVAL&requestId=GP2026-12345');
+    expect(copy2.dedupeKey).toBe('TG_APPROVED_GP2026-12345');
+
+    // Event 3: HOD_APPROVED -> ONLY concerned Student (and only by authoritative HOD)
+    const activePassReq = {
+      ...pendingHodReq,
+      status: 'APPROVED_ACTIVE',
+      hodUid: 'hod_1',
+      hodName: 'Dr. Vivek Sharma (HOD)',
+      hodDecision: 'APPROVED',
+    };
+
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'HOD_APPROVED',
+        callerUid: 'hod_1',
+        callerRole: 'HOD',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: true,
+        reqData: activePassReq,
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'HOD_APPROVED',
+        callerUid: 'tg_assigned',
+        callerRole: 'TG',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: false,
+        reqData: activePassReq,
+      }).allowed
+    ).toBe(false);
+
+    const copy3 = buildGatePassNotificationCopy('HOD_APPROVED', activePassReq);
+    expect(copy3.recipientRole).toBe('STUDENT');
+    expect(copy3.safeInternalUrl).toBe('/?tab=ACTIVE_PASS&requestId=GP2026-12345');
+    expect(copy3.dedupeKey).toBe('HOD_APPROVED_GP2026-12345');
+
+    // Safe internal URL & token cleanup helpers
+    expect(isValidSafeInternalUrl('/?tab=ACTIVE_PASS&requestId=GP2026-12345')).toBe(true);
+    expect(isValidSafeInternalUrl('https://evil.example.com/phish')).toBe(false);
+    expect(isValidSafeInternalUrl('//evil.example.com')).toBe(false);
+    expect(isValidSafeInternalUrl('javascript:alert(1)')).toBe(false);
+
+    expect(isPermanentInvalidTokenError('messaging/registration-token-not-registered')).toBe(true);
+    expect(isPermanentInvalidTokenError('messaging/invalid-registration-token')).toBe(true);
+    expect(isPermanentInvalidTokenError('messaging/internal-error')).toBe(false);
+
+    expect(chunkArray([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
+  });
+});
+

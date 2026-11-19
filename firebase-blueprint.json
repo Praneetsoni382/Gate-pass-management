@@ -764,6 +764,85 @@
         }
       },
       "required": ["id", "uid", "loginId", "recoveryEmail", "expiresAt", "used", "createdAt"]
+    },
+    "NotificationDevice": {
+      "title": "NotificationDevice",
+      "description": "Server-managed FCM browser token registration bound to one active institutional user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["HOD", "TG", "STUDENT"] },
+        "deviceId": { "type": "string", "minLength": 4, "maxLength": 96 },
+        "fcmToken": { "type": "string", "minLength": 20, "maxLength": 4096 },
+        "tokenPreview": { "type": "string", "maxLength": 32 },
+        "platform": { "type": "string", "maxLength": 64 },
+        "browserName": { "type": "string", "maxLength": 64 },
+        "userAgent": { "type": "string", "maxLength": 512 },
+        "permissionState": { "type": "string", "enum": ["default", "granted", "denied", "unsupported"] },
+        "isActive": { "type": "boolean" },
+        "deactivatedReason": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastSeenAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "role", "deviceId", "fcmToken", "permissionState", "isActive", "createdAt", "updatedAt", "lastSeenAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Server-created role-targeted gate pass notification record for real-time in-app inbox and FCM delivery audit.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientRole": { "type": "string", "enum": ["HOD", "TG", "STUDENT"] },
+        "actorUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorRole": { "type": "string", "enum": ["HOD", "TG", "STUDENT"] },
+        "actorName": { "type": "string", "maxLength": 100 },
+        "eventType": { "type": "string", "enum": ["GATE_PASS_CREATED", "TG_APPROVED", "HOD_APPROVED"] },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gatePassNo": { "type": "string", "maxLength": 30 },
+        "title": { "type": "string", "maxLength": 160 },
+        "body": { "type": "string", "maxLength": 500 },
+        "safeInternalUrl": { "type": "string", "maxLength": 256 },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "format": "date-time" },
+        "fcmStatus": { "type": "string", "enum": ["PENDING", "SENT", "NO_ACTIVE_DEVICES", "PARTIAL_FAILURE", "FAILED", "SKIPPED"] },
+        "fcmSentCount": { "type": "integer" },
+        "fcmFailureCount": { "type": "integer" },
+        "fcmErrorSummary": { "type": "string", "maxLength": 200 },
+        "dedupeKey": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUserId", "recipientRole", "actorUserId", "actorRole", "actorName", "eventType", "requestId", "gatePassNo", "title", "body", "safeInternalUrl", "read", "fcmStatus", "dedupeKey", "createdAt", "updatedAt"]
+    },
+    "NotificationPreference": {
+      "title": "NotificationPreference",
+      "description": "Per-user opt-in/out preferences for in-app inbox and browser push notifications.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "inAppEnabled": { "type": "boolean" },
+        "pushEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "inAppEnabled", "pushEnabled", "updatedAt"]
+    },
+    "NotificationEventLock": {
+      "title": "NotificationEventLock",
+      "description": "Server-only idempotency lock preventing duplicate notifications per workflow event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "eventType": { "type": "string", "enum": ["GATE_PASS_CREATED", "TG_APPROVED", "HOD_APPROVED"] },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "recipientRole": { "type": "string", "enum": ["HOD", "TG", "STUDENT"] },
+        "notificationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventType", "requestId", "recipientUserId", "recipientRole", "notificationId", "createdAt"]
     }
   },
   "firestore": {
@@ -814,6 +893,22 @@
     "/recoveryChallenges/{challengeId}": {
       "schema": { "$ref": "#/entities/RecoveryChallenge" },
       "description": "Backend-only single-use password reset challenges (client access completely denied)."
+    },
+    "/notificationDevices/{deviceDocId}": {
+      "schema": { "$ref": "#/entities/NotificationDevice" },
+      "description": "Server-managed FCM browser device registrations scoped strictly by user."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Server-created role-targeted gate pass notifications (recipient read-only inbox + mark read)."
+    },
+    "/notificationPreferences/{uid}": {
+      "schema": { "$ref": "#/entities/NotificationPreference" },
+      "description": "Per-user push and in-app notification preferences."
+    },
+    "/notificationEventLocks/{lockId}": {
+      "schema": { "$ref": "#/entities/NotificationEventLock" },
+      "description": "Server-only notification event deduplication locks (client access completely denied)."
     }
   }
 }

@@ -320,6 +320,52 @@ service cloud.firestore {
         && (!( 'metadata' in data ) || data.metadata is map);
     }
 
+    function isValidAppNotification(data) {
+      return data.keys().hasAll([
+          'id', 'recipientUserId', 'recipientRole', 'actorUserId', 'actorRole',
+          'actorName', 'eventType', 'requestId', 'gatePassNo', 'title', 'body',
+          'safeInternalUrl', 'read', 'fcmStatus', 'dedupeKey', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'recipientUserId', 'recipientRole', 'actorUserId', 'actorRole',
+          'actorName', 'eventType', 'requestId', 'gatePassNo', 'title', 'body',
+          'safeInternalUrl', 'read', 'readAt', 'fcmStatus', 'fcmSentCount',
+          'fcmFailureCount', 'fcmErrorSummary', 'dedupeKey', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.recipientUserId)
+        && data.recipientRole in ['HOD', 'TG', 'STUDENT']
+        && isValidId(data.actorUserId)
+        && data.actorRole in ['HOD', 'TG', 'STUDENT']
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.eventType in ['GATE_PASS_CREATED', 'TG_APPROVED', 'HOD_APPROVED']
+        && isValidId(data.requestId)
+        && data.gatePassNo is string && data.gatePassNo.size() >= 1 && data.gatePassNo.size() <= 30
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 500
+        && data.safeInternalUrl is string && data.safeInternalUrl.size() >= 1 && data.safeInternalUrl.size() <= 256
+        && data.safeInternalUrl.matches('^/[a-zA-Z0-9_/?=&.%-]*$')
+        && !data.safeInternalUrl.matches('^//.*')
+        && data.read is bool
+        && isOptionalTimestamp(data, 'readAt')
+        && data.fcmStatus in ['PENDING', 'SENT', 'NO_ACTIVE_DEVICES', 'PARTIAL_FAILURE', 'FAILED', 'SKIPPED']
+        && (!('fcmSentCount' in data) || data.fcmSentCount is int)
+        && (!('fcmFailureCount' in data) || data.fcmFailureCount is int)
+        && isOptionalString(data, 'fcmErrorSummary', 0, 200)
+        && data.dedupeKey is string && data.dedupeKey.size() >= 1 && data.dedupeKey.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationPreference(data) {
+      return data.keys().hasAll(['uid', 'inAppEnabled', 'pushEnabled', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'inAppEnabled', 'pushEnabled', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.inAppEnabled is bool
+        && data.pushEnabled is bool
+        && data.updatedAt is timestamp;
+    }
+
     // ─── Collection Rules ──────────────────────────────────────────────────
 
     match /admins/{uid} {
@@ -751,6 +797,65 @@ service cloud.firestore {
     }
 
     match /recoveryChallenges/{challengeId} {
+      allow read, write: if false;
+    }
+
+    match /notificationDevices/{deviceDocId} {
+      allow get: if isSignedIn() && isValidId(deviceDocId) && (
+        existing().userId == request.auth.uid || isHOD()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isHOD()
+      );
+      allow create, update, delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn()
+        && isValidId(notificationId)
+        && existing().recipientUserId == request.auth.uid;
+      allow list: if isSignedIn()
+        && existing().recipientUserId == request.auth.uid;
+
+      // Server-only creation guarantees strict role-based routing without client recipient spoofing
+      allow create: if false;
+
+      allow update: if isSignedIn()
+        && isValidId(notificationId)
+        && existing().recipientUserId == request.auth.uid
+        && isValidAppNotification(incoming())
+        && incoming().read == true
+        && incoming().readAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt']);
+
+      allow delete: if isHOD() && isValidId(notificationId);
+    }
+
+    match /notificationPreferences/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        request.auth.uid == uid || isHOD()
+      );
+      allow list: if isSignedIn() && (
+        existing().uid == request.auth.uid || isHOD()
+      );
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidNotificationPreference(incoming())
+        && incoming().uid == uid
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidNotificationPreference(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['inAppEnabled', 'pushEnabled', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /notificationEventLocks/{lockId} {
       allow read, write: if false;
     }
   }

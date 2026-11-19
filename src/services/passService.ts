@@ -17,6 +17,7 @@ import {
 } from '../firebase';
 import { GatePassRequest, UserRole } from '../types';
 import { buildAuditEventDoc } from './auditService';
+import { pushService } from './pushService';
 
 const REQUESTS_COL = 'gatePassRequests';
 const LOCKS_COL = 'studentRequestLocks';
@@ -196,6 +197,9 @@ export const passService = {
       handleFirestoreError(error, OperationType.CREATE, `${REQUESTS_COL}/${gatePassNo}`);
     }
 
+    // Event 1: Notify ONLY the concerned TG asynchronously (never blocks gate pass creation)
+    void pushService.dispatchGatePassEventNotification(gatePassNo, 'GATE_PASS_CREATED');
+
     return {
       success: true,
       request: {
@@ -258,6 +262,9 @@ export const passService = {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
+
+    // Event 2: Notify ONLY the authorized HOD asynchronously (never notifies Student or other TGs)
+    void pushService.dispatchGatePassEventNotification(requestId, 'TG_APPROVED');
   },
 
   async hodApprove(
@@ -316,6 +323,9 @@ export const passService = {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
+
+    // Event 3: Notify ONLY the concerned Student asynchronously
+    void pushService.dispatchGatePassEventNotification(requestId, 'HOD_APPROVED');
   },
 
   async expirePass(

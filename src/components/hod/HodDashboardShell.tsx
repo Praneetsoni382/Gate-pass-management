@@ -67,6 +67,8 @@ interface HodDashboardShellProps {
   allTgProfiles: TGProfile[];
   tgs: TGProfile[];
   auditLogs: AuditEvent[];
+  notificationBell?: React.ReactNode;
+  notificationBanner?: React.ReactNode;
 }
 
 export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
@@ -101,6 +103,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   allTgProfiles,
   tgs,
   auditLogs,
+  notificationBell,
+  notificationBanner,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
@@ -307,6 +311,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               <span>IST: {currentTime}</span>
             </div>
 
+            {notificationBell}
+
             <button
               type="button"
               onClick={onLogout}
@@ -320,6 +326,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
 
         {/* Scrollable Content Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-7 space-y-6 max-w-[1440px] w-full mx-auto">
+          {notificationBanner}
           {actionError && (
             <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-sm font-semibold flex items-center justify-between gap-2 no-print">
               <div className="flex items-center gap-2">

@@ -218,3 +218,77 @@ export const changePasswordSchema = z
     message: 'Passwords do not match',
     path: ['confirmPassword'],
   });
+
+export type PushEventType = 'GATE_PASS_CREATED' | 'TG_APPROVED' | 'HOD_APPROVED';
+
+export type NotificationDeliveryStatus =
+  | 'PENDING'
+  | 'SENT'
+  | 'NO_ACTIVE_DEVICES'
+  | 'PARTIAL_FAILURE'
+  | 'FAILED'
+  | 'SKIPPED';
+
+export interface NotificationDevice {
+  id: string;
+  userId: string;
+  role: UserRole;
+  deviceId: string;
+  fcmToken?: string;
+  tokenPreview?: string;
+  platform: string;
+  browserName: string;
+  userAgent: string;
+  permissionState: NotificationPermission | 'unsupported';
+  isActive: boolean;
+  deactivatedReason?: string;
+  createdAt: number;
+  updatedAt: number;
+  lastSeenAt: number;
+  lastSuccessfulSendAt?: number;
+  lastErrorAt?: number;
+  lastErrorCode?: string;
+}
+
+export interface AppNotification {
+  id: string;
+  recipientUserId: string;
+  recipientRole: UserRole;
+  actorUserId: string;
+  actorRole: UserRole;
+  actorName: string;
+  eventType: PushEventType;
+  requestId: string;
+  gatePassNo: string;
+  title: string;
+  body: string;
+  safeInternalUrl: string;
+  read: boolean;
+  readAt?: number;
+  fcmStatus: NotificationDeliveryStatus;
+  fcmSentCount: number;
+  fcmFailureCount: number;
+  fcmErrorSummary?: string;
+  dedupeKey: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NotificationPreferences {
+  uid: string;
+  inAppEnabled: boolean;
+  pushEnabled: boolean;
+  updatedAt: number;
+}
+
+export interface ForegroundToastItem {
+  id: string;
+  title: string;
+  body: string;
+  safeInternalUrl: string;
+  eventType?: PushEventType;
+  requestId?: string;
+  notificationId?: string;
+  receivedAt: number;
+}
+

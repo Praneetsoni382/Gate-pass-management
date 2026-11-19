@@ -39,6 +39,14 @@
         { "fieldPath": "assignedTgUid", "mode": "ASCENDING" },
         { "fieldPath": "fullName", "mode": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "notifications",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "recipientUserId", "mode": "ASCENDING" },
+        { "fieldPath": "createdAt", "mode": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

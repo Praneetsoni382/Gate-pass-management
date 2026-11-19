@@ -48,6 +48,7 @@ import {
 } from '../types';
 import { buildAuditEventDoc } from './auditService';
 import { batchService } from './batchService';
+import { pushService } from './pushService';
 import {
   generateStudentLoginId,
   generateTGLoginId,
@@ -382,6 +383,7 @@ export const authService = {
   },
 
   async logout(): Promise<void> {
+    await pushService.unregisterCurrentDeviceOnLogout();
     await signOut(auth);
   },
 

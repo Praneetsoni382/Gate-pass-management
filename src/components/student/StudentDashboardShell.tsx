@@ -39,6 +39,8 @@ interface StudentDashboardShellProps {
   onChangeStudentTab: (tab: StudentTab) => void;
   onOpenSetupProfile: () => void;
   onOpenCreateRequest: () => void;
+  notificationBell?: React.ReactNode;
+  notificationBanner?: React.ReactNode;
 }
 
 export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
@@ -56,6 +58,8 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
   onChangeStudentTab,
   onOpenSetupProfile,
   onOpenCreateRequest,
+  notificationBell,
+  notificationBanner,
 }) => {
   const [requestFilter, setRequestFilter] = useState<RequestFilter>('ALL');
   const [expandedReqId, setExpandedReqId] = useState<string | null>(
@@ -185,6 +189,8 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                 </span>
               </div>
 
+              {notificationBell}
+
               <button
                 type="button"
                 onClick={onLogout}
@@ -212,6 +218,7 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
 
       {/* ── Main Student Workspace ── */}
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 -mt-8 relative z-10 pb-24 md:pb-10 space-y-5">
+        {notificationBanner}
         {actionError && (
           <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-xs sm:text-sm font-semibold flex items-center justify-between gap-2 shadow-sm no-print">
             <div className="flex items-center gap-2">
