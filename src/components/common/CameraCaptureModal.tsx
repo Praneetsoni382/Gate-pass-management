@@ -38,9 +38,11 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.warn('Camera access error:', err);
-      setCameraError('Camera access unavailable or denied. You may use a sample portrait for development testing.');
+      setCameraError(
+        'Camera access unavailable or denied. You may use the reference portrait for testing.'
+      );
     }
   };
 
@@ -55,12 +57,16 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
     if (videoRef.current && canvasRef.current) {
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 640;
+      const srcW = video.videoWidth || 640;
+      const srcH = video.videoHeight || 640;
+      const maxDim = 320;
+      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+      canvas.width = Math.round(srcW * scale);
+      canvas.height = Math.round(srcH * scale);
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
         setCapturedImage(dataUrl);
         stopCamera();
       }
@@ -188,4 +194,3 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
     </div>
   );
 };
-

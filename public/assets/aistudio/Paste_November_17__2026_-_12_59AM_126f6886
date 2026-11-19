@@ -1,0 +1,1111 @@
+# MASTER IMPLEMENTATION PROMPT — AUTHENTICATION REDESIGN, HOD MANAGEMENT DASHBOARDS, ACCOUNT PROVISIONING, PASSWORD ADMINISTRATION AND COMPLETE FIREBASE INTEGRATION
+
+Act as a senior full-stack engineer, Firebase architect, authentication specialist, database engineer and application security engineer.
+
+We are continuing development of the existing SISTec Digital Gate Pass Management System.
+
+The basic application is already functional. The existing frontend, dashboards, Firebase integration, database, gate pass workflow, authentication components, Excel import/export and other working functionalities must be preserved.
+
+Your responsibility is to implement the specific changes described below across the entire existing application.
+
+This is NOT a request to rebuild the application.
+
+Every requested feature must be implemented at the actual application level, including:
+
+- Frontend interface and user interactions.
+- Business logic and application services.
+- Firebase Authentication.
+- Firestore database and data relationships.
+- Backend authorization and privileged operations.
+- Firestore Security Rules.
+- Persistent data management.
+- Error handling and validation.
+- Testing and documentation.
+
+A button, popup, dashboard card or frontend-only simulation does not count as an implemented feature.
+
+---
+
+# SECTION 1 — EXISTING PROJECT AND STRICT PRESERVATION REQUIREMENTS
+
+Continue using the existing Firebase project.
+
+**Existing Firebase configuration:**
+
+- Firebase Project ID: `ai-studio-project-gatepass`
+- Firestore region: `asia-south1`
+- Billing plan: Spark Free Tier
+- Existing database ID: `ai-studio-gatepassmanageme-7a072f0f-ab23-4b32-8495-2f0917393bf8`
+
+The existing application already contains:
+
+- React frontend.
+- Firebase Authentication integration.
+- Cloud Firestore.
+- Student dashboard.
+- TG dashboard.
+- HOD dashboard.
+- Student and TG profile management.
+- Batch management.
+- Excel import and credential export.
+- Gate pass request submission.
+- TG and HOD approval workflow.
+- Real-time Firestore listeners.
+- Audit trail.
+- Firestore Security Rules.
+- Existing database schema and documentation.
+
+## Mandatory preservation instructions
+
+1. Do not create a new Firebase project.
+2. Do not create another Firestore database.
+3. Do not delete existing collections or unrelated records.
+4. Do not rebuild the application from scratch.
+5. Do not replace working components unnecessarily.
+6. Do not redesign unrelated application screens.
+7. Do not introduce mock authentication or mock database operations.
+8. Do not use localStorage or sessionStorage as a replacement for persistent Firebase data.
+9. Do not introduce unrelated features.
+10. Do not change existing functionality outside the scope of this implementation.
+11. Preserve existing student and TG login sessions and account associations wherever possible.
+12. Maintain compatibility with the existing gate pass workflow except for the explicitly requested removal of rejection functionality.
+13. Keep the existing Firebase project as the single source of truth.
+14. Maintain the existing Spark billing plan. Do not enable Blaze or incur paid charges without my explicit permission.
+
+Before making changes, inspect the entire repository and understand the current implementation.
+
+Pay particular attention to:
+
+- Authentication pages and services.
+- `getProvisioningAuth()`.
+- Excel import and credential generation.
+- Student and TG profile services.
+- HOD authorization.
+- Batch management.
+- Gate pass services.
+- Existing Firestore collections.
+- Existing Firestore rules.
+- Existing audit logging.
+- Existing indexes.
+- Existing Firebase configuration.
+
+Prepare an implementation map and identify dependencies before modifying code.
+
+---
+
+# SECTION 2 — HOD DASHBOARD LAYOUT
+
+Modify the HOD dashboard into a permanent 20:80 layout.
+
+### Left navigation — 20%
+
+Create a permanent left-side navigation sidebar containing exactly these five primary options:
+
+1. Home
+2. Audit Trail
+3. Students
+4. TGs
+5. Create Batch
+
+### Main content — 80%
+
+The right-side area must display the selected page.
+
+When the HOD clicks an item in the left navigation, its corresponding content must open in the main area without unnecessarily reloading the entire application.
+
+Remove the currently displayed Batches and Excel Import options from the Home page.
+
+Do not delete their underlying functionality. Reorganize it according to the new workflow.
+
+Preserve the existing visual identity and design quality of the application.
+
+---
+
+# SECTION 3 — HOD HOME PAGE
+
+The HOD Home page must retain all existing working statistics and their calculation logic.
+
+Preserve information such as:
+
+- Total TG count.
+- Total student count.
+- Pending request counts.
+- Existing numerical statistics.
+
+Below these statistics, introduce two separate request views:
+
+1. Pending Approval
+2. All Requests
+
+## A. Pending Approval
+
+This must be the default section when the HOD opens Home.
+
+Display only requests that:
+
+- Were submitted by students.
+- Have been approved by their assigned TG.
+- Are currently waiting for HOD approval.
+
+These requests must be fetched from the actual `gatePassRequests` collection.
+
+The HOD must be able to open the existing pass and approve it using the existing authorized approval workflow.
+
+## B. All Requests
+
+When the HOD selects All Requests, display student-created requests that have not yet been approved by their assigned TG.
+
+These are requests awaiting TG action.
+
+Do not mix these records with requests waiting for HOD approval.
+
+The two views must be based on the actual stored workflow status, not frontend assumptions.
+
+Preserve real-time updates.
+
+---
+
+# SECTION 4 — PERMANENT REMOVAL OF REJECTION FUNCTIONALITY
+
+Remove request rejection functionality from the entire application.
+
+This applies to:
+
+- HOD dashboard.
+- TG dashboard.
+- Request review screens.
+- Gate pass details.
+- Relevant backend services.
+- Firestore state-transition logic.
+- Any other interface containing rejection functionality.
+
+The only available decision must be APPROVE.
+
+A request that is not approved must remain pending.
+
+Requirements:
+
+1. Remove Reject buttons and rejection interfaces.
+2. Remove rejection event handlers.
+3. Remove rejection service functions where no longer required.
+4. Remove rejection state-transition operations.
+5. Prevent direct unauthorized or obsolete client operations from creating rejection states.
+6. Do not automatically reject requests.
+7. Do not introduce alternative rejection workflows.
+8. Do not release a student's unresolved-request lock merely because a request remains pending.
+9. Preserve existing approval logic.
+10. Preserve historical audit records and existing historical data.
+
+Do not delete existing historical records simply because rejection functionality is removed.
+
+The new workflow must permit only pending and approved decisions.
+
+Update the relevant state-machine validation and Security Rules accordingly.
+
+---
+
+# SECTION 5 — CREATE BATCH WORKFLOW
+
+When HOD selects Create Batch, immediately open a popup or modal.
+
+Provide exactly two primary choices:
+
+1. Students
+2. TGs
+
+The selected option determines the account-provisioning workflow.
+
+## A. Student batch creation
+
+When Students is selected, display:
+
+- Batch Number input.
+- Excel upload.
+- Import preview.
+- Validation results.
+- Provisioning confirmation.
+
+The HOD must be able to enter the batch number, for example `2025-29`.
+
+The student Excel import must identify and extract only:
+
+- Student Name.
+- Branch.
+
+### Flexible column identification
+
+Support reasonable column-name variations.
+
+Name examples:
+
+- Name
+- Student
+- Student Name
+- STUDENT NAME
+- Full Name
+
+Branch examples:
+
+- Branch
+- Department
+- Department Name
+- Programme
+- Program
+
+Column identification must be case-insensitive and must ignore unnecessary spaces and formatting differences.
+
+Do not depend on unrelated columns.
+
+Validate:
+
+- Missing student names.
+- Missing branches.
+- Empty rows.
+- Duplicate records within the uploaded file.
+- Invalid data.
+- Existing duplicate accounts where relevant.
+
+Show an import preview before provisioning.
+
+Do not create accounts until the HOD confirms the import.
+
+## B. TG batch creation
+
+When TGs is selected, provide a separate TG roster import workflow.
+
+The TG import must focus on TG Name.
+
+Validate missing names, duplicate entries and existing accounts.
+
+Do not accidentally treat a TG roster as a student roster.
+
+---
+
+# SECTION 6 — REAL FIREBASE AUTHENTICATION ACCOUNT PROVISIONING
+
+This is one of the most important requirements.
+
+Generated student and TG credentials must be actual Firebase Authentication credentials.
+
+A Firestore invitation record or a generated Excel row is not an authentication account.
+
+## A. Student account generation
+
+For each valid student, generate an institutional login ID in this format:
+
+`normalizedname + random alphanumeric suffix + @sistec.com`
+
+Example:
+
+`rahul527@sistec.com`
+
+Rules:
+
+- No plus signs.
+- No spaces.
+- No unnecessary separators.
+- Use a sufficiently unpredictable random suffix.
+- Check uniqueness against existing Firebase Authentication accounts and application records.
+- Regenerate if a collision occurs.
+- Never use the student's name alone.
+
+Generate a strong cryptographically secure initial password.
+
+Create a REAL Firebase Authentication Email/Password account using:
+
+- Generated institutional login ID.
+- Generated initial password.
+
+Associate the resulting Firebase Authentication UID with:
+
+- `users/{uid}`
+- `studentProfiles/{uid}`
+- The correct academic batch.
+- Any relevant existing invitation or provisioning records.
+
+Assign the authoritative role `STUDENT`.
+
+Set the appropriate onboarding state:
+
+`mustChangePassword: true`
+
+Ensure that the account is linked to the correct branch and batch.
+
+## B. TG account generation
+
+Generate TG institutional login IDs in this format:
+
+`normalizedname + random alphanumeric suffix + @tg.com`
+
+Example:
+
+`amit184@tg.com`
+
+Generate a strong initial password.
+
+Create an actual Firebase Authentication Email/Password account.
+
+Associate its UID with:
+
+- `users/{uid}`
+- `tgProfiles/{uid}`
+- `tgDirectory/{uid}`
+- Relevant application records.
+
+Assign the authoritative role `TG`.
+
+Set:
+
+`mustChangePassword: true`
+
+## C. Credential export
+
+After successful provisioning, generate a downloadable Excel file.
+
+Student Excel must contain:
+
+- Student Name.
+- Branch.
+- Batch Number.
+- Institutional Login ID.
+- Initial Password.
+
+TG Excel must contain:
+
+- TG Name.
+- Institutional Login ID.
+- Initial Password.
+
+Only include successfully provisioned accounts.
+
+Show:
+
+- Total rows processed.
+- Successfully created accounts.
+- Failed accounts.
+- Duplicate records.
+- Validation errors.
+
+Generate credentials securely.
+
+Never store plaintext passwords permanently in Firestore, logs, GitHub or frontend configuration.
+
+Generate the credential export as a controlled, temporary artifact.
+
+Prevent repeated imports from accidentally creating duplicate accounts.
+
+---
+
+# SECTION 7 — STUDENTS DASHBOARD
+
+The Students dashboard must be accessible through the left navigation.
+
+## A. Batch selection
+
+At the top, provide a batch selection dropdown.
+
+Fetch existing batches from Firestore.
+
+When the HOD selects a batch, fetch and display only students belonging to that batch.
+
+The student list must be updated dynamically.
+
+## B. Student information list
+
+Display a structured list or table containing the available student information.
+
+Include an action named:
+
+**View Vault**
+
+Each student must have their own View Vault option.
+
+## C. Student View Vault
+
+When the HOD opens a student's View Vault, display:
+
+- Student Name.
+- Branch.
+- Batch.
+- Institutional Login ID.
+- Account status.
+- Password-change status.
+- Profile completion status.
+- Contact TG.
+- Parent Contact Number.
+- Student contact number.
+- Other relevant information already available in Firestore.
+
+If information has not yet been provided, display:
+
+`Pending`
+
+Examples:
+
+- Contact TG: Pending.
+- Parent Contact Number: Pending.
+- Contact Number: Pending.
+- Profile Registration: Pending.
+
+Do not display misleading blank values.
+
+### Important password-vault security requirement
+
+Firebase Authentication does not allow retrieval of an existing user's original password.
+
+Never store plaintext passwords permanently in Firestore simply to make them visible in View Vault.
+
+The View Vault must display:
+
+- Institutional login ID.
+- Account creation/provisioning status.
+- Initial credential delivery status, if available.
+- Current password-management status.
+- HOD password reset action.
+
+Initial passwords may be displayed in the secure credential export at the time of account creation, but must not be permanently retrievable as plaintext from the database.
+
+If the HOD needs to give a student a new password, use the secure HOD password-reset functionality described below.
+
+---
+
+# SECTION 8 — HOD-ONLY STUDENT PASSWORD RESET
+
+The HOD must be able to change any student's actual Firebase Authentication password.
+
+This is not a Firestore password-field update.
+
+Workflow:
+
+1. HOD opens Students.
+2. HOD selects the academic batch.
+3. HOD selects a student.
+4. HOD opens View Vault.
+5. HOD selects Change Password.
+6. HOD enters a new password.
+7. Application validates the new password.
+8. Trusted backend verifies the authenticated HOD identity and authorization.
+9. Trusted backend updates the actual Firebase Authentication password.
+10. The operation is recorded in the audit trail.
+11. The HOD receives confirmation only after the backend confirms success.
+
+The new password must become the actual password used for future Firebase Authentication login.
+
+The old password must no longer authenticate the account.
+
+The HOD must be the only role permitted to perform this operation.
+
+Students and TGs must not be able to call the underlying privileged operation directly.
+
+If appropriate, revoke the affected user's existing refresh tokens so the password reset takes effect securely across sessions.
+
+Never expose Firebase Admin SDK credentials to the frontend.
+
+---
+
+# SECTION 9 — TG DASHBOARD MANAGEMENT
+
+The TG management interface must be accessible through the left navigation.
+
+Display a structured list of all provisioned TG accounts.
+
+Include:
+
+- TG Name.
+- Institutional Login ID.
+- Account status.
+- Profile completion status.
+- Other available information.
+- View Vault action.
+
+## A. TG View Vault
+
+The HOD must be able to open each TG's View Vault.
+
+Display:
+
+- TG Name.
+- Institutional Login ID.
+- Account status.
+- Profile completion status.
+- Contact details, if available.
+- Password-change status.
+- Other relevant TG profile information.
+
+Display `Pending` for information not yet supplied.
+
+Never expose the current plaintext password.
+
+## B. HOD-only TG password reset
+
+Provide a Change Password action.
+
+The implementation must use the same secure trusted backend principles as student password reset.
+
+The HOD must be able to:
+
+1. Select a TG.
+2. Open View Vault.
+3. Enter a new password.
+4. Submit the operation.
+5. Have the backend verify HOD authorization.
+6. Update the actual Firebase Authentication password.
+7. Record the event in the audit trail.
+
+The new password must become effective in Firebase Authentication.
+
+## C. TG account deletion
+
+Provide a Delete TG Account option accessible exclusively to HOD.
+
+Before deletion:
+
+- Show a confirmation dialog.
+- Identify the TG being deleted.
+- Explain that the account will lose access.
+- Prevent accidental deletion.
+
+The operation must use a trusted backend.
+
+The backend must:
+
+1. Verify the HOD's authenticated identity.
+2. Verify authoritative HOD privileges.
+3. Verify that the target is actually a TG.
+4. Prevent deletion of the HOD account.
+5. Handle existing student assignments.
+6. Handle relevant pending gate pass requests.
+7. Preserve historical audit events.
+8. Disable or delete the actual Firebase Authentication account.
+9. Update the TG's application account status.
+10. Prevent the deleted/disabled TG from accessing protected application features.
+
+Prefer a safe deactivation or soft-deletion strategy where necessary to preserve historical records and relationships.
+
+Do not blindly delete Firestore records that are referenced by old gate passes or audit events.
+
+The application must not leave an active Firebase Authentication account behind after a successful deletion operation.
+
+---
+
+# SECTION 10 — AUTHENTICATION REDESIGN
+
+Implement exactly three role-based authentication arrangements.
+
+## A. HOD authentication
+
+HOD must use:
+
+- Predefined institutional email.
+- Predefined initial password.
+- Firebase Authentication Email/Password provider.
+
+HOD must not use Google Sign-In.
+
+HOD email and role must be protected from ordinary application changes.
+
+HOD must not be able to modify their own administrative role or create another HOD through a frontend operation.
+
+The initial HOD password must never be hardcoded into frontend source code or GitHub.
+
+HOD must have a dedicated, secure email-link password recovery mechanism using their registered, deliverable email address.
+
+The HOD recovery process must not permit students or TGs to obtain HOD privileges.
+
+## B. Student authentication
+
+Students log in using their generated institutional login ID and initial password.
+
+Example:
+
+`rahul527@sistec.com`
+
+These must be the actual Firebase Authentication Email/Password credentials.
+
+## C. TG authentication
+
+TGs log in using their generated institutional login ID and initial password.
+
+Example:
+
+`amit184@tg.com`
+
+These must be the actual Firebase Authentication Email/Password credentials.
+
+Remove Google Sign-In as a student/TG authentication substitute where it conflicts with this institutional credential system.
+
+Do not allow unauthenticated self-registration to create privileged accounts.
+
+All student and TG accounts must originate from authorized HOD provisioning.
+
+---
+
+# SECTION 11 — MANDATORY FIRST-LOGIN PASSWORD CHANGE
+
+This applies to both students and TGs.
+
+When a newly provisioned student or TG logs in for the first time:
+
+1. Firebase Authentication verifies the initial credentials.
+2. The application checks the trusted account onboarding status.
+3. A mandatory password-change screen appears.
+4. The user cannot access the normal dashboard until the process succeeds.
+5. The user enters a new password.
+6. The user confirms the new password.
+7. Validate password strength.
+8. Update the actual Firebase Authentication password.
+9. Update the trusted Firestore onboarding status to `mustChangePassword: false`.
+10. Complete any required profile-registration steps.
+11. Allow dashboard access only after the required onboarding steps are complete.
+
+The new password must persist in Firebase Authentication.
+
+The old initial password must stop working after successful password change.
+
+The mandatory screen must not be bypassable by changing React state, browser storage or direct client requests.
+
+If a password change fails, keep the user restricted from normal dashboard access.
+
+---
+
+# SECTION 12 — STUDENT AND TG PASSWORD RECOVERY POLICY
+
+Students and TGs must not have independent Forgot Password functionality.
+
+Remove:
+
+- Student Forgot Password link.
+- TG Forgot Password link.
+- Self-service student password reset.
+- Self-service TG password reset.
+- Unused recovery UI and endpoints that allow independent password recovery.
+
+If the existing first-time profile registration collects a personal recovery email, preserve the field and its privacy protections, but do not treat its presence as authorization for an independent password reset.
+
+The HOD remains responsible for student and TG password resets through their management dashboards.
+
+HOD's own administrator-only recovery remains separate and uses the registered real email address.
+
+Do not interfere with mandatory first-login password change.
+
+---
+
+# SECTION 13 — FIREBASE BACKEND AND PRIVILEGED OPERATION REQUIREMENTS
+
+This section is critical.
+
+The following operations must not be implemented as frontend-only logic:
+
+- HOD account provisioning.
+- Bulk student account creation.
+- Bulk TG account creation.
+- HOD student password reset.
+- HOD TG password reset.
+- TG account deletion.
+- Authoritative role assignment.
+- Sensitive account status changes.
+- Administrative audit events.
+
+Use an appropriately secured trusted backend with Firebase Admin SDK or another genuinely trusted server environment.
+
+Every privileged operation must:
+
+1. Authenticate the caller.
+2. Verify authoritative HOD privileges.
+3. Validate every input.
+4. Confirm the target account and role.
+5. Prevent unauthorized access.
+6. Use secure server-side operations.
+7. Write appropriate audit events.
+8. Return a clear success or failure result.
+
+Remember:
+
+Firebase Admin SDK bypasses Firestore Security Rules. Backend authorization must therefore be implemented independently in every privileged operation.
+
+## Spark-tier restriction
+
+We currently use Spark Free Tier.
+
+Do not enable Blaze billing.
+
+Do not put Firebase Admin credentials or service-account keys into frontend code.
+
+Do not create an insecure browser-based substitute merely to avoid Cloud Functions billing.
+
+If Cloud Functions deployment, trusted account administration or another required backend capability is blocked by the current Firebase plan:
+
+- Identify the exact blocked operation.
+- Explain why it requires a trusted backend.
+- Identify the service and billing limitation.
+- Preserve the current working implementation.
+- Do not claim the operation is completed.
+- Provide the safest supported implementation path.
+- Wait for my explicit permission before enabling paid infrastructure.
+
+If a genuinely secure existing backend environment can perform the required operation without changing the billing plan, inspect and use it appropriately.
+
+---
+
+# SECTION 14 — FIRESTORE DATABASE AND SECURITY RULES
+
+Inspect the existing 10-collection database schema.
+
+Preserve existing collections wherever possible.
+
+Modify or add fields and collections only when required.
+
+Potentially relevant existing collections include:
+
+- `users`
+- `admins`
+- `invites`
+- `batches`
+- `tgDirectory`
+- `tgProfiles`
+- `studentProfiles`
+- `studentRequestLocks`
+- `gatePassRequests`
+- `gatePassAuditEvents`
+
+Ensure the database supports:
+
+- Institutional login IDs.
+- Firebase Authentication UID mapping.
+- Role and account status.
+- Batch and branch association.
+- Provisioning status.
+- Mandatory password-change status.
+- Profile completion status.
+- Credential delivery status without storing plaintext passwords.
+- TG assignments.
+- Password-reset audit events.
+- TG deactivation/deletion status.
+- Existing gate pass workflow.
+
+Security Rules must enforce:
+
+- Default deny.
+- Authenticated access.
+- Role-specific permissions.
+- Ownership restrictions.
+- Field allowlists.
+- Type validation.
+- Protected administrative fields.
+- Protection against role manipulation.
+- Protection against unauthorized password-management metadata changes.
+- Protection against unauthorized TG deletion.
+- Immutable audit events.
+- Valid gate pass state transitions.
+
+Students must never be able to modify their own role or administrative privileges.
+
+TGs must never be able to access HOD-only operations.
+
+Only HOD must be able to manage student and TG accounts.
+
+Update Firestore indexes if required.
+
+---
+
+# SECTION 15 — AUDIT TRAIL
+
+Preserve the existing Audit Trail functionality.
+
+Add appropriate events for:
+
+- HOD account provisioning, where applicable.
+- Student batch creation.
+- TG provisioning.
+- Successful account creation.
+- Failed provisioning attempts.
+- HOD student password reset.
+- HOD TG password reset.
+- TG account deletion or deactivation.
+- Student profile completion.
+- TG profile completion.
+- Gate pass approvals.
+
+Audit records should contain appropriate metadata such as:
+
+- Actor UID.
+- Actor role.
+- Target UID.
+- Operation.
+- Timestamp.
+- Relevant record identifier.
+- Outcome.
+
+Never log plaintext passwords, password hashes, authentication tokens, service-account secrets or other credentials.
+
+Audit events must not be editable or deletable by ordinary users.
+
+---
+
+# SECTION 16 — FRONTEND AND USER EXPERIENCE
+
+Preserve the existing visual identity.
+
+Implement the requested changes consistently across desktop and mobile layouts.
+
+### HOD
+
+- Permanent 20:80 navigation layout.
+- Five requested navigation items.
+- Organized Home page.
+- Separate Pending Approval and All Requests views.
+- Create Batch popup.
+- Student batch selection and management.
+- Student View Vault.
+- TG management and View Vault.
+- Password reset interfaces.
+- TG deletion confirmation.
+
+### Students
+
+- Existing login experience adapted to institutional ID and password.
+- Mandatory first-login password change.
+- Existing profile registration.
+- Existing gate pass workflow.
+
+### TGs
+
+- Existing login experience adapted to institutional ID and password.
+- Mandatory first-login password change.
+- Existing TG dashboard.
+- Existing assigned-student and gate pass approval functionality.
+
+All loading, validation, error and success states must reflect actual Firebase operations.
+
+Do not display success before the backend confirms the operation.
+
+---
+
+# SECTION 17 — TESTING AND VERIFICATION
+
+Test the complete application after implementation.
+
+## A. Authentication testing
+
+HOD:
+
+- Correct email and password.
+- Incorrect password.
+- HOD Google Sign-In must not grant access.
+- HOD email protection.
+- HOD password recovery.
+- Unauthorized role changes.
+
+Student:
+
+- Generated institutional login.
+- Initial password login.
+- Mandatory password change.
+- Old password rejection after change.
+- New password acceptance.
+- Student cannot access Forgot Password.
+- Student cannot change another account's password.
+
+TG:
+
+- Generated institutional login.
+- Initial password login.
+- Mandatory password change.
+- Old password rejection after change.
+- New password acceptance.
+- TG cannot access Forgot Password.
+- TG cannot change another account's password.
+
+## B. Account provisioning testing
+
+- Student Excel import.
+- TG Excel import.
+- Flexible student Name and Branch detection.
+- Unique login ID generation.
+- Actual Firebase Authentication account creation.
+- Correct UID-to-Firestore mapping.
+- Duplicate handling.
+- Credential Excel export.
+- Failed account creation handling.
+- Repeated import protection.
+
+## C. HOD management testing
+
+- HOD dashboard layout.
+- Navigation.
+- Existing statistics.
+- Pending Approval.
+- All Requests.
+- Student batch selection.
+- Student View Vault.
+- Pending information display.
+- HOD student password reset.
+- TG View Vault.
+- HOD TG password reset.
+- TG account deletion/deactivation.
+
+## D. Gate pass testing
+
+- Student request submission.
+- TG approval.
+- HOD approval.
+- Real-time synchronization.
+- No rejection controls.
+- No rejection transitions for new requests.
+- Correct 30-minute validity.
+- Existing historical records remain accessible.
+
+## E. Security testing
+
+Test direct unauthorized operations, not only frontend visibility.
+
+Attempt:
+
+- Student performing HOD operations.
+- TG performing HOD operations.
+- Student changing their role.
+- TG changing their role.
+- Unauthorized password resets.
+- Unauthorized account deletion.
+- Unauthorized credential provisioning.
+- Unauthorized Firestore document changes.
+- Unauthorized access to private profiles.
+- Unauthorized access to other users' information.
+
+## F. Build and test commands
+
+Execute:
+
+`npm run build`
+
+`npm run lint`
+
+`npm test`
+
+Run Firestore Emulator tests where supported.
+
+If Java or another dependency is unavailable, clearly report the limitation and provide the exact steps needed to execute the tests elsewhere.
+
+Never report an unexecuted test as passed.
+
+---
+
+# SECTION 18 — DOCUMENTATION
+
+Update the existing documentation files:
+
+- `docs/IMPLEMENTATION_STATUS.md`
+- `docs/DATABASE_SCHEMA.md`
+- `docs/FIREBASE_ARCHITECTURE.md`
+- `docs/SECURITY_IMPLEMENTATION.md`
+
+Document:
+
+- Updated HOD authentication.
+- Student and TG institutional authentication.
+- Account provisioning.
+- Mandatory password changes.
+- Password reset authorization.
+- TG account deletion.
+- Database schema modifications.
+- Updated Security Rules.
+- Backend operations.
+- Audit events.
+- Spark-tier limitations.
+- Testing results.
+- Remaining incomplete work.
+
+Do not document planned features as completed features.
+
+---
+
+# SECTION 19 — FINAL IMPLEMENTATION REPORT
+
+At the end, give me a detailed report with these categories.
+
+### A. Implemented and tested
+
+List every feature that is genuinely implemented and successfully tested.
+
+### B. Implemented but not fully tested
+
+List features whose implementation exists but whose real Firebase behavior has not been verified.
+
+### C. Partially implemented
+
+List features where only some components are working.
+
+### D. Not implemented
+
+List features that remain outstanding.
+
+### E. Blocked by Firebase Spark limitations
+
+List operations that cannot safely be deployed with the current plan.
+
+### F. Firebase changes
+
+Report:
+
+- Collections modified.
+- New fields.
+- New collections, if any.
+- Security Rules changes.
+- Index changes.
+- Authentication configuration changes.
+- Backend functions or services.
+- Any required manual configuration.
+
+### G. Existing functionality verification
+
+Explicitly confirm whether the following continue working:
+
+- Student login.
+- TG login.
+- HOD login.
+- Student onboarding.
+- TG onboarding.
+- Batch management.
+- Excel import.
+- Credential export.
+- Gate pass submission.
+- TG approval.
+- HOD approval.
+- Real-time dashboards.
+- Audit Trail.
+- Thirty-minute active pass.
+- Cross-device persistence.
+
+### H. Final production readiness
+
+State whether the application is ready for:
+
+- Local testing.
+- Controlled pilot testing.
+- Department-wide deployment.
+- Public production deployment.
+
+Do not call the application production-ready unless the required infrastructure, authentication, authorization and security tests have actually passed.
+
+---
+
+# FINAL EXECUTION INSTRUCTION
+
+Begin by inspecting the existing codebase and creating a detailed gap analysis.
+
+Then implement the requested changes in controlled stages.
+
+After each stage:
+
+1. Verify the affected frontend.
+2. Verify business logic.
+3. Verify backend operations.
+4. Verify Firebase Authentication.
+5. Verify Firestore persistence.
+6. Verify Security Rules.
+7. Run relevant tests.
+8. Confirm that unrelated existing functionality remains intact.
+
+If a required feature cannot be securely implemented under the current Spark plan, stop that specific operation and report the limitation rather than introducing an insecure workaround.
+
+**The final objective is to transform the existing application into a fully integrated, persistent and secure system while preserving every existing working feature that is not explicitly changed in this specification.**

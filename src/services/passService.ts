@@ -1,90 +1,91 @@
-import { GatePassRequest, GatePassStatus } from '../types';
-import { auditService } from './auditService';
+import {
+  collection,
+  doc,
+  getDoc,
+  query,
+  where,
+  writeBatch,
+  serverTimestamp,
+  onSnapshot,
+  Unsubscribe,
+} from 'firebase/firestore';
+import {
+  db,
+  OperationType,
+  handleFirestoreError,
+  timestampToMillis,
+} from '../firebase';
+import { GatePassRequest, UserRole } from '../types';
+import { buildAuditEventDoc } from './auditService';
 
-const PASSES_STORAGE_KEY = 'sistec_gate_passes';
-const LOCKS_STORAGE_KEY = 'sistec_student_locks';
+const REQUESTS_COL = 'gatePassRequests';
+const LOCKS_COL = 'studentRequestLocks';
+const AUDIT_COL = 'gatePassAuditEvents';
+const PASS_VALIDITY_MS = 30 * 60 * 1000;
+
+function mapRequestDoc(data: Record<string, unknown>, id: string): GatePassRequest {
+  const passActivatedAt = data.passActivatedAt
+    ? timestampToMillis(data.passActivatedAt)
+    : undefined;
+  const expiresAt = passActivatedAt ? passActivatedAt + PASS_VALIDITY_MS : undefined;
+
+  return {
+    id: (data.id as string) || id,
+    gatePassNo: data.gatePassNo as string,
+    studentUid: data.studentUid as string,
+    studentName: data.studentName as string,
+    studentLoginId: data.studentLoginId as string,
+    branch: data.branch as string,
+    academicBatch: data.academicBatch as string,
+    parentContact: data.parentContact as string,
+    photoUrl: data.photoUrl as string,
+    reason: data.reason as string,
+    status: data.status as GatePassRequest['status'],
+    createdAt: timestampToMillis(data.createdAt),
+    updatedAt: timestampToMillis(data.updatedAt),
+    tgUid: data.tgUid as string,
+    tgName: data.tgName as string,
+    tgDecision: data.tgDecision as GatePassRequest['tgDecision'],
+    tgDecidedAt: data.tgDecidedAt ? timestampToMillis(data.tgDecidedAt) : undefined,
+    tgRejectionReason: data.tgRejectionReason as string | undefined,
+    hodUid: data.hodUid as string | undefined,
+    hodName: data.hodName as string | undefined,
+    hodDecision: data.hodDecision as GatePassRequest['hodDecision'],
+    hodDecidedAt: data.hodDecidedAt ? timestampToMillis(data.hodDecidedAt) : undefined,
+    hodRejectionReason: data.hodRejectionReason as string | undefined,
+    passActivatedAt,
+    expiresAt,
+  };
+}
 
 export const passService = {
-  getRequests(): GatePassRequest[] {
-    try {
-      const data = localStorage.getItem(PASSES_STORAGE_KEY);
-      if (!data) return [];
-      const list: GatePassRequest[] = JSON.parse(data);
+  subscribeRequests(
+    uid: string,
+    role: UserRole,
+    callback: (requests: GatePassRequest[]) => void
+  ): Unsubscribe {
+    const colRef = collection(db, REQUESTS_COL);
+    const q =
+      role === 'HOD'
+        ? colRef
+        : role === 'TG'
+        ? query(colRef, where('tgUid', '==', uid))
+        : query(colRef, where('studentUid', '==', uid));
 
-      // Auto-expire active passes where now >= expiresAt
-      const now = Date.now();
-      let changed = false;
-      list.forEach(p => {
-        if (p.status === 'APPROVED_ACTIVE' && p.expiresAt && now >= p.expiresAt) {
-          p.status = 'EXPIRED';
-          changed = true;
-          // Release lock
-          this.releaseLock(p.studentUid);
-        }
-      });
-
-      if (changed) {
-        localStorage.setItem(PASSES_STORAGE_KEY, JSON.stringify(list));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => mapRequestDoc(d.data(), d.id));
+        list.sort((a, b) => b.createdAt - a.createdAt);
+        callback(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
       }
-
-      return list;
-    } catch {
-      return [];
-    }
+    );
   },
 
-  hasUnresolvedRequest(studentUid: string): boolean {
-    const locks = this.getLocks();
-    const lock = locks[studentUid];
-    if (!lock) return false;
-
-    // Check if the pass locked has actually expired
-    const all = this.getRequests();
-    const req = all.find(r => r.id === lock.requestId);
-    if (!req) return false;
-
-    if (req.status === 'PENDING_TG' || req.status === 'PENDING_HOD') {
-      return true;
-    }
-
-    if (req.status === 'APPROVED_ACTIVE') {
-      if (req.expiresAt && Date.now() < req.expiresAt) {
-        return true;
-      }
-    }
-
-    return false;
-  },
-
-  getLocks(): Record<string, { requestId: string; status: GatePassStatus; createdAt: number }> {
-    try {
-      const data = localStorage.getItem(LOCKS_STORAGE_KEY);
-      return data ? JSON.parse(data) : {};
-    } catch {
-      return {};
-    }
-  },
-
-  acquireLock(studentUid: string, requestId: string, status: GatePassStatus) {
-    const locks = this.getLocks();
-    locks[studentUid] = {
-      requestId,
-      status,
-      createdAt: Date.now()
-    };
-    localStorage.setItem(LOCKS_STORAGE_KEY, JSON.stringify(locks));
-  },
-
-  releaseLock(studentUid: string) {
-    const locks = this.getLocks();
-    delete locks[studentUid];
-    localStorage.setItem(LOCKS_STORAGE_KEY, JSON.stringify(locks));
-  },
-
-  /**
-   * Submit new request with 1-unresolved-request rule enforcement
-   */
-  createRequest(data: {
+  async createRequest(data: {
     studentUid: string;
     studentName: string;
     studentLoginId: string;
@@ -95,191 +96,283 @@ export const passService = {
     reason: string;
     tgUid: string;
     tgName: string;
-  }): { success: boolean; request?: GatePassRequest; error?: string } {
-    if (this.hasUnresolvedRequest(data.studentUid)) {
-      return {
-        success: false,
-        error: 'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.'
-      };
+  }): Promise<{ success: boolean; request?: GatePassRequest; error?: string }> {
+    const lockRef = doc(db, LOCKS_COL, data.studentUid);
+    let lockSnap;
+    try {
+      lockSnap = await getDoc(lockRef);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${LOCKS_COL}/${data.studentUid}`);
     }
 
-    const requests = this.getRequests();
-    const timestamp = Date.now();
-    const randomSuffix = Math.floor(10000 + Math.random() * 90000);
-    const gatePassNo = `GP2025-${randomSuffix}`;
+    if (lockSnap.exists()) {
+      const lock = lockSnap.data();
+      const lockStatus = lock.status as string;
+      const activatedMs = lock.passActivatedAt ? timestampToMillis(lock.passActivatedAt) : 0;
 
-    const newRequest: GatePassRequest = {
+      if (
+        lockStatus === 'APPROVED_ACTIVE' &&
+        activatedMs > 0 &&
+        Date.now() >= activatedMs + PASS_VALIDITY_MS + 4000
+      ) {
+        // Expire the completed pass and release lock first
+        await this.expirePass(
+          lock.activeRequestId,
+          data.studentUid,
+          data.studentUid,
+          'STUDENT',
+          data.studentName
+        );
+      } else if (
+        lockStatus === 'APPROVED_ACTIVE' &&
+        activatedMs > 0 &&
+        Date.now() >= activatedMs + PASS_VALIDITY_MS
+      ) {
+        return {
+          success: false,
+          error:
+            'Your previous gate pass is finalizing expiration on the server. Please wait 5 seconds and submit again.',
+        };
+      } else {
+        return {
+          success: false,
+          error:
+            'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.',
+        };
+      }
+    }
+
+    const year = new Date().getFullYear();
+    const randomBytes = new Uint32Array(1);
+    crypto.getRandomValues(randomBytes);
+    const randomSuffix = 10000 + (randomBytes[0] % 90000);
+    const gatePassNo = `GP${year}-${randomSuffix}`;
+
+    const reqRef = doc(db, REQUESTS_COL, gatePassNo);
+    const batch = writeBatch(db);
+
+    const reqPayload = {
       id: gatePassNo,
       gatePassNo,
       studentUid: data.studentUid,
-      studentName: data.studentName,
-      studentLoginId: data.studentLoginId,
-      branch: data.branch,
-      academicBatch: data.academicBatch,
-      parentContact: data.parentContact,
+      studentName: data.studentName.trim().slice(0, 100),
+      studentLoginId: data.studentLoginId.trim().slice(0, 128),
+      branch: data.branch.trim().slice(0, 100),
+      academicBatch: data.academicBatch.trim().slice(0, 60),
+      parentContact: data.parentContact.trim().slice(0, 15),
       photoUrl: data.photoUrl,
-      reason: data.reason,
-      status: 'PENDING_TG',
-      createdAt: timestamp,
-      updatedAt: timestamp,
+      reason: data.reason.trim().slice(0, 250),
+      status: 'PENDING_TG' as const,
       tgUid: data.tgUid,
-      tgName: data.tgName,
+      tgName: data.tgName.trim().slice(0, 100),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     };
 
-    requests.unshift(newRequest);
-    localStorage.setItem(PASSES_STORAGE_KEY, JSON.stringify(requests));
+    batch.set(reqRef, reqPayload);
+    batch.set(lockRef, {
+      studentUid: data.studentUid,
+      activeRequestId: gatePassNo,
+      status: 'PENDING_TG',
+      tgUid: data.tgUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
-    // Acquire lock
-    this.acquireLock(data.studentUid, newRequest.id, 'PENDING_TG');
-
-    // Audit log
-    auditService.logEvent({
-      requestId: newRequest.id,
+    const audit = buildAuditEventDoc({
+      requestId: gatePassNo,
       actorUid: data.studentUid,
       actorRole: 'STUDENT',
       actorName: data.studentName,
       action: 'REQUEST_CREATED',
       toStatus: 'PENDING_TG',
-      metadata: { reason: data.reason, assignedTg: data.tgName }
+      metadata: { reason: reqPayload.reason, assignedTg: reqPayload.tgName },
     });
+    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
-    return { success: true, request: newRequest };
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `${REQUESTS_COL}/${gatePassNo}`);
+    }
+
+    return {
+      success: true,
+      request: {
+        ...reqPayload,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    };
   },
 
-  /**
-   * TG Approval
-   */
-  tgApprove(requestId: string, tgUid: string, tgName: string): boolean {
-    const requests = this.getRequests();
-    const req = requests.find(r => r.id === requestId);
-    if (!req || req.status !== 'PENDING_TG' || req.tgUid !== tgUid) return false;
+  async tgApprove(
+    requestId: string,
+    studentUid: string,
+    tgUid: string,
+    tgName: string,
+    studentName: string
+  ): Promise<void> {
+    const reqRef = doc(db, REQUESTS_COL, requestId);
+    const lockRef = doc(db, LOCKS_COL, studentUid);
+    const [reqSnap, lockSnap] = await Promise.all([getDoc(reqRef), getDoc(lockRef)]);
 
-    const timestamp = Date.now();
-    req.status = 'PENDING_HOD';
-    req.tgDecision = 'APPROVED';
-    req.tgDecidedAt = timestamp;
-    req.updatedAt = timestamp;
+    if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_TG') {
+      throw new Error('This gate pass request is no longer pending TG review.');
+    }
 
-    localStorage.setItem(PASSES_STORAGE_KEY, JSON.stringify(requests));
-    this.acquireLock(req.studentUid, req.id, 'PENDING_HOD');
+    const batch = writeBatch(db);
 
-    auditService.logEvent({
-      requestId: req.id,
+    batch.update(reqRef, {
+      status: 'PENDING_HOD',
+      tgDecision: 'APPROVED',
+      tgDecidedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (
+      lockSnap.exists() &&
+      lockSnap.data()?.activeRequestId === requestId &&
+      lockSnap.data()?.status === 'PENDING_TG'
+    ) {
+      batch.update(lockRef, {
+        status: 'PENDING_HOD',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const audit = buildAuditEventDoc({
+      requestId,
       actorUid: tgUid,
       actorRole: 'TG',
       actorName: tgName,
       action: 'TG_APPROVED',
       fromStatus: 'PENDING_TG',
       toStatus: 'PENDING_HOD',
-      metadata: { studentName: req.studentName }
+      metadata: { studentName },
     });
+    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
-    return true;
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+    }
   },
 
-  /**
-   * TG Rejection
-   */
-  tgReject(requestId: string, tgUid: string, tgName: string, reason?: string): boolean {
-    const requests = this.getRequests();
-    const req = requests.find(r => r.id === requestId);
-    if (!req || req.status !== 'PENDING_TG' || req.tgUid !== tgUid) return false;
+  async hodApprove(
+    requestId: string,
+    studentUid: string,
+    hodUid: string,
+    hodName: string,
+    studentName: string
+  ): Promise<void> {
+    const reqRef = doc(db, REQUESTS_COL, requestId);
+    const lockRef = doc(db, LOCKS_COL, studentUid);
+    const [reqSnap, lockSnap] = await Promise.all([getDoc(reqRef), getDoc(lockRef)]);
 
-    const timestamp = Date.now();
-    req.status = 'REJECTED_TG';
-    req.tgDecision = 'REJECTED';
-    req.tgDecidedAt = timestamp;
-    req.tgRejectionReason = reason || 'Not approved by Teacher Guardian';
-    req.updatedAt = timestamp;
+    if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_HOD') {
+      throw new Error('This gate pass request is no longer awaiting HOD approval.');
+    }
 
-    localStorage.setItem(PASSES_STORAGE_KEY, JSON.stringify(requests));
-    // Release lock so student can submit again
-    this.releaseLock(req.studentUid);
+    const batch = writeBatch(db);
 
-    auditService.logEvent({
-      requestId: req.id,
-      actorUid: tgUid,
-      actorRole: 'TG',
-      actorName: tgName,
-      action: 'TG_REJECTED',
-      fromStatus: 'PENDING_TG',
-      toStatus: 'REJECTED_TG',
-      metadata: { rejectionReason: req.tgRejectionReason }
+    batch.update(reqRef, {
+      status: 'APPROVED_ACTIVE',
+      hodUid,
+      hodName: hodName.trim().slice(0, 100),
+      hodDecision: 'APPROVED',
+      hodDecidedAt: serverTimestamp(),
+      passActivatedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
 
-    return true;
-  },
+    if (
+      lockSnap.exists() &&
+      lockSnap.data()?.activeRequestId === requestId &&
+      lockSnap.data()?.status === 'PENDING_HOD'
+    ) {
+      batch.update(lockRef, {
+        status: 'APPROVED_ACTIVE',
+        passActivatedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
 
-  /**
-   * HOD Final Approval: strictly 30 minutes validity
-   */
-  hodApprove(requestId: string, hodUid: string, hodName: string): boolean {
-    const requests = this.getRequests();
-    const req = requests.find(r => r.id === requestId);
-    if (!req || req.status !== 'PENDING_HOD') return false;
-
-    const timestamp = Date.now();
-    const validityMs = 30 * 60 * 1000; // EXACTLY 30 MINUTES
-    const expiresAt = timestamp + validityMs;
-
-    req.status = 'APPROVED_ACTIVE';
-    req.hodDecision = 'APPROVED';
-    req.hodUid = hodUid;
-    req.hodName = hodName;
-    req.hodDecidedAt = timestamp;
-    req.passActivatedAt = timestamp;
-    req.expiresAt = expiresAt;
-    req.updatedAt = timestamp;
-
-    localStorage.setItem(PASSES_STORAGE_KEY, JSON.stringify(requests));
-    this.acquireLock(req.studentUid, req.id, 'APPROVED_ACTIVE');
-
-    auditService.logEvent({
-      requestId: req.id,
+    const audit = buildAuditEventDoc({
+      requestId,
       actorUid: hodUid,
       actorRole: 'HOD',
       actorName: hodName,
       action: 'HOD_APPROVED',
       fromStatus: 'PENDING_HOD',
       toStatus: 'APPROVED_ACTIVE',
-      metadata: { expiresAt, studentName: req.studentName }
+      metadata: { studentName, validityMinutes: 30 },
     });
+    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
-    return true;
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+    }
   },
 
-  /**
-   * HOD Rejection
-   */
-  hodReject(requestId: string, hodUid: string, hodName: string, reason?: string): boolean {
-    const requests = this.getRequests();
-    const req = requests.find(r => r.id === requestId);
-    if (!req || req.status !== 'PENDING_HOD') return false;
+  async expirePass(
+    requestId: string,
+    studentUid: string,
+    actorUid: string,
+    actorRole: UserRole,
+    actorName: string
+  ): Promise<void> {
+    const reqRef = doc(db, REQUESTS_COL, requestId);
+    const lockRef = doc(db, LOCKS_COL, studentUid);
+    const [reqSnap, lockSnap] = await Promise.all([getDoc(reqRef), getDoc(lockRef)]);
 
-    const timestamp = Date.now();
-    req.status = 'REJECTED_HOD';
-    req.hodDecision = 'REJECTED';
-    req.hodUid = hodUid;
-    req.hodName = hodName;
-    req.hodDecidedAt = timestamp;
-    req.hodRejectionReason = reason || 'Not approved by HOD';
-    req.updatedAt = timestamp;
+    if (!reqSnap.exists() || reqSnap.data()?.status !== 'APPROVED_ACTIVE') {
+      return;
+    }
 
-    localStorage.setItem(PASSES_STORAGE_KEY, JSON.stringify(requests));
-    this.releaseLock(req.studentUid);
+    const activatedTs = reqSnap.data()?.passActivatedAt;
+    if (!activatedTs) {
+      return;
+    }
 
-    auditService.logEvent({
-      requestId: req.id,
-      actorUid: hodUid,
-      actorRole: 'HOD',
-      actorName: hodName,
-      action: 'HOD_REJECTED',
-      fromStatus: 'PENDING_HOD',
-      toStatus: 'REJECTED_HOD',
-      metadata: { rejectionReason: req.hodRejectionReason }
+    const activatedMs = timestampToMillis(activatedTs);
+    if (Date.now() < activatedMs + PASS_VALIDITY_MS + 4000) {
+      return;
+    }
+
+    const batch = writeBatch(db);
+
+    batch.update(reqRef, {
+      status: 'EXPIRED',
+      updatedAt: serverTimestamp(),
     });
 
-    return true;
-  }
-};
+    if (
+      lockSnap.exists() &&
+      lockSnap.data()?.activeRequestId === requestId &&
+      lockSnap.data()?.status === 'APPROVED_ACTIVE'
+    ) {
+      batch.delete(lockRef);
+    }
 
+    const audit = buildAuditEventDoc({
+      requestId,
+      actorUid,
+      actorRole,
+      actorName,
+      action: 'PASS_EXPIRED',
+      fromStatus: 'APPROVED_ACTIVE',
+      toStatus: 'EXPIRED',
+    });
+    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+    }
+  },
+};

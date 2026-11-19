@@ -1,18 +1,58 @@
+import {
+  collection,
+  doc,
+  setDoc,
+  query,
+  where,
+  onSnapshot,
+  serverTimestamp,
+  Unsubscribe,
+} from 'firebase/firestore';
+import {
+  db,
+  auth,
+  OperationType,
+  handleFirestoreError,
+  timestampToMillis,
+} from '../firebase';
 import { AuditEvent, UserRole, GatePassStatus } from '../types';
 
-const AUDIT_STORAGE_KEY = 'sistec_audit_events';
+const AUDIT_COLLECTION = 'gatePassAuditEvents';
+
+export function buildAuditEventDoc(event: {
+  requestId?: string;
+  actorUid: string;
+  actorRole: UserRole;
+  actorName: string;
+  action: AuditEvent['action'];
+  fromStatus?: GatePassStatus | string;
+  toStatus?: GatePassStatus | string;
+  metadata?: Record<string, unknown>;
+}) {
+  const randomPart = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
+  const id = `audit_${Date.now()}_${randomPart}`.slice(0, 120);
+
+  const payload: Record<string, unknown> = {
+    id,
+    actorUid: event.actorUid,
+    actorRole: event.actorRole,
+    actorName: (event.actorName || 'User').slice(0, 100),
+    action: event.action,
+    timestamp: serverTimestamp(),
+  };
+
+  if (event.requestId) payload.requestId = event.requestId.slice(0, 128);
+  if (event.fromStatus) payload.fromStatus = String(event.fromStatus).slice(0, 40);
+  if (event.toStatus) payload.toStatus = String(event.toStatus).slice(0, 40);
+  if (event.metadata && Object.keys(event.metadata).length > 0) {
+    payload.metadata = event.metadata;
+  }
+
+  return { id, payload };
+}
 
 export const auditService = {
-  getAuditLogs(): AuditEvent[] {
-    try {
-      const data = localStorage.getItem(AUDIT_STORAGE_KEY);
-      return data ? JSON.parse(data) : [];
-    } catch {
-      return [];
-    }
-  },
-
-  logEvent(event: {
+  async logEvent(event: {
     requestId?: string;
     actorUid: string;
     actorRole: UserRole;
@@ -20,24 +60,49 @@ export const auditService = {
     action: AuditEvent['action'];
     fromStatus?: GatePassStatus | string;
     toStatus?: GatePassStatus | string;
-    metadata?: Record<string, any>;
-  }): AuditEvent {
-    const newEvent: AuditEvent = {
-      id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      timestamp: Date.now(),
-      ...event,
-    };
-
-    const logs = this.getAuditLogs();
-    logs.unshift(newEvent);
-    // Persist up to 500 events
+    metadata?: Record<string, unknown>;
+  }): Promise<void> {
+    if (!auth.currentUser) return;
+    const { id, payload } = buildAuditEventDoc(event);
     try {
-      localStorage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(logs.slice(0, 500)));
-    } catch (e) {
-      console.warn('Could not persist audit event to local storage', e);
+      await setDoc(doc(db, AUDIT_COLLECTION, id), payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `${AUDIT_COLLECTION}/${id}`);
     }
+  },
 
-    return newEvent;
-  }
+  subscribeAuditLogs(
+    uid: string,
+    role: UserRole,
+    callback: (logs: AuditEvent[]) => void
+  ): Unsubscribe {
+    const colRef = collection(db, AUDIT_COLLECTION);
+    const q = role === 'HOD' ? colRef : query(colRef, where('actorUid', '==', uid));
+
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const events: AuditEvent[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: data.id || d.id,
+            requestId: data.requestId,
+            actorUid: data.actorUid,
+            actorRole: data.actorRole,
+            actorName: data.actorName,
+            action: data.action,
+            fromStatus: data.fromStatus,
+            toStatus: data.toStatus,
+            timestamp: timestampToMillis(data.timestamp),
+            metadata: data.metadata,
+          };
+        });
+        events.sort((a, b) => b.timestamp - a.timestamp);
+        callback(events.slice(0, 300));
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, AUDIT_COLLECTION);
+      }
+    );
+  },
 };
-

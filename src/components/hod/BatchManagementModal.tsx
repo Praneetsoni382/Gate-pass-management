@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Layers, PlusCircle, Archive, CheckCircle2 } from 'lucide-react';
+import { X, Layers, PlusCircle, Archive, CheckCircle2, AlertCircle } from 'lucide-react';
 import { AcademicBatch } from '../../types';
 import { batchService } from '../../services/batchService';
 
@@ -24,24 +24,47 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
   const [batchName, setBatchName] = useState('');
   const [academicYear, setAcademicYear] = useState('');
   const [department, setDepartment] = useState('First Year Engineering');
+  const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!batchName.trim() || !academicYear.trim()) return;
-
-    batchService.createBatch(batchName.trim(), academicYear.trim(), department, hodUid, hodName);
-    setBatchName('');
-    setAcademicYear('');
-    setShowCreateForm(false);
-    onBatchUpdated();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await batchService.createBatch(
+        batchName.trim(),
+        academicYear.trim(),
+        department,
+        hodUid,
+        hodName
+      );
+      setBatchName('');
+      setAcademicYear('');
+      setShowCreateForm(false);
+      onBatchUpdated();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to create batch.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleArchive = (batchId: string) => {
-    if (confirm('Are you sure you want to archive this batch? Historical gate pass records and student accounts will be preserved.')) {
-      batchService.archiveBatch(batchId, hodUid, hodName);
+  const handleArchive = async (batch: AcademicBatch) => {
+    setError(null);
+    setSubmitting(true);
+    try {
+      await batchService.archiveBatch(batch.id, batch.name, hodUid, hodName);
+      setConfirmArchiveId(null);
       onBatchUpdated();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to archive batch.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -54,15 +77,27 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
             <Layers className="w-5 h-5 text-yellow-400" />
             <h3 className="font-bold text-lg">Academic Batch Management</h3>
           </div>
-          <button onClick={onClose} className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800">
+          <button
+            onClick={onClose}
+            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         <div className="p-6 space-y-5">
+          {error && (
+            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-500" />
+              <span>{error}</span>
+            </div>
+          )}
+
           {/* Create Button Toggle */}
           <div className="flex items-center justify-between">
-            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Department Batches</h4>
+            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+              Department Batches
+            </h4>
             {!showCreateForm && (
               <button
                 onClick={() => setShowCreateForm(true)}
@@ -76,11 +111,16 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
 
           {/* Create Form */}
           {showCreateForm && (
-            <form onSubmit={handleCreate} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
+            <form
+              onSubmit={handleCreate}
+              className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs"
+            >
               <div className="font-bold text-slate-800">New Academic Batch</div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-slate-500 font-medium mb-1">Batch Name (e.g. 2026–30)</label>
+                  <label className="block text-slate-500 font-medium mb-1">
+                    Batch Name (e.g. 2026–30)
+                  </label>
                   <input
                     type="text"
                     required
@@ -124,16 +164,17 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 bg-blue-600 text-white rounded-lg font-bold shadow-sm hover:bg-blue-700"
+                  disabled={submitting}
+                  className="px-4 py-1.5 bg-blue-600 text-white rounded-lg font-bold shadow-sm hover:bg-blue-700 disabled:opacity-50"
                 >
-                  Save Batch
+                  {submitting ? 'Saving…' : 'Save Batch'}
                 </button>
               </div>
             </form>
           )}
 
           {/* Batches List */}
-          <div className="space-y-2">
+          <div className="space-y-2 max-h-64 overflow-y-auto">
             {batches.map((batch) => (
               <div
                 key={batch.id}
@@ -152,19 +193,38 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
                       {batch.status}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-500 mt-0.5">{batch.departmentId} • {batch.academicYear}</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {batch.departmentId} • {batch.academicYear}
+                  </p>
                 </div>
 
-                {batch.status === 'ACTIVE' && (
-                  <button
-                    onClick={() => handleArchive(batch.id)}
-                    className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-amber-700 p-2 rounded-lg hover:bg-amber-50 transition-all"
-                    title="Archive batch without deleting records"
-                  >
-                    <Archive className="w-4 h-4" />
-                    <span>Archive</span>
-                  </button>
-                )}
+                {batch.status === 'ACTIVE' &&
+                  (confirmArchiveId === batch.id ? (
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <button
+                        disabled={submitting}
+                        onClick={() => handleArchive(batch)}
+                        className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        onClick={() => setConfirmArchiveId(null)}
+                        className="px-2 py-1 border border-slate-300 rounded-lg text-slate-600"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => setConfirmArchiveId(batch.id)}
+                      className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-amber-700 p-2 rounded-lg hover:bg-amber-50 transition-all"
+                      title="Archive batch without deleting records"
+                    >
+                      <Archive className="w-4 h-4" />
+                      <span>Archive</span>
+                    </button>
+                  ))}
               </div>
             ))}
           </div>

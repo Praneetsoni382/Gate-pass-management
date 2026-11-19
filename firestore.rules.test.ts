@@ -1,0 +1,528 @@
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import * as XLSX from 'xlsx';
+import {
+  studentRequestSchema,
+  studentProfileSchema,
+  tgProfileSchema,
+  changePasswordSchema,
+} from './src/types';
+import {
+  generateStudentLoginId,
+  generateTGLoginId,
+  generateTemporaryPassword,
+  makeSafeDocId,
+} from './src/utils/idGenerator';
+import { formatCountdown, getRemainingSeconds } from './src/utils/date';
+import { excelService } from './src/services/excelService';
+
+const rootDir = process.cwd();
+const rulesText = fs.readFileSync(path.join(rootDir, 'firestore.rules'), 'utf8');
+const blueprint = JSON.parse(
+  fs.readFileSync(path.join(rootDir, 'firebase-blueprint.json'), 'utf8')
+);
+const appletConfig = JSON.parse(
+  fs.readFileSync(path.join(rootDir, 'firebase-applet-config.json'), 'utf8')
+);
+const firebaserc = JSON.parse(fs.readFileSync(path.join(rootDir, '.firebaserc'), 'utf8'));
+const firebaseJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'firebase.json'), 'utf8'));
+
+function walkFiles(dir: string, exts: RegExp): string[] {
+  const results: string[] = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) results.push(...walkFiles(full, exts));
+    else if (exts.test(entry.name)) results.push(full);
+  }
+  return results;
+}
+
+describe('1. Firebase Project Identity, Email/Password Isolation & Secret Hygiene', () => {
+  it('connects strictly to ai-studio-project-gatepass in asia-south1', () => {
+    expect(appletConfig.projectId).toBe('ai-studio-project-gatepass');
+    expect(appletConfig.messagingSenderId).toBe('443360314362');
+    expect(appletConfig.firestoreDatabaseId).toBe(
+      'ai-studio-gatepassmanageme-7a072f0f-ab23-4b32-8495-2f0917393bf8'
+    );
+    expect(firebaserc.projects.default).toBe('ai-studio-project-gatepass');
+    expect(firebaseJson.firestore.location).toBe('asia-south1');
+    expect(firebaseJson.firestore.database).toBe(appletConfig.firestoreDatabaseId);
+  });
+
+  it('has permanently removed Google Sign-In, legacy project refs, localStorage, and 6-digit OTP logic from src/ & server/', () => {
+    const srcFiles = walkFiles(path.join(rootDir, 'src'), /\.(ts|tsx)$/);
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content).not.toContain('sistec-gatepass-9481');
+      expect(content).not.toContain('localStorage');
+      expect(content).not.toContain('GoogleAuthProvider');
+      expect(content).not.toContain('signInWithPopup');
+      expect(content).not.toContain('loginWithGoogle');
+      expect(content).not.toContain('otpCodeSchema');
+      expect(content).not.toContain('Send 6-Digit Code');
+      expect(content).not.toContain('requestRecoveryVerification');
+      expect(content.toLowerCase()).not.toContain('pranjali');
+    }
+    const serverRecoveryText = fs.readFileSync(
+      path.join(rootDir, 'server/recoveryService.ts'),
+      'utf8'
+    );
+    expect(serverRecoveryText).not.toContain('recoveryVerificationTokens');
+    expect(serverRecoveryText).not.toContain('request-verification');
+    expect(serverRecoveryText).not.toContain('verify-and-finalize');
+    expect(rulesText.toLowerCase()).not.toContain('pranjali');
+
+    const firebaseText = fs.readFileSync(path.join(rootDir, 'src/firebase.ts'), 'utf8');
+    const authServiceText = fs.readFileSync(
+      path.join(rootDir, 'src/services/authService.ts'),
+      'utf8'
+    );
+    expect(firebaseText).toContain('getRecoveryAuth');
+    expect(firebaseText).toContain('inMemoryPersistence');
+    expect(authServiceText).toContain('sendSignInLinkToEmail');
+    expect(authServiceText).toContain('signInWithEmailLink');
+    expect(authServiceText).toContain('deleteUser');
+  });
+});
+
+describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
+  it('enforces global default-deny, strict Email/Password provider, and fixed HOD identity', () => {
+    expect(rulesText).toMatch(/match \/\{document=\*\*\}[\s\S]*allow read, write: if false;/);
+    expect(rulesText).toContain("request.auth.token.firebase.sign_in_provider == 'password'");
+    expect(rulesText).toContain("request.auth.token.email == 'praneetsoni20480@gmail.com'");
+  });
+
+  it('prevents self-role escalation, public signup, and password/profile gate bypass', () => {
+    expect(rulesText).toContain('incoming().role == existing().role');
+    expect(rulesText).toContain('incoming().loginId == existing().loginId');
+    expect(rulesText).toContain('incoming().accountStatus == existing().accountStatus');
+    expect(rulesText).toContain("incoming().role in ['TG', 'STUDENT']");
+    expect(rulesText).toContain('getUserData().mustChangePassword == false');
+    expect(rulesText).toContain('getUserData().profileCompleted == true');
+    expect(rulesText).toContain('isCompletedTG()');
+    expect(rulesText).toContain('isCompletedStudent()');
+    expect(rulesText).toContain("!data.recoveryEmail.matches('.*@(sistec|tg)\\\\.com$')");
+  });
+
+  it('isolates PII in studentProfiles/tgProfiles away from blanket reads', () => {
+    expect(rulesText).toMatch(/match \/studentProfiles\/\{uid\}[\s\S]*allow get: if isSignedIn\(\)/);
+    expect(rulesText).toContain('existing().assignedTgUid == request.auth.uid');
+    expect(rulesText).toMatch(
+      /match \/tgProfiles\/\{uid\}[\s\S]*allow get: if isSignedIn\(\) && isValidId\(uid\) && \(request\.auth\.uid == uid \|\| isHOD\(\)\)/
+    );
+    expect(rulesText).toMatch(
+      /match \/tgProfiles\/\{uid\}[\s\S]*allow list: if isSignedIn\(\) && \(existing\(\)\.uid == request\.auth\.uid \|\| isHOD\(\)\)/
+    );
+    expect(rulesText).not.toContain('&& existing().uid is string');
+  });
+
+  it('enforces atomic one-request lock and server-authoritative 30-minute pass expiry', () => {
+    expect(rulesText).toContain(
+      'existsAfter(/databases/$(database)/documents/studentRequestLocks/$(request.auth.uid))'
+    );
+    expect(rulesText).toContain(
+      'existsAfter(/databases/$(database)/documents/gatePassRequests/$(incoming().activeRequestId))'
+    );
+    expect(rulesText).toContain('incoming().passActivatedAt == request.time');
+    expect(rulesText).toContain(
+      "request.time >= existing().passActivatedAt + duration.value(30, 'm')"
+    );
+  });
+
+  it('enforces strict state machine, ghost-field prevention (hasOnly), and immutable audit logs', () => {
+    expect(rulesText).toContain('data.keys().hasOnly([');
+    expect(rulesText).toContain("incoming().status in ['PENDING', 'CLAIMED']");
+    expect(rulesText).toContain("incoming().status == 'PENDING_TG'");
+    expect(rulesText).toContain("incoming().status == 'PENDING_HOD'");
+    expect(rulesText).toContain("incoming().status == 'APPROVED_ACTIVE'");
+    expect(rulesText).toContain("incoming().status == 'EXPIRED'");
+    expect(rulesText).toMatch(
+      /match \/gatePassAuditEvents\/\{eventId\}[\s\S]*allow update, delete: if false;/
+    );
+  });
+
+  it('covers all 12 blueprint Firestore collections inside firestore.rules', () => {
+    const collections = Object.keys(blueprint.firestore).map((p) => p.split('/')[1]);
+    expect(collections.length).toBe(12);
+    for (const col of collections) {
+      expect(rulesText).toContain(`match /${col}/`);
+    }
+    expect(rulesText).not.toContain('recoveryVerificationTokens');
+  });
+});
+
+describe('3. Client Zod Schema Validation', () => {
+  it('rejects short/empty or oversized gate pass reasons', () => {
+    expect(studentRequestSchema.safeParse({ reason: 'ok' }).success).toBe(false);
+    expect(studentRequestSchema.safeParse({ reason: 'x'.repeat(251) }).success).toBe(false);
+    expect(
+      studentRequestSchema.safeParse({ reason: 'Medical checkup at nearby clinic with parent' })
+        .success
+    ).toBe(true);
+  });
+
+  it('enforces 10-digit Indian phone numbers and required fields on Student profiles', () => {
+    const valid = {
+      fullName: 'Aarav Patel',
+      contactNumber: '9876543210',
+      parentContact: '9876543211',
+      branch: 'Computer Science & Engineering',
+      batchId: 'batch_2025_29',
+      assignedTgUid: 'tg_uid_123',
+    };
+    expect(studentProfileSchema.safeParse(valid).success).toBe(true);
+    expect(studentProfileSchema.safeParse({ ...valid, contactNumber: '12345' }).success).toBe(false);
+    expect(studentProfileSchema.safeParse({ ...valid, parentContact: '12345' }).success).toBe(false);
+  });
+
+  it('validates TG profile and enforces strong password complexity', () => {
+    expect(
+      tgProfileSchema.safeParse({
+        fullName: 'Prof. Sharma',
+        contactNumber: '9826012345',
+      }).success
+    ).toBe(true);
+
+    expect(
+      tgProfileSchema.safeParse({
+        fullName: 'Prof. Sharma',
+        contactNumber: '12345',
+      }).success
+    ).toBe(false);
+
+    expect(
+      changePasswordSchema.safeParse({
+        newPassword: 'weak',
+        confirmPassword: 'weak',
+      }).success
+    ).toBe(false);
+  });
+});
+
+describe('4. ID Generation (4-char suffix), Date Countdown & Strict Excel Roster Parsing', () => {
+  it('generates unique 4-char institutional IDs, strong temp passwords, and safe doc IDs', () => {
+    for (let i = 0; i < 10; i++) {
+      const pw = generateTemporaryPassword();
+      expect(
+        changePasswordSchema.safeParse({ newPassword: pw, confirmPassword: pw }).success
+      ).toBe(true);
+    }
+    expect(generateStudentLoginId('Aarav Patel')).toMatch(/^aaravpatel[a-z0-9]{4}@sistec\.com$/);
+    expect(generateTGLoginId('Dr. Neha Verma')).toMatch(/^drnehaverma[a-z0-9]{4}@tg\.com$/);
+    expect(makeSafeDocId('inv', 'User@Example.COM!')).toMatch(/^[a-zA-Z0-9_-]+$/);
+  });
+
+  it('computes countdown timers accurately', () => {
+    const future = Date.now() + 90_000;
+    const rem = getRemainingSeconds(future);
+    expect(rem).toBeGreaterThanOrEqual(88);
+    expect(rem).toBeLessThanOrEqual(90);
+    expect(formatCountdown(125)).toBe('02:05');
+    expect(formatCountdown(0)).toBe('00:00');
+  });
+
+  it('parses Student Excel with Student Name + Branch, ignores unrelated columns, and skips duplicates', async () => {
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['Student Name', 'Branch', 'Personal Email', 'Favorite Color'],
+      ['Riya Sharma', 'CSE', 'ignored@example.com', 'Blue'],
+      ['Riya Sharma', 'CSE', 'duplicate@example.com', 'Red'],
+      ['Existing Student', 'CSE', 'ignored2@example.com', 'Yellow'],
+      ['', 'ECE', '', 'Green'],
+    ]);
+    XLSX.utils.book_append_sheet(wb, ws, 'Students');
+    const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+    const result = await excelService.parseStudentExcel(
+      buf,
+      '2025 – 29',
+      new Set(),
+      new Set(['existing student|cse|2025 – 29'])
+    );
+    expect(result.summary.totalRows).toBe(4);
+    expect(result.summary.validRows).toBe(1);
+    expect(result.summary.duplicatesSkipped).toBe(2);
+    expect(result.summary.invalidRows).toBe(3); // 2 duplicates + 1 invalid blank-name row
+    expect(result.rows[0].loginId).toMatch(/^riyasharma[a-z0-9]{4}@sistec\.com$/);
+    expect(result.rows[1].isDuplicate).toBe(true);
+    expect(result.rows[2].isDuplicate).toBe(true);
+    expect(result.rows[3].isValid).toBe(false);
+  });
+
+  it('parses TG Excel with TG Name, ignores extra columns, and detects existing TG duplicates', async () => {
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['TG Name', 'Department', 'Notes'],
+      ['Prof. Arvind Kumar', 'CSE', 'Senior TG'],
+      ['Prof. Existing TG', 'IT', 'Already imported'],
+    ]);
+    XLSX.utils.book_append_sheet(wb, ws, 'TGs');
+    const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+    const result = await excelService.parseTGExcel(
+      buf,
+      new Set(),
+      new Set(['prof. existing tg'])
+    );
+    expect(result.summary.totalRows).toBe(2);
+    expect(result.summary.validRows).toBe(1);
+    expect(result.summary.duplicatesSkipped).toBe(1);
+    expect(result.rows[0].loginId).toMatch(/^profarvindku[a-z0-9]{4}@tg\.com$/);
+    expect(result.rows[1].isDuplicate).toBe(true);
+    expect(result.rows[1].isValid).toBe(false);
+  });
+
+  it('matches flexible student header aliases (Full Name, Department Name, Programme)', async () => {
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['Full Name', 'Department Name', 'Roll No'],
+      ['Karan Verma', 'Artificial Intelligence', '0187CS251001'],
+    ]);
+    XLSX.utils.book_append_sheet(wb, ws, 'Roster');
+    const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+    const result = await excelService.parseStudentExcel(
+      buf,
+      '2025-29',
+      new Set(),
+      new Set()
+    );
+    expect(result.summary.validRows).toBe(1);
+    expect(result.summary.detectedNameCol).toBe('Full Name');
+    expect(result.summary.detectedBranchCol).toBe('Department Name');
+    expect(result.rows[0].branch).toBe('Artificial Intelligence');
+    expect(result.rows[0].batchName).toBe('2025-29');
+  });
+});
+
+describe('5. Permanent Removal of Rejection Workflow & Lock Preservation', () => {
+  it('blocks new TG/HOD rejection transitions in firestore.rules while preserving historical read schemas', () => {
+    expect(rulesText).not.toContain('Action: TG Reject');
+    expect(rulesText).not.toContain('Action: HOD Reject');
+    expect(rulesText).not.toContain("incoming().status == 'REJECTED_TG'");
+    expect(rulesText).not.toContain("incoming().status == 'REJECTED_HOD'");
+    expect(rulesText).toContain(
+      "data.status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE', 'REJECTED_TG', 'REJECTED_HOD', 'EXPIRED']"
+    );
+    // Unresolved request locks may only be deleted after APPROVED_ACTIVE + 30m
+    expect(rulesText).toMatch(
+      /match \/studentRequestLocks\/\{uid\}[\s\S]*allow delete:[\s\S]*existing\(\)\.status == 'APPROVED_ACTIVE'/
+    );
+  });
+
+  it('removes tgReject/hodReject service methods and all Reject UI controls in src/', () => {
+    const passServiceText = fs.readFileSync(path.join(rootDir, 'src/services/passService.ts'), 'utf8');
+    expect(passServiceText).not.toContain('async tgReject(');
+    expect(passServiceText).not.toContain('async hodReject(');
+    expect(passServiceText).not.toContain('REJECTED_TG');
+    expect(passServiceText).not.toContain('REJECTED_HOD');
+
+    const appText = fs.readFileSync(path.join(rootDir, 'src/App.tsx'), 'utf8');
+    expect(appText).not.toContain('openRejectModal');
+    expect(appText).not.toContain('submitRejectModal');
+    expect(appText).not.toContain('Reject Gate Pass');
+  });
+});
+
+describe('6. Student & TG View Vault Helpers ("Pending" Fallback & Batch Merging)', () => {
+  it('builds Student and TG Vault records with explicit Pending values for uncompleted onboarding', async () => {
+    const { buildStudentVaultRecords, buildTGVaultRecords } = await import('./src/utils/vaultHelpers');
+    const batches = [
+      {
+        id: 'batch_2025_29',
+        name: '2025-29',
+        academicYear: '2025-2029',
+        departmentId: 'First Year Engineering',
+        status: 'ACTIVE' as const,
+        createdAt: 1000,
+        updatedAt: 1000,
+        createdBy: 'hod_1',
+      },
+    ];
+    const studentUser = {
+      uid: 'stu_1',
+      loginId: 'rahul527@sistec.com',
+      role: 'STUDENT' as const,
+      displayName: 'Rahul Sharma',
+      accountStatus: 'ACTIVE' as const,
+      profileCompleted: false,
+      mustChangePassword: true,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const tgUser = {
+      uid: 'tg_1',
+      loginId: 'amit184@tg.com',
+      role: 'TG' as const,
+      displayName: 'Prof. Amit',
+      accountStatus: 'ACTIVE' as const,
+      profileCompleted: false,
+      mustChangePassword: true,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const invites = [
+      {
+        id: 'inv_1',
+        loginId: 'rahul527@sistec.com',
+        displayName: 'Rahul Sharma',
+        role: 'STUDENT' as const,
+        branch: 'CSE',
+        batchId: 'batch_2025_29',
+        batchName: '2025-29',
+        status: 'CLAIMED' as const,
+        claimedByUid: 'stu_1',
+        createdBy: 'hod_1',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    const stuVault = buildStudentVaultRecords([studentUser], invites, [], batches);
+    expect(stuVault).toHaveLength(1);
+    expect(stuVault[0].branch).toBe('CSE');
+    expect(stuVault[0].batchName).toBe('2025-29');
+    expect(stuVault[0].assignedTgName).toBe('Pending');
+    expect(stuVault[0].parentContact).toBe('Pending');
+    expect(stuVault[0].contactNumber).toBe('Pending');
+    expect(stuVault[0].profileStatusLabel).toBe('Pending');
+    expect(stuVault[0].recoveryEmailVerified).toBe(false);
+
+    const tgVault = buildTGVaultRecords([tgUser], [], [], batches);
+    expect(tgVault).toHaveLength(1);
+    expect(tgVault[0].contactNumber).toBe('Pending');
+    expect(tgVault[0].profileStatusLabel).toBe('Pending');
+    expect(tgVault[0].recoveryEmailVerified).toBe(false);
+  });
+});
+
+describe('7. Permanent Student/TG Purge Architecture (Firestore + Server + Cloud Functions)', () => {
+  it('enforces fixed HOD email check and permanent Student/TG purge in functions/src/index.ts, server, and views', () => {
+    const fnText = fs.readFileSync(path.join(rootDir, 'functions/src/index.ts'), 'utf8');
+    expect(fnText).toContain("FIXED_HOD_EMAIL = 'praneetsoni20480@gmail.com'");
+    expect(fnText).toContain('hodPurgeUserAccount');
+    expect(fnText).toContain('hodDeleteTgAccount');
+    expect(fnText).not.toContain('hodResetUserPassword');
+    expect(fnText).toContain('deleteUser(targetUid)');
+    expect(fnText).toContain('Cannot delete the HOD administrator account.');
+
+    const studentsViewText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/StudentsManagementView.tsx'),
+      'utf8'
+    );
+    const tgsViewText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/TGsManagementView.tsx'),
+      'utf8'
+    );
+    expect(studentsViewText).not.toContain('Change Student Password');
+    expect(studentsViewText).not.toContain('resetUserPasswordByHOD');
+    expect(studentsViewText).toContain('purgeStudentAccountByHOD');
+    expect(studentsViewText).toContain('Confirm Permanent Purge');
+
+    expect(tgsViewText).not.toContain('Change TG Password');
+    expect(tgsViewText).not.toContain('resetUserPasswordByHOD');
+    expect(tgsViewText).toContain('purgeTGAccountByHOD');
+    expect(tgsViewText).toContain('Confirm Permanent Purge');
+  });
+});
+
+describe('8. Firebase Email Link Verification, Immutable Profiles & Institutional Reset Architecture', () => {
+  it('enforces one-time verified creation, immutable updates, and HOD-only permanent purge rules in firestore.rules', () => {
+    expect(rulesText).toMatch(
+      /match \/studentProfiles\/\{uid\}[\s\S]*incoming\(\)\.recoveryEmailVerified == true[\s\S]*allow update: if false;[\s\S]*allow delete: if isHOD\(\) && isValidId\(uid\);/
+    );
+    expect(rulesText).toMatch(
+      /match \/tgProfiles\/\{uid\}[\s\S]*!\('profileCompletedAt' in existing\(\)\)[\s\S]*allow delete: if isHOD\(\) && isValidId\(uid\);/
+    );
+    expect(rulesText).toMatch(
+      /match \/users\/\{uid\}[\s\S]*allow delete: if isHOD\(\)[\s\S]*uid != request\.auth\.uid[\s\S]*existing\(\)\.role in \['TG', 'STUDENT'\]/
+    );
+    expect(rulesText).toMatch(
+      /match \/gatePassRequests\/\{requestId\}[\s\S]*allow delete: if isHOD\(\) && isValidId\(requestId\);/
+    );
+    expect(rulesText).toMatch(
+      /match \/recoveryRateLimits\/\{limitId\}[\s\S]*allow read, write: if false;/
+    );
+    expect(rulesText).toMatch(
+      /match \/recoveryChallenges\/\{challengeId\}[\s\S]*allow read, write: if false;/
+    );
+    expect(rulesText).toContain("affectedKeys().hasOnly([\n              'mustChangePassword', 'updatedAt'");
+    expect(rulesText).toContain(
+      "affectedKeys().hasOnly([\n              'displayName', 'profileCompleted', 'recoveryEmail', 'recoveryEmailVerified', 'updatedAt'\n            ])"
+    );
+    expect(rulesText).toContain("affectedKeys().hasOnly(['accountStatus', 'updatedAt'])");
+  });
+
+  it('wires Firebase Email Link verification in Onboarding Modals & Password Recovery, removes Edit affordance, and wires ResetPasswordScreen', () => {
+    const appText = fs.readFileSync(path.join(rootDir, 'src/App.tsx'), 'utf8');
+    const loginText = fs.readFileSync(path.join(rootDir, 'src/pages/LoginPage.tsx'), 'utf8');
+    const studentModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/auth/ProfileSetupModal.tsx'),
+      'utf8'
+    );
+    const tgModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/auth/TGOnboardingModal.tsx'),
+      'utf8'
+    );
+    const serverText = fs.readFileSync(
+      path.join(rootDir, 'server/recoveryService.ts'),
+      'utf8'
+    );
+
+    expect(appText).toContain('Profile Locked');
+    expect(appText).toContain('ResetPasswordScreen');
+    expect(appText).toContain('isFirebaseEmailVerificationLink');
+    expect(appText).toContain('passwordRecoveryVerify');
+    expect(appText).toContain('isProfileModalOpen && !currentUser.profileCompleted');
+    expect(appText).not.toContain("{studentProfile ? 'Edit' : 'Complete Setup'}");
+    expect(studentModalText).toContain('Send Verification Link');
+    expect(studentModalText).toContain('completeRecoveryEmailLinkVerification');
+    expect(tgModalText).toContain('Send Verification Link');
+    expect(tgModalText).toContain('completeRecoveryEmailLinkVerification');
+    expect(loginText).toContain('Forgot Password?');
+    expect(loginText).not.toContain('HOD Forgot Password?');
+    expect(loginText).toContain('requestForgotPasswordRecovery');
+    expect(loginText).toContain('completePasswordResetWithEmailLink');
+    expect(serverText).toContain('/confirm-link-reset');
+    expect(serverText).toContain('/purge-auth-user');
+  });
+
+  it('validates recovery email exclusions, oobCode extraction, and sliding-window rate limits', async () => {
+    const {
+      validatePersonalRecoveryEmail,
+      extractOobCodeFromResetLink,
+      checkSlidingWindowMemoryLimit,
+    } = await import('./server/recoveryService');
+    const { recoveryEmailSchema } = await import('./src/types');
+
+    // Reject institutional domains & HOD email in both frontend Zod and backend validator
+    expect(validatePersonalRecoveryEmail('rahul1234@sistec.com').valid).toBe(false);
+    expect(validatePersonalRecoveryEmail('prof9876@tg.com').valid).toBe(false);
+    expect(validatePersonalRecoveryEmail('praneetsoni20480@gmail.com').valid).toBe(false);
+    expect(validatePersonalRecoveryEmail('student.personal@gmail.com').valid).toBe(true);
+
+    expect(recoveryEmailSchema.safeParse('rahul1234@sistec.com').success).toBe(false);
+    expect(recoveryEmailSchema.safeParse('prof9876@tg.com').success).toBe(false);
+    expect(recoveryEmailSchema.safeParse('praneetsoni20480@gmail.com').success).toBe(false);
+    expect(recoveryEmailSchema.safeParse('student.personal@gmail.com').success).toBe(true);
+
+    const sampleLink =
+      'https://ai-studio-project-gatepass.firebaseapp.com/__/auth/action?mode=resetPassword&oobCode=ABC_XYZ_999&apiKey=AIzaTest';
+    expect(extractOobCodeFromResetLink(sampleLink)).toBe('ABC_XYZ_999');
+    expect(extractOobCodeFromResetLink('not-a-url')).toBeNull();
+
+    const key = `unit_test_rl_${Date.now()}`;
+    expect(checkSlidingWindowMemoryLimit(key, 2, 60_000, 1000)).toBe(true);
+    expect(checkSlidingWindowMemoryLimit(key, 2, 60_000, 2000)).toBe(true);
+    expect(checkSlidingWindowMemoryLimit(key, 2, 60_000, 3000)).toBe(false);
+    expect(checkSlidingWindowMemoryLimit(key, 2, 60_000, 65_000)).toBe(true);
+
+    const authServiceText = fs.readFileSync(
+      path.join(rootDir, 'src/services/authService.ts'),
+      'utf8'
+    );
+    expect(authServiceText).toContain('normalizeFirebaseVerificationUrl');
+  });
+});

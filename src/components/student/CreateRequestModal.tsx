@@ -22,7 +22,7 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
@@ -37,29 +37,37 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
     }
 
     setIsSubmitting(true);
+    try {
+      const result = await passService.createRequest({
+        studentUid: studentProfile.uid,
+        studentName: studentProfile.fullName,
+        studentLoginId: studentProfile.loginId,
+        branch: studentProfile.branch,
+        academicBatch: studentProfile.batchName,
+        parentContact: studentProfile.parentContact,
+        photoUrl: studentProfile.photoUrl,
+        reason: reason.trim(),
+        tgUid: studentProfile.assignedTgUid,
+        tgName: studentProfile.assignedTgName,
+      });
 
-    const result = passService.createRequest({
-      studentUid: studentProfile.uid,
-      studentName: studentProfile.fullName,
-      studentLoginId: studentProfile.loginId,
-      branch: studentProfile.branch,
-      academicBatch: studentProfile.batchName,
-      parentContact: studentProfile.parentContact,
-      photoUrl: studentProfile.photoUrl,
-      reason: reason.trim(),
-      tgUid: studentProfile.assignedTgUid,
-      tgName: studentProfile.assignedTgName,
-    });
+      if (!result.success || !result.request) {
+        setError(result.error || 'Failed to submit request.');
+        return;
+      }
 
-    setIsSubmitting(false);
-
-    if (!result.success || !result.request) {
-      setError(result.error || 'Failed to submit request');
-      return;
+      setReason('');
+      onRequestCreated(result.request);
+      onClose();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit request to Firestore. Ensure your profile is complete.'
+      );
+    } finally {
+      setIsSubmitting(false);
     }
-
-    onRequestCreated(result.request);
-    onClose();
   };
 
   return (
@@ -157,7 +165,7 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
               className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-md transition-all disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>Submit to TG</span>
+              <span>{isSubmitting ? 'Submitting…' : 'Submit to TG'}</span>
             </button>
           </div>
         </form>
@@ -165,4 +173,3 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
     </div>
   );
 };
-

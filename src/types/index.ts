@@ -4,17 +4,17 @@ export type UserRole = 'HOD' | 'TG' | 'STUDENT';
 
 export type AccountStatus = 'INVITED' | 'ACTIVE' | 'DISABLED';
 
-export type GatePassStatus = 
-  | 'PENDING_TG' 
-  | 'PENDING_HOD' 
-  | 'APPROVED_ACTIVE' 
-  | 'REJECTED_TG' 
-  | 'REJECTED_HOD' 
+export type GatePassStatus =
+  | 'PENDING_TG'
+  | 'PENDING_HOD'
+  | 'APPROVED_ACTIVE'
+  | 'REJECTED_TG'
+  | 'REJECTED_HOD'
   | 'EXPIRED';
 
 export interface UserAccount {
   uid: string;
-  loginId: string; // e.g. abc+527@sistec.com or xyz+184@tg.com
+  loginId: string;
   role: UserRole;
   displayName: string;
   accountStatus: AccountStatus;
@@ -22,18 +22,47 @@ export interface UserAccount {
   mustChangePassword: boolean;
   recoveryEmail?: string;
   recoveryEmailVerified?: boolean;
+  inviteId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AccountInvite {
+  id: string;
+  loginId: string;
+  personalEmail?: string;
+  displayName: string;
+  role: 'TG' | 'STUDENT';
+  branch?: string;
+  batchId?: string;
+  batchName?: string;
+  assignedBatchIds?: string[];
+  status: 'PENDING' | 'CLAIMED' | 'REVOKED';
+  claimedByUid?: string;
+  createdBy: string;
   createdAt: number;
   updatedAt: number;
 }
 
 export interface AcademicBatch {
-  id: string; // e.g. "batch-2025-29"
-  name: string; // "2025–29"
+  id: string;
+  name: string;
   academicYear: string;
-  departmentId: string; // "First Year"
+  departmentId: string;
   status: 'ACTIVE' | 'ARCHIVED';
   createdAt: number;
+  updatedAt?: number;
   createdBy: string;
+}
+
+export interface TGDirectoryEntry {
+  uid: string;
+  fullName: string;
+  department?: string;
+  assignedBatchIds: string[];
+  active: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface StudentProfile {
@@ -47,12 +76,13 @@ export interface StudentProfile {
   assignedTgUid: string;
   assignedTgName: string;
   parentContact: string;
-  photoUrl: string; // Storage URL or data URL
-  photoPath: string; // Storage path in bucket
-  recoveryEmail: string;
-  recoveryEmailVerified: boolean;
+  photoUrl: string;
+  photoPath: string;
+  recoveryEmail?: string;
+  recoveryEmailVerified?: boolean;
   profileCompletedAt: number;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface TGProfile {
@@ -65,10 +95,11 @@ export interface TGProfile {
   recoveryEmailVerified?: boolean;
   profileCompletedAt?: number;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface GatePassRequest {
-  id: string; // e.g. "GP2025-29876"
+  id: string;
   gatePassNo: string;
   studentUid: string;
   studentName: string;
@@ -79,29 +110,23 @@ export interface GatePassRequest {
   photoUrl: string;
   reason: string;
   status: GatePassStatus;
-  
-  // Timestamps (milliseconds in client, Firestore Timestamp on backend)
+
   createdAt: number;
   updatedAt: number;
-  
-  // TG Approval details
+
   tgUid: string;
   tgName: string;
   tgDecision?: 'APPROVED' | 'REJECTED';
   tgDecidedAt?: number;
   tgRejectionReason?: string;
-  
-  // HOD Approval details
+
   hodUid?: string;
   hodName?: string;
   hodDecision?: 'APPROVED' | 'REJECTED';
   hodDecidedAt?: number;
   hodRejectionReason?: string;
-  
-  // Expiry (Strictly 30 minutes after hodDecidedAt)
+
   expiresAt?: number;
-  
-  // Pass activation timestamp
   passActivatedAt?: number;
 }
 
@@ -111,55 +136,85 @@ export interface AuditEvent {
   actorUid: string;
   actorRole: UserRole;
   actorName: string;
-  action: 
-    | 'ACCOUNT_PROVISIONED' 
-    | 'PASSWORD_CHANGED' 
-    | 'PROFILE_COMPLETED' 
+  action:
+    | 'ACCOUNT_PROVISIONED'
+    | 'PROVISIONING_FAILED'
+    | 'PASSWORD_CHANGED'
+    | 'HOD_PASSWORD_RESET'
+    | 'TG_DEACTIVATED'
+    | 'TG_DELETED'
+    | 'STUDENT_PURGED'
+    | 'TG_PURGED'
+    | 'PROFILE_COMPLETED'
     | 'RECOVERY_EMAIL_LINKED'
-    | 'REQUEST_CREATED' 
-    | 'TG_APPROVED' 
-    | 'TG_REJECTED' 
-    | 'HOD_APPROVED' 
-    | 'HOD_REJECTED' 
-    | 'PASS_EXPIRED' 
-    | 'BATCH_CREATED' 
+    | 'RECOVERY_EMAIL_VERIFIED'
+    | 'PASSWORD_RESET_REQUESTED'
+    | 'PASSWORD_RESET_EMAIL_SENT'
+    | 'PASSWORD_RESET_COMPLETED'
+    | 'INVALID_RECOVERY_ATTEMPT'
+    | 'REQUEST_CREATED'
+    | 'TG_APPROVED'
+    | 'TG_REJECTED'
+    | 'HOD_APPROVED'
+    | 'HOD_REJECTED'
+    | 'PASS_EXPIRED'
+    | 'BATCH_CREATED'
     | 'BATCH_ARCHIVED'
     | 'CREDENTIALS_EXPORTED';
   fromStatus?: GatePassStatus | string;
   toStatus?: GatePassStatus | string;
   timestamp: number;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 // Zod Validation Schemas
 export const studentRequestSchema = z.object({
-  reason: z.string().min(5, 'Reason must be at least 5 characters long').max(250, 'Reason cannot exceed 250 characters'),
+  reason: z
+    .string()
+    .min(5, 'Reason must be at least 5 characters long')
+    .max(250, 'Reason cannot exceed 250 characters'),
 });
 
 export const studentProfileSchema = z.object({
-  fullName: z.string().min(2, 'Name must be at least 2 characters'),
+  fullName: z.string().min(2, 'Name must be at least 2 characters').max(100),
   contactNumber: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit Indian phone number'),
   parentContact: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit Indian parent contact number'),
-  branch: z.string().min(1, 'Please select your branch'),
-  batchId: z.string().min(1, 'Please select your academic batch'),
-  assignedTgUid: z.string().min(1, 'Please select your assigned Teacher Guardian'),
-  recoveryEmail: z.string().email('Enter a valid personal recovery email address'),
+  branch: z.string().min(2, 'Please select your branch').max(100),
+  batchId: z.string().min(1, 'Please select your academic batch').max(128),
+  assignedTgUid: z.string().min(1, 'Please select your assigned Teacher Guardian').max(128),
 });
 
 export const tgProfileSchema = z.object({
-  fullName: z.string().min(2, 'Name must be at least 2 characters'),
+  fullName: z.string().min(2, 'Name must be at least 2 characters').max(100),
   contactNumber: z.string().regex(/^[6-9]\d{9}$/, 'Enter a valid 10-digit phone number'),
-  recoveryEmail: z.string().email('Enter a valid personal recovery email address'),
 });
 
-export const changePasswordSchema = z.object({
-  newPassword: z.string().min(8, 'Password must be at least 8 characters')
-    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
-    .regex(/[0-9]/, 'Password must contain at least one digit')
-    .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character'),
-  confirmPassword: z.string(),
-}).refine(data => data.newPassword === data.confirmPassword, {
-  message: "Passwords do not match",
-  path: ["confirmPassword"],
-});
+export const recoveryEmailSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .email('Enter a valid personal email address (e.g. name@gmail.com)')
+  .max(128, 'Recovery email is too long')
+  .refine(
+    (email) => !/@(sistec|tg)\.com$/i.test(email),
+    'Institutional IDs (@sistec.com / @tg.com) cannot be used as a personal recovery email'
+  )
+  .refine(
+    (email) => email !== 'praneetsoni20480@gmail.com',
+    'The fixed HOD institutional email cannot be registered as a Student/TG personal recovery email'
+  );
 
+export const changePasswordSchema = z
+  .object({
+    newPassword: z
+      .string()
+      .min(8, 'Password must be at least 8 characters')
+      .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
+      .regex(/[0-9]/, 'Password must contain at least one digit')
+      .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character'),
+    confirmPassword: z.string(),
+  })
+  .refine((data) => data.newPassword === data.confirmPassword, {
+    message: 'Passwords do not match',
+    path: ['confirmPassword'],
+  });

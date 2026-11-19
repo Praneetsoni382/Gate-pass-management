@@ -1,6 +1,6 @@
 /**
  * Excel parsing uses SheetJS (xlsx) for reading — universally reliable in browsers.
- * ExcelJS is kept ONLY for the credential export (write-only) function.
+ * ExcelJS is used ONLY for writing the provisioned credentials spreadsheet.
  */
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
@@ -18,6 +18,7 @@ export interface ImportedStudentRow {
   loginId: string;
   temporaryPassword: string;
   isValid: boolean;
+  isDuplicate?: boolean;
   errors: string[];
 }
 
@@ -27,6 +28,7 @@ export interface ImportedTGRow {
   loginId: string;
   temporaryPassword: string;
   isValid: boolean;
+  isDuplicate?: boolean;
   errors: string[];
 }
 
@@ -39,15 +41,13 @@ export interface ParseSummary {
   detectedBranchCol?: string;
 }
 
-// ─── Header normalisation helpers ───────────────────────────────────────────
-
 const STUDENT_NAME_HEADERS = [
   'student name', 'studentname', 'name', 'full name', 'fullname',
   'student', 'sname', 's name',
 ];
 
 const BRANCH_HEADERS = [
-  'branch', 'department', 'dept', 'course', 'programme', 'program',
+  'branch', 'department', 'department name', 'dept', 'course', 'programme', 'program',
 ];
 
 const TG_NAME_HEADERS = [
@@ -56,14 +56,23 @@ const TG_NAME_HEADERS = [
 ];
 
 function normalize(s: unknown): string {
-  return String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return String(s ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeIdentityKey(name: string, scope = ''): string {
+  const cleanName = name.trim().toLowerCase().replace(/\s+/g, ' ');
+  const cleanScope = scope.trim().toLowerCase().replace(/\s+/g, ' ');
+  return cleanScope ? `${cleanName}|${cleanScope}` : cleanName;
 }
 
 function findColIndex(headers: string[], candidates: string[]): number {
   return headers.findIndex((h) => candidates.includes(normalize(h)));
 }
 
-/** Read a SheetJS worksheet into an array-of-arrays (AOA). */
 function readWorksheet(fileBuffer: ArrayBuffer): string[][] {
   const uint8 = new Uint8Array(fileBuffer);
   const workbook = XLSX.read(uint8, { type: 'array', cellText: true, raw: false });
@@ -76,10 +85,9 @@ function readWorksheet(fileBuffer: ArrayBuffer): string[][] {
   const ws = workbook.Sheets[wsName];
 
   if (!ws || !ws['!ref']) {
-    throw new Error('The first worksheet appears to be empty. Please add student data before importing.');
+    throw new Error('The first worksheet appears to be empty. Please add data before importing.');
   }
 
-  // Convert to array-of-arrays; defval='' avoids undefined cells
   const aoa: unknown[][] = XLSX.utils.sheet_to_json(ws, {
     header: 1,
     defval: '',
@@ -90,13 +98,12 @@ function readWorksheet(fileBuffer: ArrayBuffer): string[][] {
   return aoa.map((row) => row.map((cell) => String(cell ?? '').trim()));
 }
 
-// ─── Student Import ──────────────────────────────────────────────────────────
-
 export const excelService = {
   async parseStudentExcel(
     fileBuffer: ArrayBuffer,
     selectedBatchName: string,
-    existingLoginIds: Set<string>
+    existingLoginIds: Set<string>,
+    existingStudentKeys: Set<string> = new Set()
   ): Promise<{ rows: ImportedStudentRow[]; summary: ParseSummary }> {
     const aoa = readWorksheet(fileBuffer);
 
@@ -105,28 +112,27 @@ export const excelService = {
     }
 
     const headerRow = aoa[0];
-
-    // Detect required columns
     const nameColIdx = findColIndex(headerRow, STUDENT_NAME_HEADERS);
     const branchColIdx = findColIndex(headerRow, BRANCH_HEADERS);
 
     if (nameColIdx === -1) {
       throw new Error(
         `Missing required column: "Student Name". ` +
-        `Detected headers: [${headerRow.filter(Boolean).join(', ')}]. ` +
-        `Accepted variations: ${STUDENT_NAME_HEADERS.slice(0, 5).join(', ')}.`
+          `Detected headers: [${headerRow.filter(Boolean).join(', ')}]. ` +
+          `Accepted variations: ${STUDENT_NAME_HEADERS.slice(0, 5).join(', ')}.`
       );
     }
 
     if (branchColIdx === -1) {
       throw new Error(
         `Missing required column: "Branch". ` +
-        `Detected headers: [${headerRow.filter(Boolean).join(', ')}]. ` +
-        `Accepted variations: ${BRANCH_HEADERS.slice(0, 4).join(', ')}.`
+          `Detected headers: [${headerRow.filter(Boolean).join(', ')}]. ` +
+          `Accepted variations: ${BRANCH_HEADERS.slice(0, 4).join(', ')}.`
       );
     }
 
-    const usedInSession = new Set<string>(existingLoginIds);
+    const usedIds = new Set<string>(existingLoginIds);
+    const seenStudents = new Set<string>(existingStudentKeys);
     const rows: ImportedStudentRow[] = [];
     let totalRows = 0;
     let duplicatesSkipped = 0;
@@ -136,34 +142,48 @@ export const excelService = {
       const rawName = row[nameColIdx] ?? '';
       const rawBranch = row[branchColIdx] ?? '';
 
-      // Skip completely blank rows
       if (!rawName && !rawBranch) continue;
       totalRows++;
 
       const fullName = rawName.trim();
       const branch = rawBranch.trim();
       const errors: string[] = [];
+      let isDuplicate = false;
 
       if (!fullName || fullName.length < 2) {
         errors.push('Student name is required (minimum 2 characters).');
+      } else if (fullName.length > 100) {
+        errors.push('Student name cannot exceed 100 characters.');
       }
-      if (!branch) {
+      if (!branch || branch.length < 2) {
         errors.push('Branch / Department is required.');
+      } else if (branch.length > 100) {
+        errors.push('Branch cannot exceed 100 characters.');
+      }
+
+      const identityKey = normalizeIdentityKey(fullName, `${branch}|${selectedBatchName}`);
+      if (fullName.length >= 2 && branch.length >= 2) {
+        if (seenStudents.has(identityKey)) {
+          isDuplicate = true;
+          duplicatesSkipped++;
+          errors.push('Duplicate student record (already in sheet or already provisioned in this batch).');
+        } else {
+          seenStudents.add(identityKey);
+        }
       }
 
       let loginId = '';
-      if (fullName && fullName.length >= 2) {
+      if (fullName.length >= 2 && errors.length === 0) {
         let attempts = 0;
         do {
           loginId = generateStudentLoginId(fullName);
           attempts++;
-        } while (usedInSession.has(loginId) && attempts < 200);
+        } while (usedIds.has(loginId) && attempts < 200);
 
-        if (usedInSession.has(loginId)) {
-          errors.push('Could not generate a unique login ID after 200 attempts — suffix space exhausted.');
-          duplicatesSkipped++;
+        if (usedIds.has(loginId)) {
+          errors.push('Could not generate a unique institutional login ID.');
         } else {
-          usedInSession.add(loginId);
+          usedIds.add(loginId);
         }
       }
 
@@ -177,6 +197,7 @@ export const excelService = {
         loginId,
         temporaryPassword,
         isValid: errors.length === 0,
+        isDuplicate,
         errors,
       });
     }
@@ -197,11 +218,10 @@ export const excelService = {
     };
   },
 
-  // ─── TG Import ─────────────────────────────────────────────────────────────
-
   async parseTGExcel(
     fileBuffer: ArrayBuffer,
-    existingLoginIds: Set<string>
+    existingLoginIds: Set<string>,
+    existingTgNames: Set<string> = new Set()
   ): Promise<{ rows: ImportedTGRow[]; summary: ParseSummary }> {
     const aoa = readWorksheet(fileBuffer);
 
@@ -215,12 +235,13 @@ export const excelService = {
     if (nameColIdx === -1) {
       throw new Error(
         `Missing required column: "TG Name" or "Name". ` +
-        `Detected headers: [${headerRow.filter(Boolean).join(', ')}]. ` +
-        `Accepted variations: ${TG_NAME_HEADERS.slice(0, 5).join(', ')}.`
+          `Detected headers: [${headerRow.filter(Boolean).join(', ')}]. ` +
+          `Accepted variations: ${TG_NAME_HEADERS.slice(0, 5).join(', ')}.`
       );
     }
 
-    const usedInSession = new Set<string>(existingLoginIds);
+    const usedIds = new Set<string>(existingLoginIds);
+    const seenTGs = new Set<string>(existingTgNames);
     const rows: ImportedTGRow[] = [];
     let totalRows = 0;
     let duplicatesSkipped = 0;
@@ -233,24 +254,37 @@ export const excelService = {
 
       const fullName = rawName.trim();
       const errors: string[] = [];
+      let isDuplicate = false;
 
       if (fullName.length < 2) {
         errors.push('TG name is required (minimum 2 characters).');
+      } else if (fullName.length > 100) {
+        errors.push('TG name cannot exceed 100 characters.');
+      }
+
+      const key = normalizeIdentityKey(fullName);
+      if (fullName.length >= 2) {
+        if (seenTGs.has(key)) {
+          isDuplicate = true;
+          duplicatesSkipped++;
+          errors.push('Duplicate Teacher Guardian (already in sheet or already provisioned).');
+        } else {
+          seenTGs.add(key);
+        }
       }
 
       let loginId = '';
-      if (fullName.length >= 2) {
+      if (fullName.length >= 2 && errors.length === 0) {
         let attempts = 0;
         do {
           loginId = generateTGLoginId(fullName);
           attempts++;
-        } while (usedInSession.has(loginId) && attempts < 200);
+        } while (usedIds.has(loginId) && attempts < 200);
 
-        if (usedInSession.has(loginId)) {
-          errors.push('Could not generate a unique login ID after 200 attempts.');
-          duplicatesSkipped++;
+        if (usedIds.has(loginId)) {
+          errors.push('Could not generate a unique institutional login ID.');
         } else {
-          usedInSession.add(loginId);
+          usedIds.add(loginId);
         }
       }
 
@@ -262,6 +296,7 @@ export const excelService = {
         loginId,
         temporaryPassword,
         isValid: errors.length === 0,
+        isDuplicate,
         errors,
       });
     }
@@ -281,17 +316,18 @@ export const excelService = {
     };
   },
 
-  // ─── Credential Export (ExcelJS for writing) ────────────────────────────────
-
   async exportCredentialsExcel(
     users: Array<{
       fullName: string;
       loginId: string;
       temporaryPassword: string;
-      role: string;
-      batchOrScope: string;
+      role: 'Student' | 'Teacher Guardian' | string;
+      branch?: string;
+      batchName?: string;
+      branchOrScope: string;
     }>,
-    filename = 'SISTec_GatePass_Provisioned_Credentials.xlsx'
+    targetRole: 'STUDENT' | 'TG' = 'STUDENT',
+    filename?: string
   ): Promise<void> {
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'SISTec Digital Gate Pass System';
@@ -301,26 +337,63 @@ export const excelService = {
       views: [{ state: 'frozen', ySplit: 2 }],
     });
 
-    // Warning row
-    sheet.mergeCells('A1:E1');
-    const warningCell = sheet.getCell('A1');
-    warningCell.value =
-      'CONFIDENTIAL: Contains temporary passwords. Distribute securely to users and delete unnecessary copies.';
-    warningCell.fill = {
-      type: 'pattern',
-      pattern: 'solid',
-      fgColor: { argb: 'FFFFE082' },
-    };
-    warningCell.font = { bold: true, color: { argb: 'FF8D6E63' }, size: 10 };
-    warningCell.alignment = { horizontal: 'center', vertical: 'middle' };
+    if (targetRole === 'STUDENT') {
+      sheet.mergeCells('A1:E1');
+      const warningCell = sheet.getCell('A1');
+      warningCell.value =
+        'CONFIDENTIAL: Initial passwords are NOT stored in Firestore. Students must change password on first login.';
+      warningCell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFFFE082' },
+      };
+      warningCell.font = { bold: true, color: { argb: 'FF8D6E63' }, size: 10 };
+      warningCell.alignment = { horizontal: 'center', vertical: 'middle' };
 
-    sheet.columns = [
-      { header: 'Full Name',              key: 'fullName',          width: 26 },
-      { header: 'Generated Login ID',     key: 'loginId',           width: 28 },
-      { header: 'Temporary Password',     key: 'temporaryPassword', width: 22 },
-      { header: 'Role',                   key: 'role',              width: 14 },
-      { header: 'Academic Batch / Scope', key: 'batchOrScope',      width: 26 },
-    ];
+      sheet.columns = [
+        { header: 'Student Name', key: 'fullName', width: 26 },
+        { header: 'Branch', key: 'branch', width: 24 },
+        { header: 'Batch Number', key: 'batchName', width: 16 },
+        { header: 'Institutional Login ID', key: 'loginId', width: 30 },
+        { header: 'Initial Password', key: 'temporaryPassword', width: 22 },
+      ];
+
+      users.forEach((u) => {
+        sheet.addRow({
+          fullName: u.fullName,
+          branch: u.branch || u.branchOrScope,
+          batchName: u.batchName || 'General',
+          loginId: u.loginId,
+          temporaryPassword: u.temporaryPassword,
+        });
+      });
+    } else {
+      sheet.mergeCells('A1:C1');
+      const warningCell = sheet.getCell('A1');
+      warningCell.value =
+        'CONFIDENTIAL: Initial passwords are NOT stored in Firestore. TGs must change password on first login.';
+      warningCell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFFFE082' },
+      };
+      warningCell.font = { bold: true, color: { argb: 'FF8D6E63' }, size: 10 };
+      warningCell.alignment = { horizontal: 'center', vertical: 'middle' };
+
+      sheet.columns = [
+        { header: 'TG Name', key: 'fullName', width: 28 },
+        { header: 'Institutional Login ID', key: 'loginId', width: 30 },
+        { header: 'Initial Password', key: 'temporaryPassword', width: 22 },
+      ];
+
+      users.forEach((u) => {
+        sheet.addRow({
+          fullName: u.fullName,
+          loginId: u.loginId,
+          temporaryPassword: u.temporaryPassword,
+        });
+      });
+    }
 
     const headerRow = sheet.getRow(2);
     headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
@@ -330,9 +403,11 @@ export const excelService = {
       fgColor: { argb: 'FF153462' },
     };
 
-    users.forEach((u) => {
-      sheet.addRow(u);
-    });
+    const resolvedName =
+      filename ||
+      (targetRole === 'STUDENT'
+        ? 'SISTec_Student_Provisioned_Credentials.xlsx'
+        : 'SISTec_TG_Provisioned_Credentials.xlsx');
 
     const buffer = await workbook.xlsx.writeBuffer();
     const blob = new Blob([buffer], {
@@ -341,7 +416,7 @@ export const excelService = {
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename;
+    a.download = resolvedName;
     document.body.appendChild(a);
     a.click();
     window.URL.revokeObjectURL(url);

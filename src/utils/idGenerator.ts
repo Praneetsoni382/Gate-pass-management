@@ -1,68 +1,74 @@
 /**
- * Institutional Login ID and Temporary Credential Generator
- * Rules:
- * - Normalize name to consistent lowercase login prefix (letters/digits only, max 12 chars)
- * - Alphanumeric suffix (mix of digits and lowercase letters, NO plus signs, NO dashes)
- * - Student domain: @sistec.com
- * - TG domain: @tg.com
+ * Institutional Login ID and Cryptographically Strong Credential Generator
+ * Uses Web Crypto API (crypto.getRandomValues) instead of Math.random.
  */
+
+function randomInt(max: number): number {
+  const array = new Uint32Array(1);
+  crypto.getRandomValues(array);
+  return array[0] % max;
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
 
 export function normalizeNamePrefix(name: string): string {
   const cleaned = name.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
   return cleaned.length > 0 ? cleaned.slice(0, 12) : 'user';
 }
 
-/** Generates a random alphanumeric suffix of given length.
- *  Guarantees at least one digit so the ID looks like abc527@sistec.com */
-export function generateAlphanumericSuffix(length = 3): string {
+export function generateAlphanumericSuffix(length = 4): string {
   const digits = '0123456789';
-  const alpha  = 'abcdefghijklmnopqrstuvwxyz';
-  const all    = digits + alpha;
+  const alpha = 'abcdefghijklmnopqrstuvwxyz';
+  const all = digits + alpha;
 
-  // Start with at least one guaranteed digit
-  let result = digits[Math.floor(Math.random() * digits.length)];
+  const chars: string[] = [digits[randomInt(digits.length)]];
   for (let i = 1; i < length; i++) {
-    result += all[Math.floor(Math.random() * all.length)];
+    chars.push(all[randomInt(all.length)]);
   }
-  // Shuffle to avoid always leading with a digit
-  return result.split('').sort(() => 0.5 - Math.random()).join('');
+  return shuffleArray(chars).join('');
 }
 
 export function generateStudentLoginId(name: string, suffix?: string): string {
   const prefix = normalizeNamePrefix(name);
-  const s = suffix || generateAlphanumericSuffix(3);
+  const s = suffix || generateAlphanumericSuffix(4);
   return `${prefix}${s}@sistec.com`;
 }
 
 export function generateTGLoginId(name: string, suffix?: string): string {
   const prefix = normalizeNamePrefix(name);
-  const s = suffix || generateAlphanumericSuffix(3);
+  const s = suffix || generateAlphanumericSuffix(4);
   return `${prefix}${s}@tg.com`;
 }
 
-/**
- * Generates a cryptographically strong temporary password
- * Format: 10 chars with uppercase, lowercase, numbers, and symbol
- */
 export function generateTemporaryPassword(): string {
-  const upper   = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-  const lower   = 'abcdefghijkmnopqrstuvwxyz';
-  const digits  = '23456789';
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
   const symbols = '!@#$%&*';
 
   const all = upper + lower + digits + symbols;
-  let pwd = '';
+  const chars: string[] = [
+    upper[randomInt(upper.length)],
+    lower[randomInt(lower.length)],
+    digits[randomInt(digits.length)],
+    symbols[randomInt(symbols.length)],
+  ];
 
-  // Guarantee at least one of each category
-  pwd += upper[Math.floor(Math.random() * upper.length)];
-  pwd += lower[Math.floor(Math.random() * lower.length)];
-  pwd += digits[Math.floor(Math.random() * digits.length)];
-  pwd += symbols[Math.floor(Math.random() * symbols.length)];
-
-  for (let i = 0; i < 6; i++) {
-    pwd += all[Math.floor(Math.random() * all.length)];
+  for (let i = 0; i < 8; i++) {
+    chars.push(all[randomInt(all.length)]);
   }
 
-  // Shuffle characters
-  return pwd.split('').sort(() => 0.5 - Math.random()).join('');
+  return shuffleArray(chars).join('');
+}
+
+export function makeSafeDocId(prefix: string, seed: string): string {
+  const clean = seed.trim().toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_');
+  return `${prefix}_${clean}`.slice(0, 120);
 }

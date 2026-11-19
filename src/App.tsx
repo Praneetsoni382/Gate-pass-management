@@ -1,367 +1,617 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Clock,
   CheckCircle2,
-  PlusCircle,
-  FileSpreadsheet,
-  Layers,
-  Search,
-  Filter,
   User,
   LogOut,
-  GraduationCap,
   AlertTriangle,
+  X,
+  Lock,
 } from 'lucide-react';
 import { formatIST, getRemainingSeconds } from './utils/date';
 import {
   GatePassRequest,
   UserAccount,
+  AccountInvite,
+  StudentProfile,
   AcademicBatch,
   TGProfile,
   AuditEvent,
 } from './types';
-import { authService } from './services/authService';
+import { authService, FIXED_HOD_EMAIL } from './services/authService';
 import { passService } from './services/passService';
 import { batchService } from './services/batchService';
 import { auditService } from './services/auditService';
 
 import { LoginPage } from './pages/LoginPage';
-import { DigitalGatePassView } from './components/pass/DigitalGatePassView';
 import { CreateRequestModal } from './components/student/CreateRequestModal';
-import { ExcelImportModal } from './components/hod/ExcelImportModal';
-import { BatchManagementModal } from './components/hod/BatchManagementModal';
-import { AuditLogsView } from './components/hod/AuditLogsView';
+import {
+  StudentDashboardShell,
+  StudentTab,
+} from './components/student/StudentDashboardShell';
+import { CreateBatchModal } from './components/hod/CreateBatchModal';
+import { HodDashboardShell } from './components/hod/HodDashboardShell';
 import { ProfileSetupModal } from './components/auth/ProfileSetupModal';
+import { MandatoryPasswordChangeScreen } from './components/auth/MandatoryPasswordChangeScreen';
+import { TGOnboardingModal } from './components/auth/TGOnboardingModal';
+import { ResetPasswordScreen } from './components/auth/ResetPasswordScreen';
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() =>
-    authService.getCurrentUser()
-  );
+  const [authReady, setAuthReady] = useState(false);
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
 
-  // Data state
-  const [requests, setRequests] = useState<GatePassRequest[]>(() => passService.getRequests());
-  const [batches, setBatches]   = useState<AcademicBatch[]>(() => batchService.getBatches());
-  const [tgs, setTgs]           = useState<TGProfile[]>(() => authService.getAllTGs());
-  const [auditLogs, setAuditLogs] = useState<AuditEvent[]>(() => auditService.getAuditLogs());
+  // Realtime Firestore data state
+  const [requests, setRequests] = useState<GatePassRequest[]>([]);
+  const [batches, setBatches] = useState<AcademicBatch[]>([]);
+  const [tgs, setTgs] = useState<TGProfile[]>([]);
+  const [allUsers, setAllUsers] = useState<UserAccount[]>([]);
+  const [allInvites, setAllInvites] = useState<AccountInvite[]>([]);
+  const [allStudentProfiles, setAllStudentProfiles] = useState<StudentProfile[]>([]);
+  const [allTgProfiles, setAllTgProfiles] = useState<TGProfile[]>([]);
+  const [tgStudents, setTgStudents] = useState<StudentProfile[]>([]);
+  const [studentProfile, setStudentProfile] = useState<StudentProfile | null>(null);
+  const [tgProfile, setTgProfile] = useState<TGProfile | null>(null);
+  const [auditLogs, setAuditLogs] = useState<AuditEvent[]>([]);
   const [currentTime, setCurrentTime] = useState<string>(formatIST(Date.now()));
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
   // Modal visibility
-  const [isCreateOpen, setIsCreateOpen]   = useState(false);
-  const [isImportOpen, setIsImportOpen]   = useState(false);
-  const [isBatchOpen, setIsBatchOpen]     = useState(false);
+  const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [isCreateBatchOpen, setIsCreateBatchOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [inspectPassTarget, setInspectPassTarget] = useState<GatePassRequest | null>(null);
 
-  // HOD tabs / filters
-  const [hodTab, setHodTab] = useState<'QUEUE' | 'ALL_REQUESTS' | 'AUDIT' | 'SETTINGS'>('QUEUE');
+  // HOD 20:80 Navigation & Home Sub-tabs
+  const [hodSection, setHodSection] = useState<'HOME' | 'AUDIT' | 'STUDENTS' | 'TGS'>('HOME');
+  const [hodHomeTab, setHodHomeTab] = useState<'PENDING_APPROVAL' | 'ALL_REQUESTS'>(
+    'PENDING_APPROVAL'
+  );
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
 
   // TG / Student tabs
   const [tgTab, setTgTab] = useState<'PENDING' | 'HISTORY' | 'STUDENTS'>('PENDING');
-  const [studentTab, setStudentTab] = useState<'ACTIVE_PASS' | 'MY_REQUESTS' | 'PROFILE'>('ACTIVE_PASS');
+  const [studentTab, setStudentTab] = useState<StudentTab>('ACTIVE_PASS');
 
-  // ── Realtime clocks & auto-expiry ─────────────────────────────────────────
+  // Password reset route (?mode=resetPassword&oobCode=...)
+  const [resetOobCode, setResetOobCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    const code = params.get('oobCode');
+    return mode === 'resetPassword' && code ? code : null;
+  });
+
+  // Firebase Email Link password recovery route (?passwordRecoveryVerify=1&challengeId=...&loginId=...&recoveryEmail=...)
+  const [pendingPasswordRecovery, setPendingPasswordRecovery] = useState<{
+    url: string;
+    challengeId: string;
+    loginId: string;
+    recoveryEmail: string;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (
+      params.get('passwordRecoveryVerify') === '1' &&
+      authService.isFirebaseEmailVerificationLink(window.location.href)
+    ) {
+      return {
+        url: window.location.href,
+        challengeId: (params.get('challengeId') || '').trim(),
+        loginId: (params.get('loginId') || '').trim().toLowerCase(),
+        recoveryEmail: (params.get('recoveryEmail') || '').trim().toLowerCase(),
+      };
+    }
+    return null;
+  });
+
+  // Firebase Email Link onboarding recovery verification route (?recoveryVerify=1&...&oobCode=...)
+  const [pendingRecoveryVerify, setPendingRecoveryVerify] = useState<{
+    url: string;
+    recoveryEmail: string;
+    uid: string;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('mode') === 'resetPassword' || params.get('passwordRecoveryVerify') === '1') {
+      return null;
+    }
+    if (
+      params.get('recoveryVerify') === '1' ||
+      authService.isFirebaseEmailVerificationLink(window.location.href)
+    ) {
+      return {
+        url: window.location.href,
+        recoveryEmail: (params.get('recoveryEmail') || '').trim().toLowerCase(),
+        uid: (params.get('uid') || '').trim(),
+      };
+    }
+    return null;
+  });
+
+  const expiringIdsRef = useRef<Set<string>>(new Set());
+  const expiryBackoffRef = useRef<Map<string, { attempts: number; nextRetryAt: number }>>(new Map());
+
+  // Strip one-time verification query params from the address bar once captured in memory
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if ((pendingRecoveryVerify || pendingPasswordRecovery) && window.location.search) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [pendingRecoveryVerify, pendingPasswordRecovery]);
+
+  // ── Clock tick ────────────────────────────────────────────────────────────
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(formatIST(Date.now())), 1000);
     return () => clearInterval(timer);
   }, []);
 
+  // ── Firebase Auth listener ────────────────────────────────────────────────
   useEffect(() => {
-    const interval = setInterval(() => setRequests(passService.getRequests()), 2000);
-    return () => clearInterval(interval);
+    const unsub = authService.subscribeAuthState((res) => {
+      setCurrentUser(res.user);
+      setAuthError(res.error || null);
+      setAuthReady(true);
+
+      if (
+        res.user &&
+        res.user.role === 'STUDENT' &&
+        !res.user.mustChangePassword &&
+        !res.user.profileCompleted
+      ) {
+        setIsProfileModalOpen(true);
+      }
+    });
+    return () => unsub();
   }, []);
 
-  const refreshData = () => {
-    setRequests(passService.getRequests());
-    setBatches(batchService.getBatches());
-    setTgs(authService.getAllTGs());
-    setAuditLogs(auditService.getAuditLogs());
-  };
+  // ── Realtime Firestore listeners (attached ONLY when authenticated) ───────
+  useEffect(() => {
+    if (!authReady || !currentUser) {
+      setRequests([]);
+      setBatches([]);
+      setTgs([]);
+      setAllUsers([]);
+      setAllInvites([]);
+      setAllStudentProfiles([]);
+      setAllTgProfiles([]);
+      setTgStudents([]);
+      setStudentProfile(null);
+      setTgProfile(null);
+      setAuditLogs([]);
+      return;
+    }
+
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(batchService.subscribeBatches(setBatches));
+    unsubs.push(authService.subscribeTGDirectory(setTgs));
+
+    // Only attach operational gate-pass listeners once password change & onboarding complete (HOD is pre-completed)
+    const isOperational =
+      currentUser.role === 'HOD' ||
+      (!currentUser.mustChangePassword && currentUser.profileCompleted);
+
+    if (isOperational) {
+      unsubs.push(passService.subscribeRequests(currentUser.uid, currentUser.role, setRequests));
+      unsubs.push(auditService.subscribeAuditLogs(currentUser.uid, currentUser.role, setAuditLogs));
+    }
+
+    if (currentUser.role === 'STUDENT') {
+      unsubs.push(authService.subscribeStudentProfile(currentUser.uid, setStudentProfile));
+    }
+    if (currentUser.role === 'TG') {
+      unsubs.push(authService.subscribeTGProfile(currentUser.uid, setTgProfile));
+      if (isOperational) {
+        unsubs.push(authService.subscribeStudentsForTG(currentUser.uid, setTgStudents));
+      }
+    }
+    if (currentUser.role === 'HOD') {
+      unsubs.push(authService.subscribeAllUsersForHOD(setAllUsers));
+      unsubs.push(authService.subscribeAllInvitesForHOD(setAllInvites));
+      unsubs.push(authService.subscribeAllStudentProfilesForHOD(setAllStudentProfiles));
+      unsubs.push(authService.subscribeAllTGProfilesForHOD(setAllTgProfiles));
+    }
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [
+    authReady,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.mustChangePassword,
+    currentUser?.profileCompleted,
+  ]);
+
+  // ── Auto-expire active passes after 30 minutes (server-validated) ─────────
+  useEffect(() => {
+    if (!currentUser || requests.length === 0) return;
+
+    const checkExpiry = async () => {
+      const now = Date.now();
+      for (const req of requests) {
+        const backoff = expiryBackoffRef.current.get(req.id);
+        if (backoff && (backoff.attempts >= 3 || now < backoff.nextRetryAt)) {
+          continue;
+        }
+        if (
+          req.status === 'APPROVED_ACTIVE' &&
+          req.expiresAt &&
+          now >= req.expiresAt + 5000 &&
+          !expiringIdsRef.current.has(req.id)
+        ) {
+          expiringIdsRef.current.add(req.id);
+          try {
+            await passService.expirePass(
+              req.id,
+              req.studentUid,
+              currentUser.uid,
+              currentUser.role,
+              currentUser.displayName
+            );
+            expiryBackoffRef.current.delete(req.id);
+          } catch {
+            // Back off 60s if server clock hasn't crossed 30m yet (e.g. client clock skew)
+            const prevAttempts = backoff?.attempts ?? 0;
+            expiryBackoffRef.current.set(req.id, {
+              attempts: prevAttempts + 1,
+              nextRetryAt: Date.now() + 60_000,
+            });
+            expiringIdsRef.current.delete(req.id);
+          }
+        }
+      }
+    };
+
+    const interval = setInterval(checkExpiry, 3000);
+    return () => clearInterval(interval);
+  }, [requests, currentUser]);
 
   // ── Auth handlers ────────────────────────────────────────────────────────
   const handleLoginSuccess = (user: UserAccount) => {
     setCurrentUser(user);
-    refreshData();
+    setAuthError(null);
+    if (user.role === 'STUDENT' && !user.mustChangePassword && !user.profileCompleted) {
+      setIsProfileModalOpen(true);
+    }
   };
 
-  const handleLogout = () => {
-    authService.logout();
+  const handleLogout = async () => {
+    await authService.logout();
     setCurrentUser(null);
   };
 
   // ── TG / HOD actions ─────────────────────────────────────────────────────
-  const handleTgApprove = (reqId: string) => {
+  const handleTgApprove = async (req: GatePassRequest) => {
     if (!currentUser) return;
-    passService.tgApprove(reqId, currentUser.uid, currentUser.displayName);
-    refreshData();
-  };
-
-  const handleTgReject = (reqId: string) => {
-    if (!currentUser) return;
-    const reason = prompt('Please enter the reason for rejection:', 'Not permitted during instructional hours');
-    if (reason !== null) {
-      passService.tgReject(reqId, currentUser.uid, currentUser.displayName, reason);
-      refreshData();
+    setActionError(null);
+    setBusyId(req.id);
+    try {
+      await passService.tgApprove(
+        req.id,
+        req.studentUid,
+        currentUser.uid,
+        currentUser.displayName,
+        req.studentName
+      );
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Failed to approve request.');
+    } finally {
+      setBusyId(null);
     }
   };
 
-  const handleHodApprove = (reqId: string) => {
+  const handleHodApprove = async (req: GatePassRequest) => {
     if (!currentUser) return;
-    passService.hodApprove(reqId, currentUser.uid, currentUser.displayName);
-    refreshData();
-  };
-
-  const handleHodReject = (reqId: string) => {
-    if (!currentUser) return;
-    const reason = prompt('Please enter the reason for rejection:', 'Departmental absence policy');
-    if (reason !== null) {
-      passService.hodReject(reqId, currentUser.uid, currentUser.displayName, reason);
-      refreshData();
+    setActionError(null);
+    setBusyId(req.id);
+    try {
+      await passService.hodApprove(
+        req.id,
+        req.studentUid,
+        currentUser.uid,
+        currentUser.displayName,
+        req.studentName
+      );
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Failed to finalize gate pass approval.');
+    } finally {
+      setBusyId(null);
     }
   };
 
-  // ── Routing ───────────────────────────────────────────────────────────────
-  if (!currentUser) {
-    return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+  // ── Loading & Auth Pipeline Gates (Non-Bypassable) ───────────────────────
+  // Dedicated Password Reset Link Handler (prioritized before auth gate)
+  if (resetOobCode) {
+    return (
+      <ResetPasswordScreen
+        oobCode={resetOobCode}
+        onBackToLogin={() => {
+          setResetOobCode(null);
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({}, '', window.location.pathname);
+          }
+        }}
+      />
+    );
   }
 
-  // Student profile (with safe fallback)
-  const studentProfile = authService.getStudentProfile(currentUser.uid) || {
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-900 text-white flex items-center justify-center p-6">
+        <div className="text-center space-y-3">
+          <div className="w-10 h-10 border-4 border-yellow-400 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-xs text-slate-300 font-semibold tracking-wide">
+            Connecting to SISTec Digital Gate Pass…
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <LoginPage
+        onLoginSuccess={handleLoginSuccess}
+        initialError={authError}
+        initialPasswordRecovery={pendingPasswordRecovery}
+        onClearPasswordRecovery={() => setPendingPasswordRecovery(null)}
+        onOpenResetOobCode={(code) => setResetOobCode(code)}
+      />
+    );
+  }
+
+  // Gate 1: Mandatory First-Login Password Change (applies to BOTH Students and TGs)
+  if (currentUser.mustChangePassword && currentUser.role !== 'HOD') {
+    return (
+      <MandatoryPasswordChangeScreen
+        currentUser={currentUser}
+        onLogout={handleLogout}
+        onPasswordChanged={() => {
+          setCurrentUser((prev) =>
+            prev ? { ...prev, mustChangePassword: false } : prev
+          );
+          if (currentUser.role === 'STUDENT' && !currentUser.profileCompleted) {
+            setIsProfileModalOpen(true);
+          }
+        }}
+      />
+    );
+  }
+
+  const activeRecoveryVerify =
+    pendingRecoveryVerify &&
+    (!pendingRecoveryVerify.uid || pendingRecoveryVerify.uid === currentUser.uid)
+      ? pendingRecoveryVerify
+      : null;
+
+  // Gate 2A: Mandatory TG Profile Onboarding
+  if (currentUser.role === 'TG' && !currentUser.profileCompleted) {
+    return (
+      <TGOnboardingModal
+        isOpen={true}
+        currentUser={currentUser}
+        existingProfile={tgProfile}
+        initialVerificationUrl={activeRecoveryVerify?.url || null}
+        initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
+        onLogout={handleLogout}
+        onComplete={() => {
+          setPendingRecoveryVerify(null);
+          setCurrentUser((prev) =>
+            prev
+              ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
+              : prev
+          );
+        }}
+      />
+    );
+  }
+
+  // Gate 2B: Mandatory Student Profile & Live Photo Onboarding
+  if (currentUser.role === 'STUDENT' && !currentUser.profileCompleted) {
+    return (
+      <ProfileSetupModal
+        isOpen={true}
+        currentUser={currentUser}
+        existingProfile={studentProfile}
+        batches={batches}
+        tgs={tgs}
+        initialVerificationUrl={activeRecoveryVerify?.url || null}
+        initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
+        onLogout={handleLogout}
+        onComplete={() => {
+          setPendingRecoveryVerify(null);
+          setIsProfileModalOpen(false);
+          setCurrentUser((prev) =>
+            prev
+              ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
+              : prev
+          );
+        }}
+      />
+    );
+  }
+
+  const effectiveStudentProfile: StudentProfile = studentProfile || {
     uid: currentUser.uid,
     loginId: currentUser.loginId,
     fullName: currentUser.displayName,
     contactNumber: '—',
-    branch: 'Artificial Intelligence & Data Science',
-    batchId: 'batch_2025_29',
-    batchName: '2025 – 29',
-    assignedTgUid: 'tg_1',
-    assignedTgName: 'Prof. Rajesh Sharma',
+    branch: 'Profile Setup Required',
+    batchId: batches[0]?.id || '',
+    batchName: batches[0]?.name || '—',
+    assignedTgUid: tgs[0]?.uid || '',
+    assignedTgName: tgs[0]?.fullName || 'Not Assigned',
     parentContact: '—',
     photoUrl: '/assets/gatepass-reference.jpg',
     photoPath: '',
-    recoveryEmail: '',
-    recoveryEmailVerified: false,
-    profileCompletedAt: Date.now(),
-    createdAt: Date.now(),
+    recoveryEmail: currentUser.recoveryEmail || '',
+    recoveryEmailVerified: Boolean(currentUser.recoveryEmailVerified),
+    profileCompletedAt: currentUser.createdAt,
+    createdAt: currentUser.createdAt,
   };
 
-  const studentRequests    = requests.filter((r) => r.studentUid === currentUser.uid);
-  const activeStudentPass  = studentRequests.find(
-    (r) => r.status === 'APPROVED_ACTIVE' && (!r.expiresAt || getRemainingSeconds(r.expiresAt) > 0)
+  const studentRequests = requests.filter((r) => r.studentUid === currentUser.uid);
+  const activeStudentPass = studentRequests.find(
+    (r) =>
+      r.status === 'APPROVED_ACTIVE' &&
+      (!r.expiresAt || getRemainingSeconds(r.expiresAt) > 0)
   );
   const latestStudentRequest = studentRequests[0];
 
-  // HOD KPIs
-  const totalStudents     = authService.getAllUsers().filter((u) => u.role === 'STUDENT').length;
-  const totalTGs          = tgs.length;
-  const pendingTgCount    = requests.filter((r) => r.status === 'PENDING_TG').length;
-  const pendingHodCount   = requests.filter((r) => r.status === 'PENDING_HOD').length;
-  const approvedTodayCount = requests.filter((r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED').length;
-  const rejectedCount     = requests.filter((r) => r.status === 'REJECTED_TG' || r.status === 'REJECTED_HOD').length;
+  const tgPendingRequests = requests.filter(
+    (r) => r.status === 'PENDING_TG' && r.tgUid === currentUser.uid
+  );
+  const tgHistoryRequests = requests.filter(
+    (r) => r.tgDecidedAt && r.tgUid === currentUser.uid
+  );
 
-  // ── Shared App Shell ─────────────────────────────────────────────────────
+  // HOD KPIs
+  const totalStudents = allUsers.filter((u) => u.role === 'STUDENT').length;
+  const totalTGs = allUsers.filter((u) => u.role === 'TG' && u.accountStatus === 'ACTIVE').length;
+  const pendingTgRequests = requests.filter((r) => r.status === 'PENDING_TG');
+  const pendingHodRequests = requests.filter((r) => r.status === 'PENDING_HOD');
+  const pendingTgCount = pendingTgRequests.length;
+  const pendingHodCount = pendingHodRequests.length;
+  const approvedTodayCount = requests.filter(
+    (r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED'
+  ).length;
+  const expiredOrPastCount = requests.filter((r) => r.status === 'EXPIRED').length;
+  const staleHodUsers = allUsers.filter(
+    (u) => u.role === 'HOD' && u.loginId.toLowerCase() !== FIXED_HOD_EMAIL
+  );
+
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
-
-      {/* ── Top Navigation Header ── */}
-      <header className="bg-slate-900 text-white border-b border-slate-800 shadow-md sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-
-          {/* Logo & College */}
-          <div className="flex items-center space-x-3">
-            <img
-              src="/assets/sistec-logo.png"
-              alt="SISTec Logo"
-              className="h-10 w-auto bg-white p-0.5 rounded shadow"
-              onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }}
-            />
-            <div>
-              <div className="font-extrabold tracking-tight text-base sm:text-lg text-white leading-tight flex items-center gap-1.5">
-                <span>SISTec</span>
-                <span className="text-yellow-400 font-semibold text-xs sm:text-sm">Digital Gate Pass</span>
-              </div>
-              <p className="text-[11px] text-slate-300 hidden sm:block">
-                Sagar Institute of Science &amp; Technology, Bhopal
-              </p>
-            </div>
-          </div>
-
-          {/* IST clock + user pill + logout */}
-          <div className="flex items-center gap-3">
-            <div className="hidden lg:flex items-center text-xs text-slate-300 bg-slate-800/80 px-3 py-1.5 rounded-lg border border-slate-700">
-              <Clock className="w-3.5 h-3.5 mr-1.5 text-yellow-400" />
-              <span>IST: {currentTime}</span>
-            </div>
-
-            <div className="flex items-center gap-2 bg-slate-800 px-3 py-1 rounded-xl border border-slate-700 text-xs">
-              <User className="w-3.5 h-3.5 text-slate-300" />
-              <span className="font-medium text-slate-200">{currentUser.displayName}</span>
-              <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
-                currentUser.role === 'HOD'     ? 'bg-purple-600 text-white' :
-                currentUser.role === 'TG'      ? 'bg-blue-600 text-white'   :
-                                                  'bg-emerald-600 text-white'
-              }`}>
-                {currentUser.role}
-              </span>
-            </div>
-
-            <button
-              onClick={handleLogout}
-              title="Sign out"
-              className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-rose-400 transition-colors px-2 py-1.5 rounded-lg hover:bg-slate-800"
-            >
-              <LogOut className="w-4 h-4" />
-              <span className="hidden sm:inline">Sign out</span>
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {/* ── Main Content ── */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 sm:pb-8">
-
-        {/* =========================================================
-            STUDENT PORTAL (MOBILE-FIRST)
-        ========================================================= */}
-        {currentUser.role === 'STUDENT' && (
-          <div className="max-w-xl mx-auto space-y-5">
-            {/* Profile Card */}
-            <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-12 h-14 bg-slate-100 rounded-lg border border-slate-300 overflow-hidden flex-shrink-0">
-                  <img src={studentProfile.photoUrl} alt="Student" className="w-full h-full object-cover" />
-                </div>
+      {currentUser.role === 'HOD' ? (
+        <HodDashboardShell
+          currentUser={currentUser}
+          currentTime={currentTime}
+          actionError={actionError}
+          onDismissActionError={() => setActionError(null)}
+          onLogout={handleLogout}
+          hodSection={hodSection}
+          onChangeHodSection={setHodSection}
+          hodHomeTab={hodHomeTab}
+          onChangeHodHomeTab={setHodHomeTab}
+          onOpenCreateBatch={() => setIsCreateBatchOpen(true)}
+          searchQuery={searchQuery}
+          onChangeSearchQuery={setSearchQuery}
+          staleHodUsers={staleHodUsers}
+          totalStudents={totalStudents}
+          totalTGs={totalTGs}
+          pendingTgCount={pendingTgCount}
+          pendingHodCount={pendingHodCount}
+          approvedTodayCount={approvedTodayCount}
+          expiredOrPastCount={expiredOrPastCount}
+          pendingHodRequests={pendingHodRequests}
+          pendingTgRequests={pendingTgRequests}
+          busyId={busyId}
+          onInspectPass={setInspectPassTarget}
+          onHodApprove={handleHodApprove}
+          batches={batches}
+          allUsers={allUsers}
+          allInvites={allInvites}
+          allStudentProfiles={allStudentProfiles}
+          allTgProfiles={allTgProfiles}
+          tgs={tgs}
+          auditLogs={auditLogs}
+        />
+      ) : currentUser.role === 'STUDENT' ? (
+        <StudentDashboardShell
+          currentUser={currentUser}
+          currentTime={currentTime}
+          actionError={actionError}
+          onDismissActionError={() => setActionError(null)}
+          onLogout={handleLogout}
+          studentProfile={studentProfile}
+          effectiveStudentProfile={effectiveStudentProfile}
+          studentRequests={studentRequests}
+          activeStudentPass={activeStudentPass}
+          latestStudentRequest={latestStudentRequest}
+          studentTab={studentTab}
+          onChangeStudentTab={setStudentTab}
+          onOpenSetupProfile={() => setIsProfileModalOpen(true)}
+          onOpenCreateRequest={() => setIsCreateOpen(true)}
+        />
+      ) : (
+        <>
+          {/* ── Top Navigation Header (TG) ── */}
+          <header className="bg-slate-900 text-white border-b border-slate-800 shadow-md sticky top-0 z-40 no-print">
+            <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              {/* Logo & College */}
+              <div className="flex items-center space-x-3">
+                <img
+                  src="/assets/sistec-logo.png"
+                  alt="SISTec Logo"
+                  className="h-10 w-auto bg-white p-0.5 rounded shadow"
+                  onError={(e) => {
+                    (e.target as HTMLElement).style.display = 'none';
+                  }}
+                />
                 <div>
-                  <h2 className="font-bold text-slate-900 text-base">{studentProfile.fullName}</h2>
-                  <p className="text-xs text-slate-500">{studentProfile.branch} • {studentProfile.batchName}</p>
-                  <p className="text-[11px] text-blue-700 font-medium mt-0.5">TG: {studentProfile.assignedTgName}</p>
+                  <div className="font-extrabold tracking-tight text-base sm:text-lg text-white leading-tight flex items-center gap-1.5">
+                    <span>SISTec</span>
+                    <span className="text-yellow-400 font-semibold text-xs sm:text-sm">
+                      Digital Gate Pass
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-300 hidden sm:block">
+                    Sagar Institute of Science &amp; Technology, Bhopal
+                  </p>
                 </div>
               </div>
-              <button
-                onClick={() => setIsProfileModalOpen(true)}
-                className="text-xs text-slate-500 hover:text-blue-600 font-semibold px-2 py-1 rounded-lg border border-slate-200"
-              >
-                Edit
-              </button>
-            </div>
 
-            {/* Nav Tabs */}
-            <div className="flex bg-slate-200/80 p-1 rounded-xl text-xs font-bold text-slate-600">
-              <button
-                onClick={() => setStudentTab('ACTIVE_PASS')}
-                className={`flex-1 py-2 rounded-lg transition-all ${
-                  studentTab === 'ACTIVE_PASS' ? 'bg-white text-blue-700 shadow-sm' : 'hover:text-slate-900'
-                }`}
-              >
-                Active Gate Pass
-              </button>
-              <button
-                onClick={() => setStudentTab('MY_REQUESTS')}
-                className={`flex-1 py-2 rounded-lg transition-all ${
-                  studentTab === 'MY_REQUESTS' ? 'bg-white text-blue-700 shadow-sm' : 'hover:text-slate-900'
-                }`}
-              >
-                Requests &amp; Timeline ({studentRequests.length})
-              </button>
-            </div>
+              {/* IST clock + user pill + logout */}
+              <div className="flex items-center gap-3">
+                <div className="hidden lg:flex items-center text-xs text-slate-300 bg-slate-800/80 px-3 py-1.5 rounded-lg border border-slate-700">
+                  <Clock className="w-3.5 h-3.5 mr-1.5 text-yellow-400" />
+                  <span>IST: {currentTime}</span>
+                </div>
 
-            {/* ACTIVE PASS TAB */}
-            {studentTab === 'ACTIVE_PASS' && (
-              <div className="space-y-4">
-                {activeStudentPass ? (
-                  <DigitalGatePassView pass={activeStudentPass} />
-                ) : (
-                  <div className="bg-white rounded-2xl p-8 border border-slate-200 shadow-sm text-center space-y-4">
-                    <div className="w-16 h-16 rounded-full bg-blue-50 text-blue-600 mx-auto flex items-center justify-center">
-                      <GraduationCap className="w-8 h-8" />
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-lg text-slate-900">No Active Gate Pass</h3>
-                      <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-                        You do not currently hold an approved active gate pass. Submit a request to your Teacher Guardian to obtain digital authorization.
-                      </p>
-                    </div>
-                    {latestStudentRequest &&
-                      (latestStudentRequest.status === 'PENDING_TG' || latestStudentRequest.status === 'PENDING_HOD') ? (
-                      <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs flex items-center justify-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-amber-600" />
-                        <span>
-                          Request <strong>{latestStudentRequest.gatePassNo}</strong> is currently{' '}
-                          {latestStudentRequest.status.replace('_', ' ')}.
-                        </span>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => setIsCreateOpen(true)}
-                        className="inline-flex items-center gap-2 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-bold shadow-md transition-all"
-                      >
-                        <PlusCircle className="w-4 h-4" />
-                        <span>CREATE GATE PASS REQUEST</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* MY REQUESTS TAB */}
-            {studentTab === 'MY_REQUESTS' && (
-              <div className="space-y-3">
-                <div className="flex justify-between items-center px-1">
-                  <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Your Gate Pass Requests</h3>
-                  <button
-                    onClick={() => setIsCreateOpen(true)}
-                    className="text-xs font-bold text-blue-600 hover:text-blue-700 flex items-center gap-1"
+                <div className="flex items-center gap-2 bg-slate-800 px-3 py-1 rounded-xl border border-slate-700 text-xs">
+                  <User className="w-3.5 h-3.5 text-slate-300" />
+                  <span className="font-medium text-slate-200">{currentUser.displayName}</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+                      currentUser.role === 'TG'
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-emerald-600 text-white'
+                    }`}
                   >
-                    <PlusCircle className="w-3.5 h-3.5" />
-                    <span>New Request</span>
-                  </button>
+                    {currentUser.role}
+                  </span>
                 </div>
 
-                {studentRequests.length === 0 ? (
-                  <div className="p-8 bg-white rounded-2xl border border-slate-200 text-center text-xs text-slate-400">
-                    No requests submitted yet.
-                  </div>
-                ) : (
-                  studentRequests.map((req) => (
-                    <div key={req.id} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2">
-                      <div className="flex justify-between items-start">
-                        <div>
-                          <span className="font-mono font-bold text-slate-900 text-xs">{req.gatePassNo}</span>
-                          <p className="text-xs text-slate-600 font-medium mt-0.5">Reason: {req.reason}</p>
-                        </div>
-                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
-                          req.status === 'APPROVED_ACTIVE' ? 'bg-emerald-100 text-emerald-800' :
-                          req.status === 'PENDING_TG'      ? 'bg-amber-100 text-amber-800' :
-                          req.status === 'PENDING_HOD'     ? 'bg-blue-100 text-blue-800' :
-                          req.status === 'EXPIRED'          ? 'bg-slate-200 text-slate-700' :
-                          'bg-rose-100 text-rose-800'
-                        }`}>
-                          {req.status.replace('_', ' ')}
-                        </span>
-                      </div>
-                      <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
-                        <span>Submitted: {formatIST(req.createdAt)}</span>
-                        {req.tgDecidedAt && <span>TG Decision: {formatIST(req.tgDecidedAt)}</span>}
-                        {req.hodDecidedAt && <span>HOD Decision: {formatIST(req.hodDecidedAt)}</span>}
-                      </div>
-                      {(req.status === 'REJECTED_TG' || req.status === 'REJECTED_HOD') && (
-                        <div className="p-2 bg-rose-50 text-rose-700 text-xs rounded-lg mt-1">
-                          Rejection Reason: {req.tgRejectionReason || req.hodRejectionReason || 'Declined'}
-                        </div>
-                      )}
-                    </div>
-                  ))
-                )}
+                <button
+                  onClick={handleLogout}
+                  title="Sign out"
+                  className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-rose-400 transition-colors px-2 py-1.5 rounded-lg hover:bg-slate-800"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span className="hidden sm:inline">Sign out</span>
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {/* ── Main Content (TG) ── */}
+          <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 sm:pb-8">
+            {actionError && (
+              <div className="mb-4 p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center justify-between gap-2 no-print">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+                  <span>{actionError}</span>
+                </div>
+                <button onClick={() => setActionError(null)} className="text-rose-500 hover:text-rose-700">
+                  <X className="w-4 h-4" />
+                </button>
               </div>
             )}
-          </div>
-        )}
 
-        {/* =========================================================
-            TEACHER GUARDIAN PORTAL (MOBILE-FIRST)
-        ========================================================= */}
-        {currentUser.role === 'TG' && (
+            {currentUser.role === 'TG' && (
           <div className="max-w-xl mx-auto space-y-5">
             {/* TG Profile Card */}
             <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
@@ -370,9 +620,26 @@ export default function App() {
                   {currentUser.displayName.charAt(0)}
                 </div>
                 <div>
-                  <h2 className="font-bold text-slate-900 text-base">{currentUser.displayName}</h2>
-                  <p className="text-xs text-slate-500">Teacher Guardian • SISTec First Year Department</p>
-                  <p className="text-[11px] text-blue-700 font-mono mt-0.5">{currentUser.loginId}</p>
+                  <h2 className="font-bold text-slate-900 text-base">
+                    {currentUser.displayName}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Teacher Guardian • SISTec First Year Department
+                  </p>
+                  <p className="text-[11px] text-blue-700 font-mono mt-0.5">
+                    {currentUser.loginId}
+                  </p>
+                </div>
+                <div className="ml-auto flex flex-col items-end gap-1 shrink-0">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                    <Lock className="w-3 h-3" />
+                    <span>Profile Locked</span>
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    {currentUser.recoveryEmailVerified
+                      ? 'Recovery Email Verified'
+                      : 'Legacy Record'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -382,69 +649,94 @@ export default function App() {
               <button
                 onClick={() => setTgTab('PENDING')}
                 className={`flex-1 py-2 rounded-lg transition-all ${
-                  tgTab === 'PENDING' ? 'bg-white text-blue-700 shadow-sm' : 'hover:text-slate-900'
+                  tgTab === 'PENDING'
+                    ? 'bg-white text-blue-700 shadow-sm'
+                    : 'hover:text-slate-900'
                 }`}
               >
-                Pending Verification ({requests.filter((r) => r.status === 'PENDING_TG').length})
+                Pending ({tgPendingRequests.length})
               </button>
               <button
                 onClick={() => setTgTab('HISTORY')}
                 className={`flex-1 py-2 rounded-lg transition-all ${
-                  tgTab === 'HISTORY' ? 'bg-white text-blue-700 shadow-sm' : 'hover:text-slate-900'
+                  tgTab === 'HISTORY'
+                    ? 'bg-white text-blue-700 shadow-sm'
+                    : 'hover:text-slate-900'
                 }`}
               >
-                Decision History
+                History ({tgHistoryRequests.length})
+              </button>
+              <button
+                onClick={() => setTgTab('STUDENTS')}
+                className={`flex-1 py-2 rounded-lg transition-all ${
+                  tgTab === 'STUDENTS'
+                    ? 'bg-white text-blue-700 shadow-sm'
+                    : 'hover:text-slate-900'
+                }`}
+              >
+                Students ({tgStudents.length})
               </button>
             </div>
 
             {/* PENDING queue */}
             {tgTab === 'PENDING' && (
               <div className="space-y-4">
-                {requests.filter((r) => r.status === 'PENDING_TG').length === 0 ? (
+                {tgPendingRequests.length === 0 ? (
                   <div className="bg-white rounded-2xl p-8 border border-slate-200 text-center text-xs text-slate-400 space-y-2">
                     <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
-                    <p className="font-semibold text-slate-700">All pending requests are resolved!</p>
+                    <p className="font-semibold text-slate-700">
+                      All pending requests are resolved!
+                    </p>
                     <p>New student submissions assigned to you will appear here in real-time.</p>
                   </div>
                 ) : (
-                  requests
-                    .filter((r) => r.status === 'PENDING_TG')
-                    .map((req) => (
-                      <div key={req.id} className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-4">
-                        <div className="flex items-start gap-4">
-                          <div className="w-16 h-20 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0">
-                            <img src={req.photoUrl} alt="Student" className="w-full h-full object-cover" />
-                          </div>
-                          <div className="flex-1 text-xs space-y-1">
-                            <div className="flex justify-between items-start">
-                              <h4 className="font-bold text-slate-900 text-sm">{req.studentName}</h4>
-                              <span className="font-mono text-[11px] text-slate-400">{req.gatePassNo}</span>
-                            </div>
-                            <p className="text-slate-600">{req.branch} • {req.academicBatch}</p>
-                            <p className="text-slate-500">Parent Contact: <span className="font-mono">{req.parentContact}</span></p>
-                            <div className="pt-1">
-                              <span className="text-slate-400">Reason: </span>
-                              <strong className="text-indigo-900">{req.reason}</strong>
-                            </div>
-                            <div className="text-[10px] text-slate-400 pt-1">Submitted: {formatIST(req.createdAt)}</div>
-                          </div>
+                  tgPendingRequests.map((req) => (
+                    <div
+                      key={req.id}
+                      className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-4"
+                    >
+                      <div className="flex items-start gap-4">
+                        <div className="w-16 h-20 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0">
+                          <img
+                            src={req.photoUrl}
+                            alt="Student"
+                            className="w-full h-full object-cover"
+                          />
                         </div>
-                        <div className="pt-2 border-t border-slate-100 grid grid-cols-2 gap-3">
-                          <button
-                            onClick={() => handleTgReject(req.id)}
-                            className="py-2.5 px-3 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-bold transition-all"
-                          >
-                            Reject Request
-                          </button>
-                          <button
-                            onClick={() => handleTgApprove(req.id)}
-                            className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all"
-                          >
-                            Approve to HOD
-                          </button>
+                        <div className="flex-1 text-xs space-y-1">
+                          <div className="flex justify-between items-start">
+                            <h4 className="font-bold text-slate-900 text-sm">{req.studentName}</h4>
+                            <span className="font-mono text-[11px] text-slate-400">
+                              {req.gatePassNo}
+                            </span>
+                          </div>
+                          <p className="text-slate-600">
+                            {req.branch} • {req.academicBatch}
+                          </p>
+                          <p className="text-slate-500">
+                            Parent Contact:{' '}
+                            <span className="font-mono">{req.parentContact}</span>
+                          </p>
+                          <div className="pt-1">
+                            <span className="text-slate-400">Reason: </span>
+                            <strong className="text-indigo-900">{req.reason}</strong>
+                          </div>
+                          <div className="text-[10px] text-slate-400 pt-1">
+                            Submitted: {formatIST(req.createdAt)}
+                          </div>
                         </div>
                       </div>
-                    ))
+                      <div className="pt-2 border-t border-slate-100">
+                        <button
+                          disabled={busyId === req.id}
+                          onClick={() => handleTgApprove(req)}
+                          className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all disabled:opacity-50"
+                        >
+                          {busyId === req.id ? 'Processing…' : 'Approve to HOD'}
+                        </button>
+                      </div>
+                    </div>
+                  ))
                 )}
               </div>
             )}
@@ -452,23 +744,67 @@ export default function App() {
             {/* HISTORY */}
             {tgTab === 'HISTORY' && (
               <div className="space-y-3">
-                {requests.filter((r) => r.tgDecidedAt).length === 0 ? (
+                {tgHistoryRequests.length === 0 ? (
                   <div className="p-6 bg-white rounded-2xl border border-slate-200 text-center text-xs text-slate-400">
                     No past decisions recorded yet.
                   </div>
                 ) : (
-                  requests.filter((r) => r.tgDecidedAt).map((req) => (
-                    <div key={req.id} className="bg-white p-4 rounded-xl border border-slate-200 text-xs space-y-1">
+                  tgHistoryRequests.map((req) => (
+                    <div
+                      key={req.id}
+                      className="bg-white p-4 rounded-xl border border-slate-200 text-xs space-y-1"
+                    >
                       <div className="flex justify-between">
-                        <span className="font-bold text-slate-800">{req.studentName} ({req.gatePassNo})</span>
-                        <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                          req.tgDecision === 'APPROVED' ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
-                        }`}>
+                        <span className="font-bold text-slate-800">
+                          {req.studentName} ({req.gatePassNo})
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                            req.tgDecision === 'APPROVED'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
                           {req.tgDecision}
                         </span>
                       </div>
                       <p className="text-slate-500">Reason: {req.reason}</p>
-                      <p className="text-[11px] text-slate-400">Decided on: {formatIST(req.tgDecidedAt)}</p>
+                      <p className="text-[11px] text-slate-400">
+                        Decided on: {formatIST(req.tgDecidedAt)}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* ASSIGNED STUDENTS */}
+            {tgTab === 'STUDENTS' && (
+              <div className="space-y-3">
+                {tgStudents.length === 0 ? (
+                  <div className="p-6 bg-white rounded-2xl border border-slate-200 text-center text-xs text-slate-400">
+                    No students have selected you as their Teacher Guardian yet.
+                  </div>
+                ) : (
+                  tgStudents.map((s) => (
+                    <div
+                      key={s.uid}
+                      className="bg-white p-4 rounded-xl border border-slate-200 flex items-center gap-3 text-xs"
+                    >
+                      <img
+                        src={s.photoUrl}
+                        alt={s.fullName}
+                        className="w-12 h-14 object-cover rounded-lg border border-slate-200"
+                      />
+                      <div>
+                        <p className="font-bold text-slate-900 text-sm">{s.fullName}</p>
+                        <p className="text-slate-500">
+                          {s.branch} • {s.batchName}
+                        </p>
+                        <p className="text-slate-400 font-mono">
+                          Student: {s.contactNumber} • Parent: {s.parentContact}
+                        </p>
+                      </div>
                     </div>
                   ))
                 )}
@@ -477,241 +813,137 @@ export default function App() {
           </div>
         )}
 
-        {/* =========================================================
-            HOD PORTAL (DESKTOP-FIRST 1440px)
-        ========================================================= */}
-        {currentUser.role === 'HOD' && (
-          <div className="space-y-6">
-            {/* KPI Cards */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-              {[
-                { label: 'Students',  value: totalStudents,       color: 'text-slate-900',    sub: 'Enrolled roster' },
-                { label: 'TGs',       value: totalTGs,             color: 'text-slate-900',    sub: 'Guardians active' },
-                { label: 'Pending TG', value: pendingTgCount,      color: 'text-amber-600',    sub: 'With Guardians' },
-                { label: 'HOD Queue', value: pendingHodCount,      color: 'text-blue-700',     sub: 'Requires Final Action' },
-                { label: 'Approved',  value: approvedTodayCount,   color: 'text-emerald-600',  sub: 'Authorized passes' },
-                { label: 'Rejected',  value: rejectedCount,        color: 'text-rose-600',     sub: 'Declined requests' },
-              ].map((card) => (
-                <div key={card.label} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">{card.label}</span>
-                  <span className={`text-2xl font-black mt-1 block ${card.color}`}>{card.value}</span>
-                  <span className="text-[10px] text-slate-500">{card.sub}</span>
-                </div>
-              ))}
-            </div>
-
-            {/* Action Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 flex-wrap">
-                {(['QUEUE', 'ALL_REQUESTS', 'AUDIT'] as const).map((tab) => (
-                  <button
-                    key={tab}
-                    onClick={() => setHodTab(tab)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                      hodTab === tab ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    {tab === 'QUEUE'       ? `Final Approval Queue (${pendingHodCount})` :
-                     tab === 'ALL_REQUESTS'? `All Requests (${requests.length})` :
-                     'Audit Trail'}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setIsBatchOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold shadow-sm transition-all"
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>Batches ({batches.length})</span>
-                </button>
-                <button
-                  onClick={() => setIsImportOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-sm transition-all"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5" />
-                  <span>Excel Import &amp; Credentials</span>
-                </button>
-              </div>
-            </div>
-
-            {/* QUEUE Tab */}
-            {hodTab === 'QUEUE' && (
-              <div className="space-y-4">
-                {requests.filter((r) => r.status === 'PENDING_HOD').length === 0 ? (
-                  <div className="bg-white rounded-2xl p-12 border border-slate-200 text-center text-xs text-slate-400 space-y-2">
-                    <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
-                    <p className="font-bold text-base text-slate-800">Final Approval Queue is Clear!</p>
-                    <p>All Teacher Guardian-approved gate passes have been processed.</p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {requests
-                      .filter((r) => r.status === 'PENDING_HOD')
-                      .map((req) => (
-                        <div key={req.id} className="bg-white rounded-2xl p-5 border-2 border-blue-200 shadow-sm flex flex-col justify-between space-y-4">
-                          <div className="space-y-3">
-                            <div className="flex items-start gap-3">
-                              <div className="w-16 h-20 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden flex-shrink-0">
-                                <img src={req.photoUrl} alt="Student" className="w-full h-full object-cover" />
-                              </div>
-                              <div className="text-xs space-y-1">
-                                <span className="font-mono text-[10px] text-blue-700 font-bold">{req.gatePassNo}</span>
-                                <h4 className="font-bold text-slate-900 text-sm leading-tight">{req.studentName}</h4>
-                                <p className="text-slate-600">{req.branch}</p>
-                                <p className="text-slate-500 font-mono text-[11px]">Batch: {req.academicBatch}</p>
-                              </div>
-                            </div>
-                            <div className="p-3 bg-slate-50 border border-slate-100 rounded-xl text-xs space-y-1.5">
-                              <div>
-                                <span className="text-slate-400 block text-[10px] uppercase font-bold">Reason for Leaving:</span>
-                                <span className="text-slate-800 font-semibold">{req.reason}</span>
-                              </div>
-                              <div className="pt-1 border-t border-slate-200 flex justify-between text-[11px] text-slate-500">
-                                <span>TG: {req.tgName}</span>
-                                <span className="text-emerald-700 font-bold">Approved</span>
-                              </div>
-                            </div>
-                          </div>
-                          <div className="pt-2 border-t border-slate-100 grid grid-cols-2 gap-2">
-                            <button
-                              onClick={() => handleHodReject(req.id)}
-                              className="py-2 px-3 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-xl text-xs font-bold transition-all"
-                            >
-                              Reject
-                            </button>
-                            <button
-                              onClick={() => handleHodApprove(req.id)}
-                              className="py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow transition-all"
-                            >
-                              Final Approve (30m)
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* ALL REQUESTS Tab */}
-            {hodTab === 'ALL_REQUESTS' && (
-              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                  <div className="relative flex-1 min-w-[200px] max-w-sm">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search by student name or pass #…"
-                      className="w-full text-xs pl-9 pr-3 py-2 border border-slate-300 rounded-xl outline-none focus:ring-1 focus:ring-blue-500"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Filter className="w-3.5 h-3.5 text-slate-400" />
-                    <select
-                      value={statusFilter}
-                      onChange={(e) => setStatusFilter(e.target.value)}
-                      className="text-xs p-2 border border-slate-300 rounded-xl bg-white font-medium outline-none"
-                    >
-                      <option value="ALL">All Statuses</option>
-                      <option value="PENDING_TG">Pending TG</option>
-                      <option value="PENDING_HOD">Pending HOD</option>
-                      <option value="APPROVED_ACTIVE">Active Pass</option>
-                      <option value="EXPIRED">Expired</option>
-                      <option value="REJECTED_TG">Rejected by TG</option>
-                      <option value="REJECTED_HOD">Rejected by HOD</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
-                      <tr>
-                        <th className="p-3.5">Pass No.</th>
-                        <th className="p-3.5">Student</th>
-                        <th className="p-3.5">Branch / Batch</th>
-                        <th className="p-3.5">Reason</th>
-                        <th className="p-3.5">TG Status</th>
-                        <th className="p-3.5">Status</th>
-                        <th className="p-3.5">Created (IST)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                      {requests
-                        .filter((r) => {
-                          const matchesSearch =
-                            r.studentName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                            r.gatePassNo.toLowerCase().includes(searchQuery.toLowerCase());
-                          const matchesStatus = statusFilter === 'ALL' || r.status === statusFilter;
-                          return matchesSearch && matchesStatus;
-                        })
-                        .map((req) => (
-                          <tr key={req.id} className="hover:bg-slate-50/80">
-                            <td className="p-3.5 font-mono font-bold text-blue-700">{req.gatePassNo}</td>
-                            <td className="p-3.5 font-bold text-slate-900">{req.studentName}</td>
-                            <td className="p-3.5 text-slate-600">{req.branch} • {req.academicBatch}</td>
-                            <td className="p-3.5 text-slate-600 max-w-xs truncate">{req.reason}</td>
-                            <td className="p-3.5 text-slate-500">{req.tgDecision || 'Pending'}</td>
-                            <td className="p-3.5">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                req.status === 'APPROVED_ACTIVE' ? 'bg-emerald-100 text-emerald-800' :
-                                req.status === 'PENDING_TG'      ? 'bg-amber-100 text-amber-800' :
-                                req.status === 'PENDING_HOD'     ? 'bg-blue-100 text-blue-800' :
-                                req.status === 'EXPIRED'          ? 'bg-slate-200 text-slate-700' :
-                                'bg-rose-100 text-rose-800'
-                              }`}>
-                                {req.status.replace('_', ' ')}
-                              </span>
-                            </td>
-                            <td className="p-3.5 font-mono text-slate-400">{formatIST(req.createdAt)}</td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            {/* AUDIT Tab */}
-            {hodTab === 'AUDIT' && <AuditLogsView logs={auditLogs} />}
-          </div>
-        )}
-      </main>
+          </main>
+        </>
+      )}
 
       {/* ── MODALS ── */}
       <CreateRequestModal
         isOpen={isCreateOpen}
         onClose={() => setIsCreateOpen(false)}
-        studentProfile={studentProfile}
-        onRequestCreated={() => refreshData()}
+        studentProfile={effectiveStudentProfile}
+        onRequestCreated={() => {}}
       />
-      <ExcelImportModal
-        isOpen={isImportOpen}
-        onClose={() => setIsImportOpen(false)}
+      <CreateBatchModal
+        isOpen={isCreateBatchOpen}
+        onClose={() => setIsCreateBatchOpen(false)}
         batches={batches}
-        onImportComplete={() => refreshData()}
-      />
-      <BatchManagementModal
-        isOpen={isBatchOpen}
-        onClose={() => setIsBatchOpen(false)}
-        batches={batches}
+        existingUsers={allUsers}
         hodUid={currentUser.uid}
         hodName={currentUser.displayName}
-        onBatchUpdated={() => refreshData()}
       />
       <ProfileSetupModal
-        isOpen={isProfileModalOpen}
+        isOpen={isProfileModalOpen && !currentUser.profileCompleted}
+        onClose={() => setIsProfileModalOpen(false)}
         currentUser={currentUser}
+        existingProfile={studentProfile}
         batches={batches}
         tgs={tgs}
+        initialVerificationUrl={activeRecoveryVerify?.url || null}
+        initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
         onComplete={() => {
+          setPendingRecoveryVerify(null);
           setIsProfileModalOpen(false);
-          refreshData();
+          setCurrentUser((prev) =>
+            prev ? { ...prev, profileCompleted: true, recoveryEmailVerified: true } : prev
+          );
         }}
       />
+
+      {/* HOD Pass Inspection & Approval Modal (Approve-Only) */}
+      {inspectPassTarget && currentUser.role === 'HOD' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl border border-slate-200 my-6">
+            <div className="bg-slate-900 text-white px-6 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-base">Gate Pass Request Inspection</h3>
+                <p className="text-xs text-yellow-400 font-mono">{inspectPassTarget.gatePassNo}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectPassTarget(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 text-xs">
+              <div className="flex items-start gap-4">
+                <div className="w-24 h-28 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden shrink-0">
+                  <img
+                    src={inspectPassTarget.photoUrl}
+                    alt={inspectPassTarget.studentName}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="space-y-1.5 flex-1">
+                  <div className="text-base font-bold text-slate-900">
+                    {inspectPassTarget.studentName}
+                  </div>
+                  <div className="text-slate-600">{inspectPassTarget.branch}</div>
+                  <div className="text-slate-500 font-mono">
+                    Batch: {inspectPassTarget.academicBatch}
+                  </div>
+                  <div className="text-slate-500 font-mono">
+                    ID: {inspectPassTarget.studentLoginId}
+                  </div>
+                  <div className="text-slate-600 font-mono">
+                    Parent Contact: {inspectPassTarget.parentContact}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                    Reason for Leaving Campus
+                  </span>
+                  <span className="font-semibold text-slate-900 text-sm">
+                    {inspectPassTarget.reason}
+                  </span>
+                </div>
+                <div className="pt-2 border-t border-slate-200 grid grid-cols-2 gap-2 text-[11px] text-slate-600">
+                  <div>
+                    <span className="text-slate-400 block">Submitted</span>
+                    <span className="font-mono">{formatIST(inspectPassTarget.createdAt)}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">TG Approved ({inspectPassTarget.tgName})</span>
+                    <span className="font-mono text-emerald-700 font-semibold">
+                      {formatIST(inspectPassTarget.tgDecidedAt)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setInspectPassTarget(null)}
+                  className="px-4 py-2.5 border border-slate-300 rounded-xl font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId === inspectPassTarget.id}
+                  onClick={async () => {
+                    const target = inspectPassTarget;
+                    await handleHodApprove(target);
+                    setInspectPassTarget(null);
+                  }}
+                  className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow transition-all disabled:opacity-50"
+                >
+                  {busyId === inspectPassTarget.id
+                    ? 'Activating Pass…'
+                    : 'Approve & Activate Pass (30m)'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,0 +1,749 @@
+import React, { useState } from 'react';
+import {
+  Home,
+  FolderPlus,
+  GraduationCap,
+  Users,
+  ShieldCheck,
+  User,
+  LogOut,
+  Menu,
+  X,
+  Calendar,
+  AlertTriangle,
+  Clock,
+  CheckCircle2,
+  Hourglass,
+  Search,
+  ArrowRight,
+} from 'lucide-react';
+import {
+  AcademicBatch,
+  AccountInvite,
+  AuditEvent,
+  GatePassRequest,
+  StudentProfile,
+  TGProfile,
+  UserAccount,
+} from '../../types';
+import { FIXED_HOD_EMAIL } from '../../services/authService';
+import { formatIST } from '../../utils/date';
+import { StudentsManagementView } from './StudentsManagementView';
+import { TGsManagementView } from './TGsManagementView';
+import { AuditLogsView } from './AuditLogsView';
+
+export type HodSection = 'HOME' | 'AUDIT' | 'STUDENTS' | 'TGS';
+export type HodHomeTab = 'PENDING_APPROVAL' | 'ALL_REQUESTS';
+
+interface HodDashboardShellProps {
+  currentUser: UserAccount;
+  currentTime: string;
+  actionError: string | null;
+  onDismissActionError: () => void;
+  onLogout: () => void;
+  hodSection: HodSection;
+  onChangeHodSection: (section: HodSection) => void;
+  hodHomeTab: HodHomeTab;
+  onChangeHodHomeTab: (tab: HodHomeTab) => void;
+  onOpenCreateBatch: () => void;
+  searchQuery: string;
+  onChangeSearchQuery: (q: string) => void;
+  staleHodUsers: UserAccount[];
+  totalStudents: number;
+  totalTGs: number;
+  pendingTgCount: number;
+  pendingHodCount: number;
+  approvedTodayCount: number;
+  expiredOrPastCount: number;
+  pendingHodRequests: GatePassRequest[];
+  pendingTgRequests: GatePassRequest[];
+  busyId: string | null;
+  onInspectPass: (req: GatePassRequest) => void;
+  onHodApprove: (req: GatePassRequest) => void;
+  batches: AcademicBatch[];
+  allUsers: UserAccount[];
+  allInvites: AccountInvite[];
+  allStudentProfiles: StudentProfile[];
+  allTgProfiles: TGProfile[];
+  tgs: TGProfile[];
+  auditLogs: AuditEvent[];
+}
+
+export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
+  currentUser,
+  currentTime,
+  actionError,
+  onDismissActionError,
+  onLogout,
+  hodSection,
+  onChangeHodSection,
+  hodHomeTab,
+  onChangeHodHomeTab,
+  onOpenCreateBatch,
+  searchQuery,
+  onChangeSearchQuery,
+  staleHodUsers,
+  totalStudents,
+  totalTGs,
+  pendingTgCount,
+  pendingHodCount,
+  approvedTodayCount,
+  expiredOrPastCount,
+  pendingHodRequests,
+  pendingTgRequests,
+  busyId,
+  onInspectPass,
+  onHodApprove,
+  batches,
+  allUsers,
+  allInvites,
+  allStudentProfiles,
+  allTgProfiles,
+  tgs,
+  auditLogs,
+}) => {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
+
+  const navItems: ReadonlyArray<{
+    id: HodSection;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: 'HOME', label: 'Dashboard', icon: Home },
+    { id: 'STUDENTS', label: 'Manage Students', icon: GraduationCap },
+    { id: 'TGS', label: 'Manage TGs', icon: Users },
+    { id: 'AUDIT', label: 'Audit Logs', icon: ShieldCheck },
+  ];
+
+  const handleToggleSidebar = () => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setMobileMenuOpen((prev) => !prev);
+    } else {
+      setDesktopSidebarCollapsed((prev) => !prev);
+    }
+  };
+
+  const handleNavClick = (section: HodSection) => {
+    onChangeHodSection(section);
+    setMobileMenuOpen(false);
+  };
+
+  const renderSidebarContent = (isMobile = false) => (
+    <div className="flex flex-col h-full bg-gradient-to-b from-[#07266b] via-[#061f59] to-[#031339] text-white select-none">
+      {/* Brand Crest */}
+      <div className="px-5 pt-6 pb-5 flex flex-col items-center text-center border-b border-white/10 relative">
+        {isMobile && (
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close navigation menu"
+            className="absolute right-3 top-3 p-1.5 rounded-lg text-blue-100/80 hover:text-white hover:bg-white/10"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        )}
+
+        <div className="bg-white rounded-2xl p-2 shadow-lg shadow-blue-950/50 inline-flex items-center justify-center">
+          <img
+            src="/assets/aistudio/image_c7f78129.png"
+            alt="SISTec Emblem"
+            referrerPolicy="no-referrer"
+            className="h-20 w-auto object-contain"
+          />
+        </div>
+
+        <h1 className="mt-3 text-2xl font-black tracking-tight text-white">SISTec</h1>
+        <p className="mt-1 text-[13px] font-semibold text-blue-100 leading-snug max-w-[195px]">
+          Digital Gate Pass Management System
+        </p>
+      </div>
+
+      {/* Navigation Links (Strictly Existing HOD Controls Only) */}
+      <nav className="flex-1 px-3.5 py-5 space-y-2 overflow-y-auto">
+        <button
+          type="button"
+          onClick={() => handleNavClick('HOME')}
+          className={`w-full flex items-center justify-between px-4 py-3 rounded-xl text-[15px] font-bold transition-all ${
+            hodSection === 'HOME'
+              ? 'bg-gradient-to-r from-[#1768eb] to-[#2980ff] text-white shadow-md shadow-blue-950/40 font-extrabold'
+              : 'text-blue-100 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <span className="flex items-center gap-3">
+            <Home className="w-[18px] h-[18px] shrink-0" />
+            <span>Dashboard</span>
+          </span>
+          {pendingHodCount > 0 && (
+            <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-rose-500 text-white tabular-nums">
+              {pendingHodCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenCreateBatch();
+            setMobileMenuOpen(false);
+          }}
+          className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-[15px] font-bold text-blue-100 hover:bg-white/10 hover:text-white transition-all"
+        >
+          <FolderPlus className="w-[18px] h-[18px] shrink-0" />
+          <span>Manage Batches</span>
+        </button>
+
+        {navItems
+          .filter((item) => item.id !== 'HOME')
+          .map((item) => {
+            const Icon = item.icon;
+            const active = hodSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleNavClick(item.id)}
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-[15px] font-bold transition-all ${
+                  active
+                    ? 'bg-gradient-to-r from-[#1768eb] to-[#2980ff] text-white shadow-md shadow-blue-950/40 font-extrabold'
+                    : 'text-blue-100 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <Icon className="w-[18px] h-[18px] shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+      </nav>
+
+      {/* Bottom Profile Card + Logout */}
+      <div className="p-3.5 border-t border-white/10 space-y-2.5">
+        <div className="bg-white/[0.1] border border-white/15 rounded-2xl p-3.5 flex items-center gap-3">
+          <div className="w-10 h-10 rounded-full bg-white text-[#1768eb] flex items-center justify-center shrink-0 shadow-sm">
+            <User className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <span className="text-xs text-blue-100/90 font-semibold block leading-none">
+              Welcome,
+            </span>
+            <span className="text-[15px] font-extrabold text-white block mt-1 truncate">
+              {currentUser.displayName}
+            </span>
+            <span className="text-xs text-blue-100/90 font-bold block">(HOD)</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onLogout}
+          className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-white/30 hover:bg-white/10 text-white text-sm font-bold transition-colors"
+        >
+          <LogOut className="w-4 h-4" />
+          <span>Logout</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  const sectionSubtitle =
+    hodSection === 'HOME'
+      ? 'SISTec College - Digital Gate Pass System'
+      : hodSection === 'STUDENTS'
+      ? 'SISTec College - Student Directory & Batch Roster'
+      : hodSection === 'TGS'
+      ? 'SISTec College - Teacher Guardian Administration'
+      : 'SISTec College - System Audit Trail';
+
+  return (
+    <div
+      className="min-h-screen bg-[#f4f7fc] flex font-['Plus_Jakarta_Sans','Inter',sans-serif] selection:bg-blue-600 selection:text-white"
+    >
+      {/* Desktop Sticky Left Navy Sidebar */}
+      {!desktopSidebarCollapsed && (
+        <aside className="hidden lg:block w-[264px] shrink-0 sticky top-0 h-screen z-30 shadow-xl shadow-slate-900/10 no-print">
+          {renderSidebarContent(false)}
+        </aside>
+      )}
+
+      {/* Mobile Slide-over Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex no-print">
+          <div
+            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative w-[272px] max-w-[84vw] h-full shadow-2xl z-10">
+            {renderSidebarContent(true)}
+          </aside>
+        </div>
+      )}
+
+      {/* Right Main Workspace */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top White Header Bar */}
+        <header className="bg-white border-b border-slate-200/80 px-4 sm:px-6 lg:px-8 py-4 flex items-center justify-between gap-4 sticky top-0 z-20 no-print">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <button
+              type="button"
+              onClick={handleToggleSidebar}
+              aria-label="Toggle navigation sidebar"
+              className="w-10 h-10 rounded-full border border-slate-300 bg-white hover:bg-slate-50 text-[#0b276b] flex items-center justify-center transition-colors shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h2 className="text-xl sm:text-[26px] font-black text-[#0b235a] tracking-tight leading-tight truncate">
+                HOD Dashboard
+              </h2>
+              <p className="text-[13px] sm:text-sm text-slate-600 font-semibold truncate">
+                {sectionSubtitle}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="hidden sm:inline-flex items-center gap-2 px-4 py-2 rounded-full border border-slate-300 bg-slate-50/80 text-[13px] sm:text-sm font-bold text-slate-800 tabular-nums">
+              <Calendar className="w-4 h-4 text-[#1768eb]" />
+              <span>IST: {currentTime}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={onLogout}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-extrabold text-[#0b235a] hover:bg-slate-100 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Sign out</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Scrollable Content Viewport */}
+        <main className="flex-1 p-4 sm:p-6 lg:p-7 space-y-6 max-w-[1440px] w-full mx-auto">
+          {actionError && (
+            <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-sm font-semibold flex items-center justify-between gap-2 no-print">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+                <span>{actionError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onDismissActionError}
+                className="text-rose-500 hover:text-rose-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          )}
+
+          {staleHodUsers.length > 0 && (
+            <div className="p-4 bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl text-sm flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-extrabold">Legacy Non-Authorized HOD Record Detected: </span>
+                <span className="font-medium">
+                  Found Firestore <code className="font-mono font-bold">users</code> record(s) with
+                  role HOD other than <code className="font-mono font-bold">{FIXED_HOD_EMAIL}</code>{' '}
+                  ({staleHodUsers.map((u) => u.loginId).join(', ')}). Firestore Security Rules
+                  already block their HOD privileges; delete those legacy accounts from Firebase
+                  Console → Authentication &amp; Firestore.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* 1. HOME / DASHBOARD OVERVIEW */}
+          {hodSection === 'HOME' && (
+            <div className="space-y-6">
+              {/* Campus Hero Banner (Exact Campus Photo & Reference Layout) */}
+              <div className="relative overflow-hidden rounded-2xl border border-blue-200/80 bg-[#eaf3ff] shadow-sm h-44 sm:h-52 lg:h-[212px]">
+                <img
+                  src="/assets/aistudio/image_04a2def7.png"
+                  alt="SISTec Campus"
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-y-0 right-0 w-full md:w-[68%] h-full object-cover object-center"
+                />
+
+                {/* Smooth Left Scrim Blending Into Campus Photo */}
+                <div className="absolute inset-0 bg-gradient-to-r from-[#eaf3ff] via-[#eaf3ff]/94 md:via-[#eaf3ff]/90 md:via-[44%] to-[#eaf3ff]/30 md:to-transparent" />
+
+                {/* Bottom Curved Gold & Deep Navy Accent Stripe */}
+                <svg
+                  viewBox="0 0 1200 36"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                  className="absolute bottom-0 inset-x-0 w-full h-4 sm:h-5 pointer-events-none"
+                >
+                  <path
+                    d="M0,12 Q420,34 1200,4 L1200,36 L0,36 Z"
+                    fill="#d9a426"
+                    opacity="0.92"
+                  />
+                  <path
+                    d="M0,20 Q460,36 1200,14 L1200,36 L0,36 Z"
+                    fill="#082468"
+                  />
+                </svg>
+
+                {/* Hero Headline */}
+                <div className="relative z-10 h-full flex flex-col justify-center px-6 sm:px-10 max-w-2xl">
+                  <h3 className="font-['Plus_Jakarta_Sans','Inter',sans-serif] font-black tracking-tight text-3xl sm:text-4xl lg:text-[42px] text-[#082468] leading-tight drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]">
+                    Secure. Smart. Digital.
+                  </h3>
+                  <p className="mt-2 text-base sm:text-lg font-extrabold text-[#0e2d73]">
+                    Manage Gate Passes with Confidence
+                  </p>
+                </div>
+              </div>
+
+              {/* Real Live KPI Strip (Reference Pastel Cards — Zero Fake Metrics) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                {/* Total Students */}
+                <div className="bg-[#ebf3ff] border border-[#d4e3ff] rounded-2xl p-5 shadow-xs flex items-start gap-4">
+                  <div className="w-12 h-12 rounded-full bg-[#cfe1ff] text-[#1768eb] flex items-center justify-center shrink-0">
+                    <GraduationCap className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-sm font-bold text-[#1d315c] block">
+                      Total Students
+                    </span>
+                    <span className="text-3xl sm:text-[34px] font-black text-[#082056] tabular-nums block mt-1 leading-none">
+                      {totalStudents}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeHodSection('STUDENTS')}
+                      className="mt-2 inline-flex items-center gap-1 text-[13px] font-extrabold text-[#1768eb] hover:underline"
+                    >
+                      <span>Manage Students</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Total TGs */}
+                <div className="bg-[#f4edff] border border-[#e3d4ff] rounded-2xl p-5 shadow-xs flex items-start gap-4">
+                  <div className="w-12 h-12 rounded-full bg-[#e2cfff] text-[#7c3aed] flex items-center justify-center shrink-0">
+                    <Users className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-sm font-bold text-[#1d315c] block">Total TGs</span>
+                    <span className="text-3xl sm:text-[34px] font-black text-[#082056] tabular-nums block mt-1 leading-none">
+                      {totalTGs}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeHodSection('TGS')}
+                      className="mt-2 inline-flex items-center gap-1 text-[13px] font-extrabold text-[#7c3aed] hover:underline"
+                    >
+                      <span>Manage TGs</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Pending HOD Approval */}
+                <div className="bg-[#eafaf2] border border-[#ccefd9] rounded-2xl p-5 shadow-xs flex items-start gap-4">
+                  <div className="w-12 h-12 rounded-full bg-[#c4edd7] text-[#059669] flex items-center justify-center shrink-0">
+                    <Hourglass className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-sm font-bold text-[#1d315c] block">
+                      HOD Queue
+                    </span>
+                    <span className="text-3xl sm:text-[34px] font-black text-[#082056] tabular-nums block mt-1 leading-none">
+                      {pendingHodCount}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeHodHomeTab('PENDING_APPROVAL')}
+                      className="mt-2 inline-flex items-center gap-1 text-[13px] font-extrabold text-[#047857] hover:underline"
+                    >
+                      <span>View Details</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Approved Passes */}
+                <div className="bg-[#fff5ea] border border-[#fce3c5] rounded-2xl p-5 shadow-xs flex items-start gap-4">
+                  <div className="w-12 h-12 rounded-full bg-[#fcddb8] text-[#d97706] flex items-center justify-center shrink-0">
+                    <CheckCircle2 className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-sm font-bold text-[#1d315c] block">
+                      Approved Passes
+                    </span>
+                    <span className="text-3xl sm:text-[34px] font-black text-[#082056] tabular-nums block mt-1 leading-none">
+                      {approvedTodayCount}
+                    </span>
+                    <span className="mt-2 block text-[13px] font-bold text-slate-700 tabular-nums">
+                      {expiredOrPastCount} expired passes
+                    </span>
+                  </div>
+                </div>
+
+                {/* Pending TG Review */}
+                <div className="bg-[#eaf6f8] border border-[#cce8ee] rounded-2xl p-5 shadow-xs flex items-start gap-4">
+                  <div className="w-12 h-12 rounded-full bg-[#c4e8ef] text-[#0891b2] flex items-center justify-center shrink-0">
+                    <Clock className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-sm font-bold text-[#1d315c] block">
+                      Pending TG
+                    </span>
+                    <span className="text-3xl sm:text-[34px] font-black text-[#082056] tabular-nums block mt-1 leading-none">
+                      {pendingTgCount}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeHodHomeTab('ALL_REQUESTS')}
+                      className="mt-2 inline-flex items-center gap-1 text-[13px] font-extrabold text-[#0e7490] hover:underline"
+                    >
+                      <span>View All</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Gate Pass Requests Workspace (Preserves Existing Pending Approval & All Requests Tabs) */}
+              <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-lg sm:text-xl font-black text-[#0b235a]">
+                      Gate Pass Requests
+                    </h3>
+                    <p className="text-sm font-semibold text-slate-600 mt-0.5">
+                      {hodHomeTab === 'PENDING_APPROVAL'
+                        ? 'TG-approved requests awaiting final HOD authorization'
+                        : 'Student-submitted requests currently awaiting Teacher Guardian review'}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => onChangeHodHomeTab('PENDING_APPROVAL')}
+                      className={`px-4 py-2.5 rounded-xl text-sm font-extrabold transition-all tabular-nums ${
+                        hodHomeTab === 'PENDING_APPROVAL'
+                          ? 'bg-[#1768eb] text-white shadow-sm'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
+                      }`}
+                    >
+                      Pending Approval ({pendingHodCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeHodHomeTab('ALL_REQUESTS')}
+                      className={`px-4 py-2.5 rounded-xl text-sm font-extrabold transition-all tabular-nums ${
+                        hodHomeTab === 'ALL_REQUESTS'
+                          ? 'bg-[#1768eb] text-white shadow-sm'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
+                      }`}
+                    >
+                      All Requests ({pendingTgCount})
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tab A: Pending Approval (PENDING_HOD only, Approve-only) */}
+                {hodHomeTab === 'PENDING_APPROVAL' && (
+                  <div className="p-6">
+                    {pendingHodRequests.length === 0 ? (
+                      <div className="py-10 text-center text-sm font-semibold text-slate-500 space-y-2">
+                        <CheckCircle2 className="w-11 h-11 text-emerald-500 mx-auto" />
+                        <p className="font-black text-lg text-[#0b235a]">
+                          Pending Approval Queue is Clear
+                        </p>
+                        <p>All Teacher Guardian-approved gate passes have been processed.</p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+                        {pendingHodRequests.map((req) => (
+                          <div
+                            key={req.id}
+                            className="bg-[#f8faff] rounded-2xl p-5 border border-blue-200 hover:border-blue-400 transition-colors flex flex-col justify-between space-y-4"
+                          >
+                            <div className="space-y-3.5">
+                              <div className="flex items-start gap-3.5">
+                                <div className="w-16 h-20 bg-white rounded-xl border border-slate-300 overflow-hidden shrink-0">
+                                  <img
+                                    src={req.photoUrl}
+                                    alt={req.studentName}
+                                    className="w-full h-full object-cover"
+                                  />
+                                </div>
+                                <div className="space-y-1 min-w-0">
+                                  <span className="font-mono text-xs text-[#1768eb] font-extrabold block">
+                                    {req.gatePassNo}
+                                  </span>
+                                  <h4 className="font-black text-[#0b235a] text-base leading-tight truncate">
+                                    {req.studentName}
+                                  </h4>
+                                  <p className="text-[13px] font-semibold text-slate-700 truncate">
+                                    {req.branch}
+                                  </p>
+                                  <p className="text-slate-600 font-mono text-xs font-bold">
+                                    Batch: {req.academicBatch}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2">
+                                <div>
+                                  <span className="text-slate-500 block text-[11px] uppercase font-extrabold tracking-wide">
+                                    Reason for Leaving
+                                  </span>
+                                  <span className="text-slate-900 text-sm font-bold block mt-0.5">
+                                    {req.reason}
+                                  </span>
+                                </div>
+                                <div className="pt-1.5 border-t border-slate-100 flex justify-between text-xs font-semibold text-slate-600">
+                                  <span>TG: {req.tgName}</span>
+                                  <span className="text-emerald-700 font-extrabold">
+                                    TG Approved
+                                  </span>
+                                </div>
+                                <div className="text-xs text-slate-600 font-mono font-semibold tabular-nums">
+                                  Parent: {req.parentContact} • {formatIST(req.createdAt)}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => onInspectPass(req)}
+                                className="py-2.5 px-3 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 rounded-xl text-sm font-extrabold transition-all"
+                              >
+                                Open Pass
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === req.id}
+                                onClick={() => onHodApprove(req)}
+                                className="py-2.5 px-3 bg-[#1768eb] hover:bg-[#1255c7] text-white rounded-xl text-sm font-extrabold shadow-xs transition-all disabled:opacity-50"
+                              >
+                                {busyId === req.id ? 'Activating…' : 'Approve (30m)'}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Tab B: All Requests (Strictly PENDING_TG awaiting TG review) */}
+                {hodHomeTab === 'ALL_REQUESTS' && (
+                  <div>
+                    <div className="px-6 py-4 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                      <div className="relative flex-1 min-w-[220px] max-w-md">
+                        <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => onChangeSearchQuery(e.target.value)}
+                          placeholder="Search student, TG, or pass #…"
+                          className="w-full text-sm font-medium pl-10 pr-3.5 py-2.5 bg-white border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-[#1768eb]"
+                        />
+                      </div>
+                      <span className="text-xs font-extrabold text-amber-900 bg-amber-100/80 border border-amber-200 px-3.5 py-1.5 rounded-full">
+                        Status: Pending TG Review
+                      </span>
+                    </div>
+
+                    {pendingTgRequests.length === 0 ? (
+                      <div className="p-10 text-center text-sm font-semibold text-slate-500">
+                        No student requests are currently waiting for Teacher Guardian review.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-sm">
+                          <thead className="bg-[#f4f7fc] text-[#0b235a] text-[13px] font-extrabold uppercase tracking-wide border-b border-slate-200">
+                            <tr>
+                              <th className="px-5 py-3.5"># Pass No.</th>
+                              <th className="px-5 py-3.5">Student</th>
+                              <th className="px-5 py-3.5">Branch / Batch</th>
+                              <th className="px-5 py-3.5">Assigned TG</th>
+                              <th className="px-5 py-3.5">Purpose</th>
+                              <th className="px-5 py-3.5">Status</th>
+                              <th className="px-5 py-3.5">Requested On (IST)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
+                            {pendingTgRequests
+                              .filter((r) => {
+                                const q = searchQuery.trim().toLowerCase();
+                                if (!q) return true;
+                                return (
+                                  r.studentName.toLowerCase().includes(q) ||
+                                  r.gatePassNo.toLowerCase().includes(q) ||
+                                  r.tgName.toLowerCase().includes(q)
+                                );
+                              })
+                              .map((req) => (
+                                <tr key={req.id} className="hover:bg-[#f8faff] transition-colors">
+                                  <td className="px-5 py-3.5 font-mono font-extrabold text-[#1768eb]">
+                                    {req.gatePassNo}
+                                  </td>
+                                  <td className="px-5 py-3.5 font-extrabold text-[#0b235a]">
+                                    {req.studentName}
+                                  </td>
+                                  <td className="px-5 py-3.5 text-slate-700">
+                                    {req.branch} • {req.academicBatch}
+                                  </td>
+                                  <td className="px-5 py-3.5 text-slate-800 font-bold">
+                                    {req.tgName}
+                                  </td>
+                                  <td className="px-5 py-3.5 text-slate-700 max-w-xs truncate">
+                                    {req.reason}
+                                  </td>
+                                  <td className="px-5 py-3.5">
+                                    <span className="inline-flex px-3 py-1 rounded-full text-xs font-extrabold bg-[#fff1d6] text-[#b45309]">
+                                      Pending TG
+                                    </span>
+                                  </td>
+                                  <td className="px-5 py-3.5 font-mono text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                                    {formatIST(req.createdAt)}
+                                  </td>
+                                </tr>
+                              ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 2. AUDIT TRAIL */}
+          {hodSection === 'AUDIT' && <AuditLogsView logs={auditLogs} />}
+
+          {/* 3. STUDENTS MANAGEMENT */}
+          {hodSection === 'STUDENTS' && (
+            <StudentsManagementView
+              batches={batches}
+              allUsers={allUsers}
+              invites={allInvites}
+              studentProfiles={allStudentProfiles}
+            />
+          )}
+
+          {/* 4. TGs MANAGEMENT */}
+          {hodSection === 'TGS' && (
+            <TGsManagementView
+              allUsers={allUsers}
+              tgProfiles={allTgProfiles}
+              tgDirectory={tgs}
+              batches={batches}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+};

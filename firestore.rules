@@ -1,18 +1,757 @@
-rules_version='2'
+rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // Global Safety Net (Default-Deny)
     match /{document=**} {
-      // This rule allows anyone with your database reference to view, edit,
-      // and delete all data in your database. It is useful for getting
-      // started, but it is configured to expire after 30 days because it
-      // leaves your app open to attackers. At that time, all client
-      // requests to your database will be denied.
-      //
-      // Make sure to write security rules for your app before that time, or
-      // else all client requests to your database will be denied until you
-      // update your rules.
-      allow read, write: if request.time < timestamp.date(2026, 12, 15);
+      allow read, write: if false;
+    }
+
+    // ─── Primitive Helpers ─────────────────────────────────────────────────
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'praneetsoni20480@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin();
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && hasUserDoc() && getUserData().accountStatus == 'ACTIVE';
+    }
+
+    function isHOD() {
+      return isBootstrappedAdmin();
+    }
+
+    function isTG() {
+      return isActiveUser() && getUserData().role == 'TG';
+    }
+
+    function isCompletedTG() {
+      return isTG()
+        && getUserData().mustChangePassword == false
+        && getUserData().profileCompleted == true;
+    }
+
+    function isCompletedStudent() {
+      return isActiveUser()
+        && getUserData().role == 'STUDENT'
+        && getUserData().mustChangePassword == false
+        && getUserData().profileCompleted == true;
+    }
+
+    function isOptionalString(data, key, minLen, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() >= minLen && data[key].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isOptionalTimestamp(data, key) {
+      return !(key in data) || (data[key] is timestamp);
+    }
+
+    function isValidStringList(listVal, maxLen) {
+      return listVal is list && listVal.size() <= maxLen && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    // ─── Entity Validation Blueprints ──────────────────────────────────────
+
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+          'uid', 'loginId', 'role', 'displayName', 'accountStatus',
+          'profileCompleted', 'mustChangePassword', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'loginId', 'role', 'displayName', 'accountStatus',
+          'profileCompleted', 'mustChangePassword', 'recoveryEmail',
+          'recoveryEmailVerified', 'inviteId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 128
+        && data.role in ['HOD', 'TG', 'STUDENT']
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && data.accountStatus in ['INVITED', 'ACTIVE', 'DISABLED']
+        && data.profileCompleted is bool
+        && data.mustChangePassword is bool
+        && isOptionalString(data, 'recoveryEmail', 0, 128)
+        && (!('recoveryEmail' in data) || data.recoveryEmail == '' || !data.recoveryEmail.matches('.*@(sistec|tg)\\.com$'))
+        && isOptionalBool(data, 'recoveryEmailVerified')
+        && isOptionalString(data, 'inviteId', 0, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAccountInvite(data) {
+      return data.keys().hasAll([
+          'id', 'loginId', 'displayName', 'role', 'status',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'loginId', 'personalEmail', 'displayName', 'role', 'branch', 'batchId',
+          'batchName', 'assignedBatchIds', 'status', 'claimedByUid',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 128
+        && isOptionalString(data, 'personalEmail', 0, 128)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && data.role in ['TG', 'STUDENT']
+        && isOptionalString(data, 'branch', 0, 100)
+        && isOptionalString(data, 'batchId', 0, 128)
+        && isOptionalString(data, 'batchName', 0, 60)
+        && (!( 'assignedBatchIds' in data ) || isValidStringList(data.assignedBatchIds, 20))
+        && data.status in ['PENDING', 'CLAIMED', 'REVOKED']
+        && isOptionalString(data, 'claimedByUid', 0, 128)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAcademicBatch(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'academicYear', 'departmentId', 'status',
+          'createdAt', 'updatedAt', 'createdBy'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'academicYear', 'departmentId', 'status',
+          'createdAt', 'updatedAt', 'createdBy'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 60
+        && data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 30
+        && data.departmentId is string && data.departmentId.size() >= 2 && data.departmentId.size() <= 100
+        && data.status in ['ACTIVE', 'ARCHIVED']
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTGDirectory(data) {
+      return data.keys().hasAll([
+          'uid', 'fullName', 'assignedBatchIds', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'department', 'assignedBatchIds', 'active', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && isOptionalString(data, 'department', 0, 100)
+        && isValidStringList(data.assignedBatchIds, 20)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTGProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'loginId', 'fullName', 'assignedBatchIds', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'loginId', 'fullName', 'contactNumber', 'assignedBatchIds',
+          'recoveryEmail', 'recoveryEmailVerified', 'profileCompletedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && isOptionalString(data, 'contactNumber', 0, 15)
+        && isValidStringList(data.assignedBatchIds, 20)
+        && isOptionalString(data, 'recoveryEmail', 0, 128)
+        && (!('recoveryEmail' in data) || data.recoveryEmail == '' || !data.recoveryEmail.matches('.*@(sistec|tg)\\.com$'))
+        && isOptionalBool(data, 'recoveryEmailVerified')
+        && isOptionalTimestamp(data, 'profileCompletedAt')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'loginId', 'fullName', 'contactNumber', 'branch',
+          'batchId', 'batchName', 'assignedTgUid', 'assignedTgName',
+          'parentContact', 'photoUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'loginId', 'fullName', 'contactNumber', 'branch',
+          'batchId', 'batchName', 'assignedTgUid', 'assignedTgName',
+          'parentContact', 'photoUrl', 'photoPath', 'recoveryEmail',
+          'recoveryEmailVerified', 'profileCompletedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.contactNumber is string && data.contactNumber.size() >= 10 && data.contactNumber.size() <= 15 && data.contactNumber.matches('^[6-9][0-9]{9}$')
+        && data.branch is string && data.branch.size() >= 2 && data.branch.size() <= 100
+        && isValidId(data.batchId)
+        && data.batchName is string && data.batchName.size() >= 2 && data.batchName.size() <= 60
+        && isValidId(data.assignedTgUid)
+        && data.assignedTgName is string && data.assignedTgName.size() >= 2 && data.assignedTgName.size() <= 100
+        && data.parentContact is string && data.parentContact.size() >= 10 && data.parentContact.size() <= 15 && data.parentContact.matches('^[6-9][0-9]{9}$')
+        && data.photoUrl is string && data.photoUrl.size() >= 1 && data.photoUrl.size() <= 200000
+        && isOptionalString(data, 'photoPath', 0, 256)
+        && isOptionalString(data, 'recoveryEmail', 0, 128)
+        && (!('recoveryEmail' in data) || data.recoveryEmail == '' || !data.recoveryEmail.matches('.*@(sistec|tg)\\.com$'))
+        && isOptionalBool(data, 'recoveryEmailVerified')
+        && isOptionalTimestamp(data, 'profileCompletedAt')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentRequestLock(data) {
+      return data.keys().hasAll([
+          'studentUid', 'activeRequestId', 'status', 'tgUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentUid', 'activeRequestId', 'status', 'tgUid', 'createdAt', 'updatedAt', 'passActivatedAt'
+        ])
+        && isValidId(data.studentUid)
+        && isValidId(data.activeRequestId)
+        && data.status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE']
+        && isValidId(data.tgUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isOptionalTimestamp(data, 'passActivatedAt');
+    }
+
+    function isValidGatePassRequest(data) {
+      return data.keys().hasAll([
+          'id', 'gatePassNo', 'studentUid', 'studentName', 'studentLoginId',
+          'branch', 'academicBatch', 'parentContact', 'photoUrl', 'reason',
+          'status', 'createdAt', 'updatedAt', 'tgUid', 'tgName'
+        ])
+        && data.keys().hasOnly([
+          'id', 'gatePassNo', 'studentUid', 'studentName', 'studentLoginId',
+          'branch', 'academicBatch', 'parentContact', 'photoUrl', 'reason',
+          'status', 'createdAt', 'updatedAt', 'tgUid', 'tgName',
+          'tgDecision', 'tgDecidedAt', 'tgRejectionReason',
+          'hodUid', 'hodName', 'hodDecision', 'hodDecidedAt', 'hodRejectionReason',
+          'passActivatedAt'
+        ])
+        && isValidId(data.id)
+        && data.gatePassNo is string && data.gatePassNo.size() >= 6 && data.gatePassNo.size() <= 30 && data.gatePassNo.matches('^GP[0-9]{4}-[0-9]{5}$')
+        && isValidId(data.studentUid)
+        && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 100
+        && data.studentLoginId is string && data.studentLoginId.size() >= 3 && data.studentLoginId.size() <= 128
+        && data.branch is string && data.branch.size() >= 2 && data.branch.size() <= 100
+        && data.academicBatch is string && data.academicBatch.size() >= 2 && data.academicBatch.size() <= 60
+        && data.parentContact is string && data.parentContact.size() >= 1 && data.parentContact.size() <= 15
+        && data.photoUrl is string && data.photoUrl.size() >= 1 && data.photoUrl.size() <= 200000
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 250
+        && data.status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE', 'REJECTED_TG', 'REJECTED_HOD', 'EXPIRED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isValidId(data.tgUid)
+        && data.tgName is string && data.tgName.size() >= 2 && data.tgName.size() <= 100
+        && (!( 'tgDecision' in data ) || data.tgDecision in ['APPROVED', 'REJECTED'])
+        && isOptionalTimestamp(data, 'tgDecidedAt')
+        && isOptionalString(data, 'tgRejectionReason', 0, 250)
+        && isOptionalString(data, 'hodUid', 0, 128)
+        && isOptionalString(data, 'hodName', 0, 100)
+        && (!( 'hodDecision' in data ) || data.hodDecision in ['APPROVED', 'REJECTED'])
+        && isOptionalTimestamp(data, 'hodDecidedAt')
+        && isOptionalString(data, 'hodRejectionReason', 0, 250)
+        && isOptionalTimestamp(data, 'passActivatedAt');
+    }
+
+    function isValidAuditEvent(data) {
+      return data.keys().hasAll([
+          'id', 'actorUid', 'actorRole', 'actorName', 'action', 'timestamp'
+        ])
+        && data.keys().hasOnly([
+          'id', 'requestId', 'actorUid', 'actorRole', 'actorName',
+          'action', 'fromStatus', 'toStatus', 'timestamp', 'metadata'
+        ])
+        && isValidId(data.id)
+        && isOptionalString(data, 'requestId', 0, 128)
+        && isValidId(data.actorUid)
+        && data.actorRole in ['HOD', 'TG', 'STUDENT']
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.action in [
+          'ACCOUNT_PROVISIONED', 'PROVISIONING_FAILED', 'PASSWORD_CHANGED',
+          'HOD_PASSWORD_RESET', 'TG_DEACTIVATED', 'TG_DELETED',
+          'STUDENT_PURGED', 'TG_PURGED',
+          'PROFILE_COMPLETED', 'RECOVERY_EMAIL_LINKED',
+          'RECOVERY_EMAIL_VERIFIED',
+          'PASSWORD_RESET_REQUESTED', 'PASSWORD_RESET_EMAIL_SENT',
+          'PASSWORD_RESET_COMPLETED', 'INVALID_RECOVERY_ATTEMPT',
+          'REQUEST_CREATED', 'TG_APPROVED', 'TG_REJECTED',
+          'HOD_APPROVED', 'HOD_REJECTED', 'PASS_EXPIRED',
+          'BATCH_CREATED', 'BATCH_ARCHIVED', 'CREDENTIALS_EXPORTED'
+        ]
+        && isOptionalString(data, 'fromStatus', 0, 40)
+        && isOptionalString(data, 'toStatus', 0, 40)
+        && data.timestamp is timestamp
+        && (!( 'metadata' in data ) || data.metadata is map);
+    }
+
+    // ─── Collection Rules ──────────────────────────────────────────────────
+
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && isValidAdminUser(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && uid == request.auth.uid
+        && isBootstrappedAdmin()
+        && incoming().email == request.auth.token.email;
+      allow update, delete: if false;
+    }
+
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD());
+      allow list: if isHOD() && existing().role in ['HOD', 'TG', 'STUDENT'];
+
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && isValidUserAccount(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isHOD()
+            && incoming().role in ['TG', 'STUDENT']
+            && incoming().profileCompleted == false
+            && incoming().mustChangePassword == true
+            && (!('recoveryEmailVerified' in incoming()) || incoming().recoveryEmailVerified == false)
+          ) ||
+          (
+            uid == request.auth.uid
+            && isBootstrappedAdmin()
+            && incoming().role == 'HOD'
+            && incoming().accountStatus == 'ACTIVE'
+            && incoming().loginId == 'praneetsoni20480@gmail.com'
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().loginId == existing().loginId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // HOD administrative status updates cannot touch finalized profile or verified recovery fields
+          (
+            isHOD()
+            && uid != request.auth.uid
+            && incoming().role == existing().role
+            && incoming().role in ['TG', 'STUDENT']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['accountStatus', 'updatedAt'])
+          ) ||
+          // Gate 1: Mandatory first-login password change (`mustChangePassword: true -> false`)
+          (
+            request.auth.uid == uid
+            && incoming().role == existing().role
+            && incoming().accountStatus == existing().accountStatus
+            && existing().mustChangePassword == true
+            && incoming().mustChangePassword == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'mustChangePassword', 'updatedAt'
+            ])
+          ) ||
+          // Gate 2: One-time atomic profile finalization with verified personal recovery email;
+          // permanently immutable once profileCompleted == true.
+          (
+            request.auth.uid == uid
+            && incoming().role == existing().role
+            && incoming().role in ['TG', 'STUDENT']
+            && incoming().accountStatus == 'ACTIVE'
+            && existing().mustChangePassword == false
+            && existing().profileCompleted == false
+            && incoming().profileCompleted == true
+            && incoming().recoveryEmailVerified == true
+            && incoming().recoveryEmail is string
+            && incoming().recoveryEmail.size() >= 5
+            && !incoming().recoveryEmail.matches('.*@(sistec|tg)\\.com$')
+            && incoming().recoveryEmail != 'praneetsoni20480@gmail.com'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'profileCompleted', 'recoveryEmail', 'recoveryEmailVerified', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isHOD()
+        && isValidId(uid)
+        && uid != request.auth.uid
+        && existing().role in ['TG', 'STUDENT'];
+    }
+
+    match /invites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId) && (
+        isHOD() ||
+        existing().loginId == request.auth.token.email
+      );
+      allow list: if isSignedIn() && (
+        isHOD() ||
+        existing().loginId == request.auth.token.email
+      );
+
+      allow create: if isHOD()
+        && isValidId(inviteId)
+        && isValidAccountInvite(incoming())
+        && incoming().id == inviteId
+        && incoming().status in ['PENDING', 'CLAIMED']
+        && (incoming().status == 'PENDING' || ('claimedByUid' in incoming() && isValidId(incoming().claimedByUid)))
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(inviteId)
+        && isValidAccountInvite(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isHOD() ||
+          (
+            existing().status == 'PENDING'
+            && existing().loginId == request.auth.token.email
+            && incoming().status == 'CLAIMED'
+            && incoming().claimedByUid == request.auth.uid
+            && incoming().loginId == existing().loginId
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimedByUid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isHOD() && isValidId(inviteId);
+    }
+
+    match /batches/{batchId} {
+      allow get: if isSignedIn() && isValidId(batchId);
+      allow list: if isSignedIn() && existing().status in ['ACTIVE', 'ARCHIVED'];
+
+      allow create: if isHOD()
+        && isValidId(batchId)
+        && isValidAcademicBatch(incoming())
+        && incoming().id == batchId
+        && incoming().status == 'ACTIVE'
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isHOD()
+        && isValidId(batchId)
+        && isValidAcademicBatch(incoming())
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'academicYear', 'departmentId', 'status', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    match /tgDirectory/{uid} {
+      allow get: if isSignedIn() && isValidId(uid);
+      allow list: if isSignedIn() && (existing().active == true || isHOD());
+
+      allow create: if isHOD()
+        && isValidId(uid)
+        && isValidTGDirectory(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidTGDirectory(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isHOD() ||
+          (
+            isTG()
+            && request.auth.uid == uid
+            && getUserData().mustChangePassword == false
+            && getUserData().profileCompleted == false
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isHOD() && isValidId(uid);
+    }
+
+    match /tgProfiles/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isHOD());
+
+      // Only HOD provisioning may create the initial unfinalized TG profile record;
+      // one-time finalization requires verified personal recovery email and locks permanently once profileCompletedAt is set.
+      allow create: if isHOD()
+        && isValidId(uid)
+        && isValidTGProfile(incoming())
+        && incoming().uid == uid
+        && (!('recoveryEmailVerified' in incoming()) || incoming().recoveryEmailVerified == false)
+        && !('profileCompletedAt' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isTG()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidTGProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().loginId == existing().loginId
+        && incoming().assignedBatchIds == existing().assignedBatchIds
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && getUserData().mustChangePassword == false
+        && getUserData().profileCompleted == false
+        && !('profileCompletedAt' in existing())
+        && incoming().profileCompletedAt == request.time
+        && incoming().recoveryEmailVerified == true
+        && incoming().recoveryEmail is string
+        && incoming().recoveryEmail.size() >= 5
+        && !incoming().recoveryEmail.matches('.*@(sistec|tg)\\.com$')
+        && incoming().recoveryEmail != 'praneetsoni20480@gmail.com'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'contactNumber', 'recoveryEmail', 'recoveryEmailVerified', 'profileCompletedAt', 'updatedAt'
+        ]);
+
+      allow delete: if isHOD() && isValidId(uid);
+    }
+
+    match /studentProfiles/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        request.auth.uid == uid ||
+        (isCompletedTG() && existing().assignedTgUid == request.auth.uid) ||
+        isHOD()
+      );
+      allow list: if isSignedIn() && (
+        existing().uid == request.auth.uid ||
+        existing().assignedTgUid == request.auth.uid ||
+        isHOD()
+      );
+
+      // One-time atomic student profile creation after Firebase verification of personal recovery email.
+      // Updates and deletes are permanently denied so finalized profiles are 100% immutable.
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidStudentProfile(incoming())
+        && incoming().uid == uid
+        && isActiveUser()
+        && getUserData().role == 'STUDENT'
+        && getUserData().mustChangePassword == false
+        && getUserData().profileCompleted == false
+        && !exists(/databases/$(database)/documents/studentProfiles/$(uid))
+        && incoming().recoveryEmailVerified == true
+        && incoming().recoveryEmail is string
+        && incoming().recoveryEmail.size() >= 5
+        && !incoming().recoveryEmail.matches('.*@(sistec|tg)\\.com$')
+        && incoming().recoveryEmail != 'praneetsoni20480@gmail.com'
+        && incoming().profileCompletedAt == request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/batches/$(incoming().batchId))
+        && exists(/databases/$(database)/documents/tgDirectory/$(incoming().assignedTgUid));
+
+      allow update: if false;
+      allow delete: if isHOD() && isValidId(uid);
+    }
+
+    match /studentRequestLocks/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        request.auth.uid == uid ||
+        (isCompletedTG() && existing().tgUid == request.auth.uid) ||
+        isHOD()
+      );
+      allow list: if false;
+
+      allow create: if isCompletedStudent()
+        && isValidId(uid)
+        && isValidStudentRequestLock(incoming())
+        && request.auth.uid == uid
+        && incoming().studentUid == uid
+        && incoming().status == 'PENDING_TG'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/gatePassRequests/$(incoming().activeRequestId));
+
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidStudentRequestLock(incoming())
+        && incoming().studentUid == existing().studentUid
+        && incoming().activeRequestId == existing().activeRequestId
+        && incoming().tgUid == existing().tgUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isCompletedTG() && existing().tgUid == request.auth.uid
+            && existing().status == 'PENDING_TG'
+            && incoming().status == 'PENDING_HOD'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            isHOD()
+            && existing().status == 'PENDING_HOD'
+            && incoming().status == 'APPROVED_ACTIVE'
+            && incoming().passActivatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'passActivatedAt', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(uid) && (
+        isHOD() ||
+        (
+          existing().status == 'APPROVED_ACTIVE'
+          && ('passActivatedAt' in existing())
+          && request.time >= existing().passActivatedAt + duration.value(30, 'm')
+          && (request.auth.uid == uid || (isCompletedTG() && existing().tgUid == request.auth.uid))
+        )
+      );
+    }
+
+    match /gatePassRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        existing().studentUid == request.auth.uid ||
+        (isCompletedTG() && existing().tgUid == request.auth.uid) ||
+        isHOD()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().studentUid == request.auth.uid ||
+        existing().tgUid == request.auth.uid ||
+        isHOD()
+      );
+
+      allow create: if isCompletedStudent()
+        && isValidId(requestId)
+        && isValidGatePassRequest(incoming())
+        && incoming().id == requestId
+        && incoming().studentUid == request.auth.uid
+        && incoming().status == 'PENDING_TG'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/studentProfiles/$(request.auth.uid))
+        && exists(/databases/$(database)/documents/tgDirectory/$(incoming().tgUid))
+        && existsAfter(/databases/$(database)/documents/studentRequestLocks/$(request.auth.uid));
+
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidGatePassRequest(incoming())
+        && incoming().id == existing().id
+        && incoming().gatePassNo == existing().gatePassNo
+        && incoming().studentUid == existing().studentUid
+        && incoming().studentLoginId == existing().studentLoginId
+        && incoming().tgUid == existing().tgUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE']
+        && (
+          // Action: TG Approve
+          (
+            isCompletedTG() && existing().tgUid == request.auth.uid
+            && existing().status == 'PENDING_TG'
+            && incoming().status == 'PENDING_HOD'
+            && incoming().tgDecision == 'APPROVED'
+            && incoming().tgDecidedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'tgDecision', 'tgDecidedAt', 'updatedAt'
+            ])
+          ) ||
+          // Action: HOD Final Approve (Server-Authoritative passActivatedAt == request.time)
+          (
+            isHOD()
+            && existing().status == 'PENDING_HOD'
+            && incoming().status == 'APPROVED_ACTIVE'
+            && incoming().hodUid == request.auth.uid
+            && incoming().hodDecision == 'APPROVED'
+            && incoming().hodDecidedAt == request.time
+            && incoming().passActivatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'hodUid', 'hodName', 'hodDecision',
+              'hodDecidedAt', 'passActivatedAt', 'updatedAt'
+            ])
+          ) ||
+          // Action: Expire Pass (Server-enforced 30m check: request.time >= passActivatedAt + 30m)
+          (
+            existing().status == 'APPROVED_ACTIVE'
+            && incoming().status == 'EXPIRED'
+            && ('passActivatedAt' in existing())
+            && request.time >= existing().passActivatedAt + duration.value(30, 'm')
+            && (
+              existing().studentUid == request.auth.uid ||
+              (isCompletedTG() && existing().tgUid == request.auth.uid) ||
+              isHOD()
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isHOD() && isValidId(requestId);
+    }
+
+    match /gatePassAuditEvents/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId) && (
+        existing().actorUid == request.auth.uid || isHOD()
+      );
+      allow list: if isSignedIn() && (
+        existing().actorUid == request.auth.uid || isHOD()
+      );
+
+      allow create: if isSignedIn()
+        && isValidId(eventId)
+        && isValidAuditEvent(incoming())
+        && incoming().id == eventId
+        && incoming().actorUid == request.auth.uid
+        && incoming().timestamp == request.time;
+
+      allow update, delete: if false;
+    }
+
+    match /recoveryRateLimits/{limitId} {
+      allow read, write: if false;
+    }
+
+    match /recoveryChallenges/{challengeId} {
+      allow read, write: if false;
     }
   }
 }

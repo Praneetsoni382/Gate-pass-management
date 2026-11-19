@@ -1,0 +1,819 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authoritative user account and role assignment record.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID"
+        },
+        "loginId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "description": "Institutional login ID or email"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["HOD", "TG", "STUDENT"],
+          "description": "Authoritative user role"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "accountStatus": {
+          "type": "string",
+          "enum": ["INVITED", "ACTIVE", "DISABLED"]
+        },
+        "profileCompleted": {
+          "type": "boolean"
+        },
+        "mustChangePassword": {
+          "type": "boolean"
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "recoveryEmailVerified": {
+          "type": "boolean"
+        },
+        "inviteId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "loginId",
+        "role",
+        "displayName",
+        "accountStatus",
+        "profileCompleted",
+        "mustChangePassword",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authoritative HOD/Admin lookup document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AccountInvite": {
+      "title": "AccountInvite",
+      "description": "HOD-provisioned roster invite without plaintext passwords.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "loginId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "personalEmail": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["TG", "STUDENT"]
+        },
+        "branch": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "batchName": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "assignedBatchIds": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "CLAIMED", "REVOKED"]
+        },
+        "claimedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "loginId",
+        "displayName",
+        "role",
+        "status",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AcademicBatch": {
+      "title": "AcademicBatch",
+      "description": "Academic batch managed by HOD.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "academicYear": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 30
+        },
+        "departmentId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "ARCHIVED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "academicYear",
+        "departmentId",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "createdBy"
+      ]
+    },
+    "TGDirectoryEntry": {
+      "title": "TGDirectoryEntry",
+      "description": "Non-PII Teacher Guardian directory entry for student onboarding selection.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "assignedBatchIds": {
+          "type": "array"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "fullName",
+        "assignedBatchIds",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TGProfile": {
+      "title": "TGProfile",
+      "description": "Private Teacher Guardian profile containing contact details.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "loginId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "contactNumber": {
+          "type": "string",
+          "maxLength": 15
+        },
+        "assignedBatchIds": {
+          "type": "array"
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "recoveryEmailVerified": {
+          "type": "boolean"
+        },
+        "profileCompletedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "loginId",
+        "fullName",
+        "assignedBatchIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Private student registration profile with parent contact and live photo.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "loginId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "contactNumber": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 15,
+          "pattern": "^[6-9][0-9]{9}$"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "batchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "assignedTgUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assignedTgName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "parentContact": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 15,
+          "pattern": "^[6-9][0-9]{9}$"
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200000
+        },
+        "photoPath": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "recoveryEmailVerified": {
+          "type": "boolean"
+        },
+        "profileCompletedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "loginId",
+        "fullName",
+        "contactNumber",
+        "branch",
+        "batchId",
+        "batchName",
+        "assignedTgUid",
+        "assignedTgName",
+        "parentContact",
+        "photoUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudentRequestLock": {
+      "title": "StudentRequestLock",
+      "description": "Concurrency lock enforcing at most one unresolved gate pass request per student.",
+      "type": "object",
+      "properties": {
+        "studentUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeRequestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING_TG", "PENDING_HOD", "APPROVED_ACTIVE"]
+        },
+        "tgUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "passActivatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentUid",
+        "activeRequestId",
+        "status",
+        "tgUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GatePassRequest": {
+      "title": "GatePassRequest",
+      "description": "Digital gate pass request and server-validated 30-minute pass lifecycle.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gatePassNo": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 30,
+          "pattern": "^GP[0-9]{4}-[0-9]{5}$"
+        },
+        "studentUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "studentLoginId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "academicBatch": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "parentContact": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 15
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200000
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 250
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PENDING_TG",
+            "PENDING_HOD",
+            "APPROVED_ACTIVE",
+            "REJECTED_TG",
+            "REJECTED_HOD",
+            "EXPIRED"
+          ]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "tgUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tgName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "tgDecision": {
+          "type": "string",
+          "enum": ["APPROVED", "REJECTED"]
+        },
+        "tgDecidedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "tgRejectionReason": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "hodUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "hodName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "hodDecision": {
+          "type": "string",
+          "enum": ["APPROVED", "REJECTED"]
+        },
+        "hodDecidedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "hodRejectionReason": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "passActivatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "gatePassNo",
+        "studentUid",
+        "studentName",
+        "studentLoginId",
+        "branch",
+        "academicBatch",
+        "parentContact",
+        "photoUrl",
+        "reason",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "tgUid",
+        "tgName"
+      ]
+    },
+    "AuditEvent": {
+      "title": "AuditEvent",
+      "description": "Append-only tamper-resistant audit event log.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requestId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorRole": {
+          "type": "string",
+          "enum": ["HOD", "TG", "STUDENT"]
+        },
+        "actorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "ACCOUNT_PROVISIONED",
+            "PROVISIONING_FAILED",
+            "PASSWORD_CHANGED",
+            "HOD_PASSWORD_RESET",
+            "TG_DEACTIVATED",
+            "TG_DELETED",
+            "STUDENT_PURGED",
+            "TG_PURGED",
+            "PROFILE_COMPLETED",
+            "RECOVERY_EMAIL_LINKED",
+            "RECOVERY_EMAIL_VERIFIED",
+            "PASSWORD_RESET_REQUESTED",
+            "PASSWORD_RESET_EMAIL_SENT",
+            "PASSWORD_RESET_COMPLETED",
+            "INVALID_RECOVERY_ATTEMPT",
+            "REQUEST_CREATED",
+            "TG_APPROVED",
+            "TG_REJECTED",
+            "HOD_APPROVED",
+            "HOD_REJECTED",
+            "PASS_EXPIRED",
+            "BATCH_CREATED",
+            "BATCH_ARCHIVED",
+            "CREDENTIALS_EXPORTED"
+          ]
+        },
+        "fromStatus": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "toStatus": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": ["id", "actorUid", "actorRole", "actorName", "action", "timestamp"]
+    },
+    "RecoveryRateLimit": {
+      "title": "RecoveryRateLimit",
+      "description": "Server-only rate limiting record for recovery OTP and forgot-password requests.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["FORGOT_PASSWORD"]
+        },
+        "count": {
+          "type": "integer"
+        },
+        "windowStartedAt": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "scope", "count", "windowStartedAt", "updatedAt"]
+    },
+    "RecoveryChallenge": {
+      "title": "RecoveryChallenge",
+      "description": "Server-only single-use password recovery challenge bound to a verified personal recovery email.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "loginId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "recoveryEmail": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 128
+        },
+        "expiresAt": {
+          "type": "integer"
+        },
+        "used": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "uid", "loginId", "recoveryEmail", "expiresAt", "used", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private user account and RBAC role record."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authoritative HOD/Admin identity lookup."
+    },
+    "/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/AccountInvite" },
+      "description": "HOD-provisioned roster invites."
+    },
+    "/batches/{batchId}": {
+      "schema": { "$ref": "#/entities/AcademicBatch" },
+      "description": "Academic batches managed by HOD."
+    },
+    "/tgDirectory/{uid}": {
+      "schema": { "$ref": "#/entities/TGDirectoryEntry" },
+      "description": "Non-PII Teacher Guardian directory for student onboarding."
+    },
+    "/tgProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/TGProfile" },
+      "description": "Private Teacher Guardian profile with contact PII."
+    },
+    "/studentProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Private student profile with parent contact and live photo."
+    },
+    "/studentRequestLocks/{uid}": {
+      "schema": { "$ref": "#/entities/StudentRequestLock" },
+      "description": "Concurrency lock preventing multiple unresolved requests per student."
+    },
+    "/gatePassRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/GatePassRequest" },
+      "description": "Gate pass requests and 30-minute active passes."
+    },
+    "/gatePassAuditEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AuditEvent" },
+      "description": "Append-only immutable audit events."
+    },
+    "/recoveryRateLimits/{limitId}": {
+      "schema": { "$ref": "#/entities/RecoveryRateLimit" },
+      "description": "Backend-only recovery rate limit windows (client access completely denied)."
+    },
+    "/recoveryChallenges/{challengeId}": {
+      "schema": { "$ref": "#/entities/RecoveryChallenge" },
+      "description": "Backend-only single-use password reset challenges (client access completely denied)."
+    }
+  }
+}

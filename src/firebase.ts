@@ -1,37 +1,152 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, connectAuthEmulator } from 'firebase/auth';
-import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
-import { getStorage, connectStorageEmulator } from 'firebase/storage';
-import { getFunctions, connectFunctionsEmulator } from 'firebase/functions';
+import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
+import {
+  getAuth,
+  initializeAuth,
+  inMemoryPersistence,
+  Auth,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  getDocFromServer,
+  Timestamp,
+} from 'firebase/firestore';
+import { getFunctions } from 'firebase/functions';
+import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
+import firebaseConfig from '../firebase-applet-config.json';
 
-const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID,
-};
-
-// Initialize Firebase App
+// Initialize primary Firebase App from provisioned firebase-applet-config.json
 export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Firebase Services
-export const auth = getAuth(app);
-export const db = getFirestore(app);
-export const storage = getStorage(app);
-export const functions = getFunctions(app, 'asia-south1'); // default to India region if deployed
+// Initialize Firestore targeting the provisioned named database
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
-// Connect to emulators in development mode if enabled
-if (import.meta.env.VITE_USE_FIREBASE_EMULATORS === 'true') {
+// Initialize Auth (Email/Password only; Google Sign-In disabled)
+export const auth = getAuth(app);
+
+// Initialize Cloud Functions client (note: deployment requires Blaze billing; Spark stays undeployed)
+export const functions = getFunctions(app, 'asia-south1');
+
+// Optional Firebase App Check (activates automatically if reCAPTCHA site key is configured)
+const recaptchaKey =
+  import.meta.env.VITE_FIREBASE_RECAPTCHA_SITE_KEY ||
+  firebaseConfig.recaptchaSiteKey ||
+  '';
+
+if (typeof window !== 'undefined' && recaptchaKey) {
   try {
-    connectAuthEmulator(auth, 'http://localhost:9099', { disableWarnings: true });
-    connectFirestoreEmulator(db, 'localhost', 8080);
-    connectStorageEmulator(storage, 'localhost', 9199);
-    connectFunctionsEmulator(functions, 'localhost', 5001);
-    console.log('[Firebase] Connected to local Firebase Emulator Suite.');
+    initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider(recaptchaKey),
+      isTokenAutoRefreshEnabled: true,
+    });
   } catch (err) {
-    console.warn('[Firebase] Emulator connection warning:', err);
+    console.warn('[Firebase App Check] Initialization skipped:', err);
   }
 }
 
+// Validate connection to Firestore on startup
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+testConnection();
+
+/**
+ * Isolated secondary Auth instance in memory for HOD account provisioning
+ * without displacing the currently signed-in HOD session.
+ */
+export function getProvisioningAuth(): Auth {
+  const existingSecondary = getApps().find((a: FirebaseApp) => a.name === 'provisioning');
+  const secondaryApp = existingSecondary || initializeApp(firebaseConfig, 'provisioning');
+  try {
+    return initializeAuth(secondaryApp, { persistence: inMemoryPersistence });
+  } catch {
+    return getAuth(secondaryApp);
+  }
+}
+
+/**
+ * Isolated secondary Auth instance in memory strictly for verifying ownership
+ * of a Student/TG's personal recovery email via Firebase Email Link without
+ * replacing or signing out the primary institutional (@sistec.com / @tg.com) session.
+ */
+export function getRecoveryAuth(): Auth {
+  const existingRecovery = getApps().find((a: FirebaseApp) => a.name === 'recovery-verifier');
+  const recoveryApp = existingRecovery || initializeApp(firebaseConfig, 'recovery-verifier');
+  try {
+    return initializeAuth(recoveryApp, { persistence: inMemoryPersistence });
+  } catch {
+    return getAuth(recoveryApp);
+  }
+}
+
+export const FIREBASE_AUTH_DOMAIN = firebaseConfig.authDomain;
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export function timestampToMillis(value: unknown, fallback = Date.now()): number {
+  if (typeof value === 'number') return value;
+  if (value instanceof Timestamp) return value.toMillis();
+  if (value && typeof value === 'object' && 'toMillis' in value && typeof (value as { toMillis: () => number }).toMillis === 'function') {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+  return fallback;
+}
+
+export const ACTIVE_PROJECT_ID = firebaseConfig.projectId;
+export const ACTIVE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;

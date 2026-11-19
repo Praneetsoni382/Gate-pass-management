@@ -1,0 +1,5 @@
+{
+  "name": "SISTec Digital Gate Pass Management System",
+  "description": "Digital gate pass request, TG and HOD approval workflow, and verifiable pass generation for SISTec.",
+  "requestFramePermissions": ["camera"]
+}

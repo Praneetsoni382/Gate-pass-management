@@ -51,7 +51,7 @@ export function formatDateOnlyIST(dateInput?: number | Date | null): string {
 export function getRemainingSeconds(expiresAt?: number | null): number {
   if (!expiresAt) return 0;
   const now = Date.now();
-  const diff = Math.floor((expiresAt - now) / 1000);
+  const diff = Math.ceil((expiresAt - now) / 1000);
   return diff > 0 ? diff : 0;
 }
 
