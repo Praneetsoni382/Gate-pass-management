@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, Layers, PlusCircle, Archive, CheckCircle2, AlertCircle } from 'lucide-react';
 import { AcademicBatch } from '../../types';
 import { batchService } from '../../services/batchService';
@@ -7,7 +7,7 @@ interface BatchManagementModalProps {
   isOpen: boolean;
   onClose: () => void;
   batches: AcademicBatch[];
-  onBatchUpdated: () => void;
+  onBatchUpdated?: () => void;
   hodUid: string;
   hodName: string;
 }
@@ -20,33 +20,55 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
   hodUid,
   hodName,
 }) => {
-  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showCreateForm, setShowCreateForm] = useState(true);
   const [batchName, setBatchName] = useState('');
   const [academicYear, setAcademicYear] = useState('');
   const [department, setDepartment] = useState('First Year Engineering');
   const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [createdNotice, setCreatedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setShowCreateForm(true);
+      setError(null);
+      setCreatedNotice(null);
+      setConfirmArchiveId(null);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!batchName.trim() || !academicYear.trim()) return;
+    const trimmedName = batchName.trim();
+    const trimmedYear = academicYear.trim();
+    if (!trimmedName || !trimmedYear) return;
+
+    const normalizeKey = (s: string) => s.toLowerCase().replace(/[\s–—-]+/g, '');
+    const duplicate = batches.find((b) => normalizeKey(b.name) === normalizeKey(trimmedName));
+    if (duplicate) {
+      setError(`Batch "${duplicate.name}" already exists.`);
+      return;
+    }
+
     setError(null);
+    setCreatedNotice(null);
     setSubmitting(true);
     try {
       await batchService.createBatch(
-        batchName.trim(),
-        academicYear.trim(),
+        trimmedName,
+        trimmedYear,
         department,
         hodUid,
         hodName
       );
+      setCreatedNotice(`Academic batch "${trimmedName}" created successfully.`);
       setBatchName('');
       setAcademicYear('');
-      setShowCreateForm(false);
-      onBatchUpdated();
+      setShowCreateForm(true);
+      onBatchUpdated?.();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create batch.');
     } finally {
@@ -56,11 +78,12 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
 
   const handleArchive = async (batch: AcademicBatch) => {
     setError(null);
+    setCreatedNotice(null);
     setSubmitting(true);
     try {
       await batchService.archiveBatch(batch.id, batch.name, hodUid, hodName);
       setConfirmArchiveId(null);
-      onBatchUpdated();
+      onBatchUpdated?.();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to archive batch.');
     } finally {
@@ -75,9 +98,10 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
         <div className="bg-slate-900 text-white p-5 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <Layers className="w-5 h-5 text-yellow-400" />
-            <h3 className="font-bold text-lg">Academic Batch Management</h3>
+            <h3 className="font-bold text-lg">Create Academic Batch</h3>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
           >
@@ -86,6 +110,13 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
         </div>
 
         <div className="p-6 space-y-5">
+          {createdNotice && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5 text-emerald-600" />
+              <span>{createdNotice}</span>
+            </div>
+          )}
+
           {error && (
             <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs flex items-start gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-500" />

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Upload,
@@ -36,7 +36,9 @@ interface ExcelImportModalProps {
   existingUsers: UserAccount[];
   hodUid: string;
   hodName: string;
-  onImportComplete: () => void;
+  onImportComplete?: () => void;
+  lockedRole?: 'STUDENT' | 'TG';
+  initialBatchId?: string;
 }
 
 export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
@@ -47,9 +49,13 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   hodUid,
   hodName,
   onImportComplete,
+  lockedRole,
+  initialBatchId,
 }) => {
-  const [activeTab, setActiveTab] = useState<'STUDENT' | 'TG'>('STUDENT');
-  const [selectedBatchId, setSelectedBatchId] = useState<string>(batches[0]?.id || '');
+  const [activeTab, setActiveTab] = useState<'STUDENT' | 'TG'>(lockedRole || 'STUDENT');
+  const [selectedBatchId, setSelectedBatchId] = useState<string>(
+    initialBatchId || batches[0]?.id || ''
+  );
   const [isProcessing, setIsProcessing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
 
@@ -63,6 +69,20 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
     ProvisionedCredentialRecord[] | null
   >(null);
   const [failedRecords, setFailedRecords] = useState<FailedProvisionRecord[]>([]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(lockedRole || 'STUDENT');
+      setSelectedBatchId(initialBatchId || batches[0]?.id || '');
+      setStudentRows([]);
+      setStudentSummary(null);
+      setTgRows([]);
+      setTgSummary(null);
+      setParseError(null);
+      setProvisionedCredentials(null);
+      setFailedRecords([]);
+    }
+  }, [isOpen, lockedRole, initialBatchId, batches]);
 
   if (!isOpen) return null;
 
@@ -190,7 +210,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
       setProvisionedCredentials(res.credentials);
       setFailedRecords(res.failed);
       if (res.credentials.length > 0) {
-        onImportComplete();
+        onImportComplete?.();
       }
     } catch (err: unknown) {
       setParseError(
@@ -203,13 +223,20 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
 
   const handleDownloadCredentials = async () => {
     if (provisionedCredentials && provisionedCredentials.length > 0) {
-      await excelService.exportCredentialsExcel(provisionedCredentials);
+      await excelService.exportCredentialsExcel(provisionedCredentials, activeTab);
     }
   };
 
   const currentRows = activeTab === 'STUDENT' ? studentRows : tgRows;
   const currentSummary = activeTab === 'STUDENT' ? studentSummary : tgSummary;
   const hasData = activeTab === 'STUDENT' ? hasStudentData : hasTgData;
+
+  const modalTitle =
+    lockedRole === 'STUDENT'
+      ? 'Import & Provision Students'
+      : lockedRole === 'TG'
+      ? 'Import & Provision Teacher Guardians'
+      : 'Account Provisioning';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
@@ -219,13 +246,14 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
           <div className="flex items-center gap-3">
             <FileSpreadsheet className="w-6 h-6 text-yellow-400" />
             <div>
-              <h3 className="font-bold text-lg leading-tight">Batch Account Provisioning</h3>
+              <h3 className="font-bold text-lg leading-tight">{modalTitle}</h3>
               <p className="text-xs text-slate-300">
                 Create real Firebase Auth Email/Password accounts via Excel (.xlsx / .csv)
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
           >
@@ -233,32 +261,35 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
           </button>
         </div>
 
-        {/* Tab Row */}
-        <div className="flex border-b border-slate-200 bg-slate-50 px-6 pt-3">
-          {(['STUDENT', 'TG'] as const).map((tab) => (
-            <button
-              key={tab}
-              onClick={() => {
-                setActiveTab(tab);
-                resetTabState();
-              }}
-              className={`pb-3 px-4 text-xs font-bold border-b-2 transition-all flex items-center gap-2 ${
-                activeTab === tab
-                  ? 'border-blue-600 text-blue-600'
-                  : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              {tab === 'STUDENT' ? (
-                <GraduationCap className="w-4 h-4" />
-              ) : (
-                <Users className="w-4 h-4" />
-              )}
-              <span>
-                {tab === 'STUDENT' ? 'Student Roster Import' : 'Teacher Guardian Import'}
-              </span>
-            </button>
-          ))}
-        </div>
+        {/* Tab Row (only shown when not locked to a single role) */}
+        {!lockedRole && (
+          <div className="flex border-b border-slate-200 bg-slate-50 px-6 pt-3">
+            {(['STUDENT', 'TG'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => {
+                  setActiveTab(tab);
+                  resetTabState();
+                }}
+                className={`pb-3 px-4 text-xs font-bold border-b-2 transition-all flex items-center gap-2 ${
+                  activeTab === tab
+                    ? 'border-blue-600 text-blue-600'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                {tab === 'STUDENT' ? (
+                  <GraduationCap className="w-4 h-4" />
+                ) : (
+                  <Users className="w-4 h-4" />
+                )}
+                <span>
+                  {tab === 'STUDENT' ? 'Student Roster Import' : 'Teacher Guardian Import'}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Body */}
         <div className="p-6 space-y-5 flex-1 overflow-y-auto max-h-[70vh]">
@@ -312,17 +343,23 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                   <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
                     Target Academic Batch <span className="text-rose-500">*</span>
                   </label>
-                  <select
-                    value={selectedBatchId}
-                    onChange={(e) => setSelectedBatchId(e.target.value)}
-                    className="w-full text-xs p-2.5 border border-slate-300 rounded-xl bg-white font-medium focus:ring-2 focus:ring-blue-500 outline-none"
-                  >
-                    {batches.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name} ({b.academicYear}) — {b.status}
-                      </option>
-                    ))}
-                  </select>
+                  {batches.length === 0 ? (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 font-semibold">
+                      No academic batches exist yet. Use <strong>Create Batch</strong> in the left sidebar first before importing students.
+                    </div>
+                  ) : (
+                    <select
+                      value={selectedBatch?.id || ''}
+                      onChange={(e) => setSelectedBatchId(e.target.value)}
+                      className="w-full text-xs p-2.5 border border-slate-300 rounded-xl bg-white font-medium focus:ring-2 focus:ring-blue-500 outline-none"
+                    >
+                      {batches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({b.academicYear}) — {b.status}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               )}
 
@@ -508,8 +545,12 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
               Cancel
             </button>
             <button
+              type="button"
               disabled={
-                isProcessing || !hasData || currentRows.filter((r) => r.isValid).length === 0
+                isProcessing ||
+                !hasData ||
+                currentRows.filter((r) => r.isValid).length === 0 ||
+                (activeTab === 'STUDENT' && !selectedBatch)
               }
               onClick={handleConfirmImport}
               className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-md transition-all disabled:opacity-50 disabled:cursor-not-allowed"

@@ -9,6 +9,41 @@
   }
 }
 
+@keyframes authFadeUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes authSoftFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0);
+  }
+}
+
+.animate-auth-fade-up {
+  animation: authFadeUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-auth-float {
+  animation: authSoftFloat 8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-auth-fade-up,
+  .animate-auth-float {
+    animation: none !important;
+  }
+}
+
 /* Custom styles for A4 Gate Pass Print */
 @media print {
   @page {

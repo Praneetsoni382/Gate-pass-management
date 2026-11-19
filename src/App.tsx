@@ -29,7 +29,7 @@ import {
   StudentDashboardShell,
   StudentTab,
 } from './components/student/StudentDashboardShell';
-import { CreateBatchModal } from './components/hod/CreateBatchModal';
+import { BatchManagementModal } from './components/hod/BatchManagementModal';
 import { HodDashboardShell } from './components/hod/HodDashboardShell';
 import { ProfileSetupModal } from './components/auth/ProfileSetupModal';
 import { MandatoryPasswordChangeScreen } from './components/auth/MandatoryPasswordChangeScreen';
@@ -824,11 +824,10 @@ export default function App() {
         studentProfile={effectiveStudentProfile}
         onRequestCreated={() => {}}
       />
-      <CreateBatchModal
+      <BatchManagementModal
         isOpen={isCreateBatchOpen}
         onClose={() => setIsCreateBatchOpen(false)}
         batches={batches}
-        existingUsers={allUsers}
         hodUid={currentUser.uid}
         hodName={currentUser.displayName}
       />

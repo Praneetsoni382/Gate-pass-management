@@ -190,7 +190,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-[15px] font-bold text-blue-100 hover:bg-white/10 hover:text-white transition-all"
         >
           <FolderPlus className="w-[18px] h-[18px] shrink-0" />
-          <span>Manage Batches</span>
+          <span>Create Batch</span>
         </button>
 
         {navItems
@@ -730,6 +730,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               allUsers={allUsers}
               invites={allInvites}
               studentProfiles={allStudentProfiles}
+              hodUid={currentUser.uid}
+              hodName={currentUser.displayName}
             />
           )}
 
@@ -740,6 +742,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               tgProfiles={allTgProfiles}
               tgDirectory={tgs}
               batches={batches}
+              hodUid={currentUser.uid}
+              hodName={currentUser.displayName}
             />
           )}
         </main>

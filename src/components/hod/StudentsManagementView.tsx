@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   GraduationCap,
   CheckCircle2,
+  UserPlus,
 } from 'lucide-react';
 import {
   AcademicBatch,
@@ -21,12 +22,15 @@ import {
 } from '../../utils/vaultHelpers';
 import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
+import { ExcelImportModal } from './ExcelImportModal';
 
 interface StudentsManagementViewProps {
   batches: AcademicBatch[];
   allUsers: UserAccount[];
   invites: AccountInvite[];
   studentProfiles: StudentProfile[];
+  hodUid: string;
+  hodName: string;
 }
 
 export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
@@ -34,10 +38,13 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   allUsers,
   invites,
   studentProfiles,
+  hodUid,
+  hodName,
 }) => {
   const [selectedBatchId, setSelectedBatchId] = useState<string>(batches[0]?.id || '');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeVaultStudent, setActiveVaultStudent] = useState<StudentVaultRecord | null>(null);
+  const [isImportOpen, setIsImportOpen] = useState(false);
 
   // Permanent purge state
   const [purgeConfirmTarget, setPurgeConfirmTarget] = useState<StudentVaultRecord | null>(null);
@@ -151,6 +158,14 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           <div className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
             Showing {filteredStudents.length} student(s)
           </div>
+          <button
+            type="button"
+            onClick={() => setIsImportOpen(true)}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-[#1768eb] hover:bg-[#1255c7] text-white rounded-xl text-sm font-extrabold shadow-xs transition-colors whitespace-nowrap"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>Import Students</span>
+          </button>
         </div>
       </div>
 
@@ -199,7 +214,15 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                 : `No students found in batch ${selectedBatch?.name || ''}`}
             </p>
             <p>
-              Use <strong>Manage Batches → Students</strong> from the left navigation to import and provision students for this batch.
+              {batches.length === 0 ? (
+                <>
+                  Use <strong>Create Batch</strong> from the left navigation to create an academic batch first.
+                </>
+              ) : (
+                <>
+                  Use <strong>Import Students</strong> above to upload an Excel (.xlsx / .csv) roster for this batch.
+                </>
+              )}
             </p>
           </div>
         ) : (
@@ -569,6 +592,16 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           </div>
         </div>
       )}
+      <ExcelImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        batches={batches}
+        existingUsers={allUsers}
+        hodUid={hodUid}
+        hodName={hodName}
+        lockedRole="STUDENT"
+        initialBatchId={effectiveBatchId}
+      />
     </div>
   );
 };

@@ -7,17 +7,21 @@ import {
   AlertTriangle,
   Users,
   CheckCircle2,
+  UserPlus,
 } from 'lucide-react';
 import { AcademicBatch, TGProfile, UserAccount } from '../../types';
 import { buildTGVaultRecords, TGVaultRecord } from '../../utils/vaultHelpers';
 import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
+import { ExcelImportModal } from './ExcelImportModal';
 
 interface TGsManagementViewProps {
   allUsers: UserAccount[];
   tgProfiles: TGProfile[];
   tgDirectory: TGProfile[];
   batches: AcademicBatch[];
+  hodUid: string;
+  hodName: string;
 }
 
 export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
@@ -25,9 +29,12 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   tgProfiles,
   tgDirectory,
   batches,
+  hodUid,
+  hodName,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeVaultTG, setActiveVaultTG] = useState<TGVaultRecord | null>(null);
+  const [isImportOpen, setIsImportOpen] = useState(false);
 
   // Permanent TG purge confirmation state
   const [purgeConfirmTarget, setPurgeConfirmTarget] = useState<TGVaultRecord | null>(null);
@@ -109,6 +116,14 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
           <span className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
             {filteredTGs.length} TG(s)
           </span>
+          <button
+            type="button"
+            onClick={() => setIsImportOpen(true)}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-[#1768eb] hover:bg-[#1255c7] text-white rounded-xl text-sm font-extrabold shadow-xs transition-colors whitespace-nowrap"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>Import TGs</span>
+          </button>
         </div>
       </div>
 
@@ -153,7 +168,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
             <Users className="w-10 h-10 text-slate-300 mx-auto" />
             <p className="font-extrabold text-[#0b235a] text-base">No Teacher Guardians found</p>
             <p>
-              Use <strong>Manage Batches → TGs</strong> in the left navigation to import and provision TG accounts.
+              Use <strong>Import TGs</strong> above to upload an Excel (.xlsx / .csv) roster and provision TG accounts.
             </p>
           </div>
         ) : (
@@ -476,6 +491,15 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
           </div>
         </div>
       )}
+      <ExcelImportModal
+        isOpen={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        batches={batches}
+        existingUsers={allUsers}
+        hodUid={hodUid}
+        hodName={hodName}
+        lockedRole="TG"
+      />
     </div>
   );
 };
