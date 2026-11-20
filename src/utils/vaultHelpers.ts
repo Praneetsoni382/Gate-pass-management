@@ -176,3 +176,30 @@ export function buildTGVaultRecords(
     })
     .sort((a, b) => a.fullName.localeCompare(b.fullName));
 }
+
+export function buildStudentVaultRecordForTG(profile: StudentProfile): StudentVaultRecord {
+  const isEmailDone = Boolean(profile.recoveryEmailVerified && profile.recoveryEmail);
+  return {
+    uid: profile.uid,
+    fullName: profile.fullName,
+    loginId: profile.loginId,
+    branch: profile.branch,
+    batchId: profile.batchId,
+    batchName: profile.batchName,
+    accountStatus: 'ACTIVE',
+    mustChangePassword: false,
+    profileCompleted: true,
+    passwordStatusLabel: 'Institutional Account Active',
+    profileStatusLabel: 'Completed & Locked',
+    contactNumber: profile.contactNumber || '—',
+    parentContact: profile.parentContact || '—',
+    assignedTgName: profile.assignedTgName || '—',
+    photoUrl: profile.photoUrl || '',
+    credentialDeliveryStatus: 'Institutional Portal Active',
+    recoveryEmailVerified: isEmailDone,
+    recoveryEmailMasked: isEmailDone ? maskRecoveryEmail(profile.recoveryEmail) : 'Not Verified',
+    createdAt: profile.createdAt || profile.profileCompletedAt || Date.now(),
+    profileCompletedAt: profile.profileCompletedAt,
+  };
+}
+

@@ -334,7 +334,7 @@ export const authService = {
         return {
           user: null,
           error:
-            'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method → Email/Password). Please enable it in Firebase Console.',
+            'Institutional sign-in is temporarily unavailable. Please contact your department administrator.',
         };
       }
       if (
@@ -378,7 +378,7 @@ export const authService = {
         return {
           sent: false,
           error:
-            'HOD Email/Password account has not been created in Firebase Authentication yet. Add the HOD user in Firebase Console first.',
+            'The registered HOD account could not be located for password reset. Contact your system administrator.',
         };
       }
       const msg = err instanceof Error ? err.message : 'Failed to send password reset email.';
@@ -621,7 +621,7 @@ export const authService = {
       }
       if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
         throw new Error(
-          'Firebase Email Link sign-in is disabled. Configure Brevo (BREVO_API_KEY) on the server OR enable "Email link (passwordless sign-in)" in Firebase Console.'
+          'Email link verification is currently unavailable. Please contact your system administrator.'
         );
       }
       if (code === 'auth/too-many-requests' || code === 'auth/quota-exceeded') {
@@ -759,7 +759,7 @@ export const authService = {
       }
       if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
         throw new Error(
-          'Enable "Email link (passwordless sign-in)" under Firebase Console → Authentication → Sign-in method → Email/Password.'
+          'Email verification could not be processed right now. Please contact your system administrator.'
         );
       }
       throw err;
@@ -1022,7 +1022,7 @@ export const authService = {
       }
       if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
         throw new Error(
-          'Firebase Email Link sign-in is disabled. Enable "Email link (passwordless sign-in)" under Firebase Console → Authentication → Sign-in method → Email/Password.'
+          'Password reset link verification is currently unavailable. Please contact your system administrator.'
         );
       }
       if (code === 'auth/too-many-requests' || code === 'auth/quota-exceeded') {
@@ -1047,7 +1047,7 @@ export const authService = {
 
     if (!isSignInWithEmailLink(recoveryAuth, cleanUrl)) {
       throw new Error(
-        'The pasted URL is not a valid Firebase email verification link. Right-click "Sign in to ..." in the email → "Copy link address" and paste the full https://... URL.'
+        'This password reset verification link is invalid or has expired. Please request a fresh recovery link.'
       );
     }
 
@@ -1425,7 +1425,7 @@ export const authService = {
           throw err;
         }
       }
-      throw new Error('Failed to allocate unique Firebase Auth login ID.');
+      throw new Error('Failed to allocate unique institutional login ID.');
     };
 
     if (params.role === 'STUDENT' && params.studentRows) {
@@ -1491,11 +1491,11 @@ export const authService = {
               credentials,
               failed,
               authDisabledError:
-                'Email/Password Sign-In is disabled in Firebase Console. Enable Authentication → Sign-in method → Email/Password before provisioning accounts.',
+                'Account provisioning is currently unavailable. Please contact your system administrator.',
             };
           }
           const errMessage =
-            err instanceof Error ? err.message : 'Firebase Auth provisioning failed.';
+            err instanceof Error ? err.message : 'Institutional account provisioning failed.';
           failed.push({
             rowNumber: r.rowNumber,
             fullName: r.fullName,
@@ -1601,11 +1601,11 @@ export const authService = {
               credentials,
               failed,
               authDisabledError:
-                'Email/Password Sign-In is disabled in Firebase Console. Enable Authentication → Sign-in method → Email/Password before provisioning accounts.',
+                'Account provisioning is currently unavailable. Please contact your system administrator.',
             };
           }
           const errMessage =
-            err instanceof Error ? err.message : 'Firebase Auth provisioning failed.';
+            err instanceof Error ? err.message : 'Institutional account provisioning failed.';
           failed.push({
             rowNumber: r.rowNumber,
             fullName: r.fullName,
@@ -1836,11 +1836,11 @@ export const authService = {
         authNotice =
           json.reason ||
           json.error ||
-          'Database purged; Firebase Auth credential removal requires server Admin SDK credentials.';
+          'Portal records purged; sign-in credential cleanup is pending administrator configuration.';
       }
     } catch {
       authNotice =
-        'Database purged; could not reach backend server to remove Firebase Auth credential.';
+        'Portal records purged; could not reach backend server to finalize credential removal.';
     }
 
     return {

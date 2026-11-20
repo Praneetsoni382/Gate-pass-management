@@ -16,6 +16,9 @@ import {
   Hourglass,
   Search,
   ArrowRight,
+  History,
+  Eye,
+  RotateCcw,
 } from 'lucide-react';
 import {
   AcademicBatch,
@@ -28,11 +31,13 @@ import {
 } from '../../types';
 import { FIXED_HOD_EMAIL } from '../../services/authService';
 import { formatIST } from '../../utils/date';
+import { filterPendingHodRequests } from '../../utils/historyFilters';
 import { StudentsManagementView } from './StudentsManagementView';
 import { TGsManagementView } from './TGsManagementView';
 import { AuditLogsView } from './AuditLogsView';
+import { HodGatePassHistoryView } from './HodGatePassHistoryView';
 
-export type HodSection = 'HOME' | 'AUDIT' | 'STUDENTS' | 'TGS';
+export type HodSection = 'HOME' | 'HISTORY' | 'AUDIT' | 'STUDENTS' | 'TGS';
 export type HodHomeTab = 'PENDING_APPROVAL' | 'ALL_REQUESTS';
 
 interface HodDashboardShellProps {
@@ -57,9 +62,9 @@ interface HodDashboardShellProps {
   expiredOrPastCount: number;
   pendingHodRequests: GatePassRequest[];
   pendingTgRequests: GatePassRequest[];
+  allRequests: GatePassRequest[];
   busyId: string | null;
   onInspectPass: (req: GatePassRequest) => void;
-  onHodApprove: (req: GatePassRequest) => void;
   batches: AcademicBatch[];
   allUsers: UserAccount[];
   allInvites: AccountInvite[];
@@ -93,9 +98,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   expiredOrPastCount,
   pendingHodRequests,
   pendingTgRequests,
-  busyId,
+  allRequests,
   onInspectPass,
-  onHodApprove,
   batches,
   allUsers,
   allInvites,
@@ -108,6 +112,14 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
+  const [pendingSearchQuery, setPendingSearchQuery] = useState('');
+  const [pendingPageSize, setPendingPageSize] = useState(25);
+
+  const filteredPendingHodRequests = filterPendingHodRequests(
+    pendingHodRequests,
+    pendingSearchQuery
+  );
+  const visiblePendingHodRequests = filteredPendingHodRequests.slice(0, pendingPageSize);
 
   const navItems: ReadonlyArray<{
     id: HodSection;
@@ -115,6 +127,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'HOME', label: 'Dashboard', icon: Home },
+    { id: 'HISTORY', label: 'Gate Pass History', icon: History },
     { id: 'STUDENTS', label: 'Manage Students', icon: GraduationCap },
     { id: 'TGS', label: 'Manage TGs', icon: Users },
     { id: 'AUDIT', label: 'Audit Logs', icon: ShieldCheck },
@@ -252,6 +265,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   const sectionSubtitle =
     hodSection === 'HOME'
       ? 'SISTec College - Digital Gate Pass System'
+      : hodSection === 'HISTORY'
+      ? 'SISTec College - Gate Pass History'
       : hodSection === 'STUDENTS'
       ? 'SISTec College - Student Directory & Batch Roster'
       : hodSection === 'TGS'
@@ -347,13 +362,11 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
             <div className="p-4 bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl text-sm flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <span className="font-extrabold">Legacy Non-Authorized HOD Record Detected: </span>
+                <span className="font-extrabold">Non-Authorized Legacy Administrator Record Detected: </span>
                 <span className="font-medium">
-                  Found Firestore <code className="font-mono font-bold">users</code> record(s) with
-                  role HOD other than <code className="font-mono font-bold">{FIXED_HOD_EMAIL}</code>{' '}
-                  ({staleHodUsers.map((u) => u.loginId).join(', ')}). Firestore Security Rules
-                  already block their HOD privileges; delete those legacy accounts from Firebase
-                  Console → Authentication &amp; Firestore.
+                  Additional administrator account(s) other than{' '}
+                  <code className="font-mono font-bold">{FIXED_HOD_EMAIL}</code> exist (
+                  {staleHodUsers.map((u) => u.loginId).join(', ')}). Security policies already block their HOD privileges; please contact your system administrator to remove those legacy entries.
                 </span>
               </div>
             </div>
@@ -554,90 +567,164 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
                   </div>
                 </div>
 
-                {/* Tab A: Pending Approval (PENDING_HOD only, Approve-only) */}
+                {/* Tab A: Pending Approval (PENDING_HOD structured row-wise table + search) */}
                 {hodHomeTab === 'PENDING_APPROVAL' && (
-                  <div className="p-6">
+                  <div>
+                    <div className="px-6 py-4 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                      <div className="relative flex-1 min-w-[240px] max-w-md">
+                        <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                        <input
+                          type="text"
+                          value={pendingSearchQuery}
+                          onChange={(e) => {
+                            setPendingSearchQuery(e.target.value);
+                            setPendingPageSize(25);
+                          }}
+                          placeholder="Search student name, institutional ID, branch, or TG…"
+                          className="w-full text-sm font-medium pl-10 pr-8 py-2.5 bg-white border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-[#1768eb]"
+                        />
+                        {pendingSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setPendingSearchQuery('')}
+                            aria-label="Clear pending search"
+                            className="absolute right-2.5 top-2.5 p-0.5 text-slate-400 hover:text-slate-700"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+
+                      <span className="text-xs font-extrabold text-slate-700 tabular-nums">
+                        {filteredPendingHodRequests.length} awaiting HOD approval
+                      </span>
+                    </div>
+
                     {pendingHodRequests.length === 0 ? (
-                      <div className="py-10 text-center text-sm font-semibold text-slate-500 space-y-2">
+                      <div className="p-10 text-center text-sm font-semibold text-slate-500 space-y-2">
                         <CheckCircle2 className="w-11 h-11 text-emerald-500 mx-auto" />
                         <p className="font-black text-lg text-[#0b235a]">
                           Pending Approval Queue is Clear
                         </p>
                         <p>All Teacher Guardian-approved gate passes have been processed.</p>
                       </div>
-                    ) : (
-                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                        {pendingHodRequests.map((req) => (
-                          <div
-                            key={req.id}
-                            className="bg-[#f8faff] rounded-2xl p-5 border border-blue-200 hover:border-blue-400 transition-colors flex flex-col justify-between space-y-4"
-                          >
-                            <div className="space-y-3.5">
-                              <div className="flex items-start gap-3.5">
-                                <div className="w-16 h-20 bg-white rounded-xl border border-slate-300 overflow-hidden shrink-0">
-                                  <img
-                                    src={req.photoUrl}
-                                    alt={req.studentName}
-                                    className="w-full h-full object-cover"
-                                  />
-                                </div>
-                                <div className="space-y-1 min-w-0">
-                                  <span className="font-mono text-xs text-[#1768eb] font-extrabold block">
-                                    {req.gatePassNo}
-                                  </span>
-                                  <h4 className="font-black text-[#0b235a] text-base leading-tight truncate">
-                                    {req.studentName}
-                                  </h4>
-                                  <p className="text-[13px] font-semibold text-slate-700 truncate">
-                                    {req.branch}
-                                  </p>
-                                  <p className="text-slate-600 font-mono text-xs font-bold">
-                                    Batch: {req.academicBatch}
-                                  </p>
-                                </div>
-                              </div>
-
-                              <div className="p-3.5 bg-white border border-slate-200 rounded-xl space-y-2">
-                                <div>
-                                  <span className="text-slate-500 block text-[11px] uppercase font-extrabold tracking-wide">
-                                    Reason for Leaving
-                                  </span>
-                                  <span className="text-slate-900 text-sm font-bold block mt-0.5">
-                                    {req.reason}
-                                  </span>
-                                </div>
-                                <div className="pt-1.5 border-t border-slate-100 flex justify-between text-xs font-semibold text-slate-600">
-                                  <span>TG: {req.tgName}</span>
-                                  <span className="text-emerald-700 font-extrabold">
-                                    TG Approved
-                                  </span>
-                                </div>
-                                <div className="text-xs text-slate-600 font-mono font-semibold tabular-nums">
-                                  Parent: {req.parentContact} • {formatIST(req.createdAt)}
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-2.5">
-                              <button
-                                type="button"
-                                onClick={() => onInspectPass(req)}
-                                className="py-2.5 px-3 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 rounded-xl text-sm font-extrabold transition-all"
-                              >
-                                Open Pass
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busyId === req.id}
-                                onClick={() => onHodApprove(req)}
-                                className="py-2.5 px-3 bg-[#1768eb] hover:bg-[#1255c7] text-white rounded-xl text-sm font-extrabold shadow-xs transition-all disabled:opacity-50"
-                              >
-                                {busyId === req.id ? 'Activating…' : 'Approve (30m)'}
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                    ) : filteredPendingHodRequests.length === 0 ? (
+                      <div className="p-10 text-center text-sm font-semibold text-slate-500 space-y-3">
+                        <p className="font-black text-base text-[#0b235a]">
+                          No Pending Requests Match &ldquo;{pendingSearchQuery}&rdquo;
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setPendingSearchQuery('')}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-extrabold text-[#0b235a]"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Reset Search</span>
+                        </button>
                       </div>
+                    ) : (
+                      <>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-[#f4f7fc] text-[#0b235a] text-[12px] font-extrabold uppercase tracking-wide border-b border-slate-200">
+                              <tr>
+                                <th className="px-4 py-3.5">Student Name</th>
+                                <th className="px-4 py-3.5">Institutional ID</th>
+                                <th className="px-4 py-3.5">Branch</th>
+                                <th className="px-4 py-3.5">Assigned TG</th>
+                                <th className="px-4 py-3.5">TG Approval Status</th>
+                                <th className="px-4 py-3.5">Request Date (IST)</th>
+                                <th className="px-4 py-3.5">Current Status</th>
+                                <th className="px-4 py-3.5 text-right">Action</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 text-[13px] font-semibold text-slate-700">
+                              {visiblePendingHodRequests.map((req) => (
+                                <tr
+                                  key={req.id}
+                                  className="hover:bg-[#f8faff] transition-colors"
+                                >
+                                  <td className="px-4 py-3.5">
+                                    <div className="flex items-center gap-3">
+                                      <div className="w-9 h-11 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0">
+                                        <img
+                                          src={req.photoUrl}
+                                          alt={req.studentName}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      </div>
+                                      <div className="min-w-0">
+                                        <div className="font-extrabold text-[#0b235a] truncate max-w-[180px]">
+                                          {req.studentName}
+                                        </div>
+                                        <div className="font-mono text-[11px] font-bold text-[#1768eb] tabular-nums">
+                                          {req.gatePassNo}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3.5 font-mono text-xs text-slate-700 whitespace-nowrap">
+                                    {req.studentLoginId}
+                                  </td>
+                                  <td className="px-4 py-3.5">
+                                    <div className="text-slate-800">{req.branch}</div>
+                                    <div className="text-[11px] font-mono text-slate-500">
+                                      Batch: {req.academicBatch}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3.5 text-slate-800 font-bold whitespace-nowrap">
+                                    {req.tgName}
+                                  </td>
+                                  <td className="px-4 py-3.5 whitespace-nowrap">
+                                    <span className="inline-block px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-extrabold">
+                                      TG Approved
+                                    </span>
+                                    {req.tgDecidedAt && (
+                                      <span className="block font-mono text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                                        {formatIST(req.tgDecidedAt)}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3.5 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                                    {formatIST(req.createdAt)}
+                                  </td>
+                                  <td className="px-4 py-3.5 whitespace-nowrap">
+                                    <span className="inline-block px-2.5 py-1 rounded-md border border-blue-200 bg-blue-50 text-blue-800 text-xs font-extrabold">
+                                      Pending HOD
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectPass(req)}
+                                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1768eb] hover:bg-[#1255c7] text-white rounded-xl text-xs font-extrabold shadow-xs transition-all"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                      <span>Open Pass</span>
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {filteredPendingHodRequests.length > visiblePendingHodRequests.length && (
+                          <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+                            <span className="tabular-nums">
+                              Showing {visiblePendingHodRequests.length} of{' '}
+                              {filteredPendingHodRequests.length} pending requests
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setPendingPageSize((prev) => prev + 25)}
+                              className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold"
+                            >
+                              Load 25 More
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
@@ -727,7 +814,16 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
             </div>
           )}
 
-          {/* 2. AUDIT TRAIL */}
+          {/* 2. GATE PASS HISTORY */}
+          {hodSection === 'HISTORY' && (
+            <HodGatePassHistoryView
+              allRequests={allRequests}
+              tgs={tgs}
+              onOpenPass={onInspectPass}
+            />
+          )}
+
+          {/* 3. AUDIT TRAIL */}
           {hodSection === 'AUDIT' && <AuditLogsView logs={auditLogs} />}
 
           {/* 3. STUDENTS MANAGEMENT */}

@@ -471,7 +471,18 @@ describe('8. Firebase Email Link Verification, Immutable Profiles & Institutiona
       'utf8'
     );
 
-    expect(appText).toContain('Profile Locked');
+    const tgShellText = fs.readFileSync(
+      path.join(rootDir, 'src/components/tg/TgDashboardShell.tsx'),
+      'utf8'
+    );
+    const studentShellText = fs.readFileSync(
+      path.join(rootDir, 'src/components/student/StudentDashboardShell.tsx'),
+      'utf8'
+    );
+
+    expect(tgShellText).toContain('Profile Locked');
+    expect(studentShellText).toContain('Profile Locked');
+    expect(appText).toContain('TgDashboardShell');
     expect(appText).toContain('ResetPasswordScreen');
     expect(appText).toContain('isFirebaseEmailVerificationLink');
     expect(appText).toContain('passwordRecoveryVerify');
@@ -695,4 +706,245 @@ describe('9. Role-Based FCM Web Push Notifications, Routing & Service Worker Con
     expect(chunkArray([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
   });
 });
+
+describe('10. Onboarding Draft Persistence, Privacy Cleanups, HOD/TG History & TG Sidebar Isolation', () => {
+  it('removes Archive Batch controls and copy-paste verification UI while exposing IndexedDB onboarding draft storage', async () => {
+    const batchServiceText = fs.readFileSync(path.join(rootDir, 'src/services/batchService.ts'), 'utf8');
+    const batchModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/BatchManagementModal.tsx'),
+      'utf8'
+    );
+    const createBatchModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/CreateBatchModal.tsx'),
+      'utf8'
+    );
+    const studentModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/auth/ProfileSetupModal.tsx'),
+      'utf8'
+    );
+    const tgModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/auth/TGOnboardingModal.tsx'),
+      'utf8'
+    );
+    const loginText = fs.readFileSync(path.join(rootDir, 'src/pages/LoginPage.tsx'), 'utf8');
+
+    expect(batchServiceText).not.toContain('archiveBatch');
+    expect(batchModalText).not.toContain('Archive Batch');
+    expect(batchModalText).not.toContain('archiveBatch');
+    expect(createBatchModalText).not.toContain('Archive Batch');
+    expect(createBatchModalText).not.toContain('archiveBatch');
+
+    for (const content of [studentModalText, tgModalText, loginText]) {
+      expect(content).not.toContain('Copy-Paste');
+      expect(content).not.toContain('Authorized Domains');
+    }
+
+    const draftStorage = await import('./src/utils/onboardingDraftStorage');
+    expect(typeof draftStorage.saveStudentDraft).toBe('function');
+    expect(typeof draftStorage.loadStudentDraft).toBe('function');
+    expect(typeof draftStorage.clearStudentDraft).toBe('function');
+    expect(typeof draftStorage.saveTgDraft).toBe('function');
+    expect(typeof draftStorage.loadTgDraft).toBe('function');
+    expect(typeof draftStorage.clearTgDraft).toBe('function');
+  });
+
+  it('keeps user-facing UI views free of internal technical identifiers and enforces read-only TG Student Vault', async () => {
+    const uiFiles = [
+      ...walkFiles(path.join(rootDir, 'src/components'), /\.(ts|tsx)$/),
+      ...walkFiles(path.join(rootDir, 'src/pages'), /\.(ts|tsx)$/),
+    ];
+    for (const file of uiFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content).not.toMatch(/\bFirestore\b/);
+      expect(content).not.toContain('Admin SDK');
+      expect(content).not.toContain('Legacy Record');
+      expect(content).not.toContain('VAPID');
+      expect(content).not.toContain('Brevo');
+    }
+
+    const tgShellText = fs.readFileSync(
+      path.join(rootDir, 'src/components/tg/TgDashboardShell.tsx'),
+      'utf8'
+    );
+    expect(tgShellText).toContain('Pending Requests');
+    expect(tgShellText).toContain('View Students');
+    expect(tgShellText).toContain('Gate Pass History');
+    expect(tgShellText).toContain('Student Information Vault');
+    expect(tgShellText).not.toContain('Purge');
+
+    const { buildStudentVaultRecordForTG } = await import('./src/utils/vaultHelpers');
+    const vault = buildStudentVaultRecordForTG({
+      uid: 'stu_tg_1',
+      loginId: 'meera1234@sistec.com',
+      fullName: 'Meera Nair',
+      contactNumber: '9876543210',
+      branch: 'CSE',
+      batchId: 'b1',
+      batchName: '2025-29',
+      assignedTgUid: 'tg_1',
+      assignedTgName: 'Prof. Sharma',
+      parentContact: '9876543211',
+      photoUrl: 'data:image/jpeg;base64,abc',
+      recoveryEmail: 'meera.personal@gmail.com',
+      recoveryEmailVerified: true,
+      profileCompletedAt: 1700000000000,
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    });
+    expect(vault.recoveryEmailVerified).toBe(true);
+    expect(vault.recoveryEmailMasked).not.toBe('meera.personal@gmail.com');
+    expect(vault.recoveryEmailMasked).toContain('@gmail.com');
+  });
+
+  it('filters HOD pending table, inclusive IST dates, HOD history statuses, and TG history statuses accurately', async () => {
+    const {
+      getISTDateKey,
+      matchesISTDateRange,
+      filterPendingHodRequests,
+      filterHodHistoryRequests,
+      filterTgHistoryRequests,
+    } = await import('./src/utils/historyFilters');
+
+    // 2026-03-15T18:20:00Z is 2026-03-15 23:50:00 IST
+    const lateNightIst = Date.parse('2026-03-15T18:20:00.000Z');
+    // 2026-03-15T18:40:00Z is 2026-03-16 00:10:00 IST
+    const earlyMorningNextDayIst = Date.parse('2026-03-15T18:40:00.000Z');
+
+    expect(getISTDateKey(lateNightIst)).toBe('2026-03-15');
+    expect(getISTDateKey(earlyMorningNextDayIst)).toBe('2026-03-16');
+    expect(matchesISTDateRange(lateNightIst, '2026-03-15', '2026-03-15')).toBe(true);
+    expect(matchesISTDateRange(earlyMorningNextDayIst, '2026-03-15', '2026-03-15')).toBe(false);
+    expect(matchesISTDateRange(earlyMorningNextDayIst, '2026-03-15', '2026-03-16')).toBe(true);
+
+    const makeReq = (overrides: Record<string, unknown>) =>
+      ({
+        id: 'GP-1',
+        gatePassNo: 'GP-1',
+        studentUid: 's1',
+        studentLoginId: 's1@sistec.com',
+        studentName: 'Aarav Patel',
+        branch: 'CSE',
+        academicBatch: '2025-29',
+        parentContact: '9876543210',
+        photoUrl: '',
+        reason: 'Hospital appointment',
+        status: 'PENDING_TG',
+        tgUid: 'tg_1',
+        tgName: 'Prof. Sharma',
+        createdAt: lateNightIst,
+        updatedAt: lateNightIst,
+        ...overrides,
+      }) as import('./src/types').GatePassRequest;
+
+    const rPendingTg = makeReq({ id: 'GP-1', gatePassNo: 'GP-1', status: 'PENDING_TG' });
+    const rPendingHod = makeReq({
+      id: 'GP-2',
+      gatePassNo: 'GP-2',
+      studentName: 'Diya Singh',
+      branch: 'ECE',
+      tgUid: 'tg_2',
+      tgName: 'Prof. Verma',
+      status: 'PENDING_HOD',
+      tgDecision: 'APPROVED',
+      createdAt: earlyMorningNextDayIst,
+    });
+    const rActive = makeReq({
+      id: 'GP-3',
+      gatePassNo: 'GP-3',
+      studentName: 'Kabir Mehta',
+      status: 'APPROVED_ACTIVE',
+      tgDecision: 'APPROVED',
+      hodDecision: 'APPROVED',
+    });
+    const rExpired = makeReq({
+      id: 'GP-4',
+      gatePassNo: 'GP-4',
+      studentName: 'Neha Joshi',
+      status: 'EXPIRED',
+      tgDecision: 'APPROVED',
+      hodDecision: 'APPROVED',
+    });
+
+    const all = [rPendingTg, rPendingHod, rActive, rExpired];
+
+    expect(filterPendingHodRequests([rPendingHod], 'diya')).toHaveLength(1);
+    expect(filterPendingHodRequests([rPendingHod], 'ece')).toHaveLength(1);
+    expect(filterPendingHodRequests([rPendingHod], 'unrelated')).toHaveLength(0);
+
+    // HOD combined AND filtering
+    expect(
+      filterHodHistoryRequests(all, {
+        studentName: '',
+        branch: 'ALL',
+        tgUid: 'ALL',
+        dateFrom: '',
+        dateTo: '',
+        status: 'PENDING',
+      }).map((r) => r.id)
+    ).toEqual(['GP-1', 'GP-2']);
+
+    expect(
+      filterHodHistoryRequests(all, {
+        studentName: '',
+        branch: 'ALL',
+        tgUid: 'ALL',
+        dateFrom: '',
+        dateTo: '',
+        status: 'TG_APPROVED',
+      }).map((r) => r.id)
+    ).toEqual(['GP-2']);
+
+    expect(
+      filterHodHistoryRequests(all, {
+        studentName: '',
+        branch: 'ALL',
+        tgUid: 'ALL',
+        dateFrom: '',
+        dateTo: '',
+        status: 'HOD_APPROVED',
+      }).map((r) => r.id)
+    ).toEqual(['GP-3', 'GP-4']);
+
+    expect(
+      filterHodHistoryRequests(all, {
+        studentName: 'diya',
+        branch: 'ECE',
+        tgUid: 'tg_2',
+        dateFrom: '2026-03-16',
+        dateTo: '2026-03-16',
+        status: 'TG_APPROVED',
+      }).map((r) => r.id)
+    ).toEqual(['GP-2']);
+
+    // TG combined AND filtering (scoped requests)
+    const tg1Requests = [rPendingTg, rActive, rExpired];
+    expect(
+      filterTgHistoryRequests(tg1Requests, {
+        branch: 'ALL',
+        dateFrom: '',
+        dateTo: '',
+        status: 'PENDING',
+      }).map((r) => r.id)
+    ).toEqual(['GP-1']);
+
+    expect(
+      filterTgHistoryRequests(all, {
+        branch: 'ECE',
+        dateFrom: '2026-03-16',
+        dateTo: '2026-03-16',
+        status: 'APPROVED',
+      }).map((r) => r.id)
+    ).toEqual(['GP-2']);
+
+    expect(
+      filterTgHistoryRequests(tg1Requests, {
+        branch: 'CSE',
+        dateFrom: '2026-03-15',
+        dateTo: '2026-03-15',
+        status: 'HOD_APPROVED',
+      }).map((r) => r.id)
+    ).toEqual(['GP-3', 'GP-4']);
+  });
+});
+
 

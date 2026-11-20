@@ -64,7 +64,7 @@ export const NotificationEnableBanner: React.FC<NotificationEnableBannerProps> =
           <div className="flex items-start gap-2.5">
             <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <span className="font-bold">Browser permission granted, but FCM push setup needs attention: </span>
+              <span className="font-bold">Browser permission granted, but push alert setup could not finish: </span>
               <span className="text-amber-800">{statusMessage}</span>
             </div>
           </div>

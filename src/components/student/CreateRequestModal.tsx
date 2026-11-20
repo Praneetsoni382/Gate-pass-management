@@ -63,7 +63,7 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
       setError(
         err instanceof Error
           ? err.message
-          : 'Could not submit request to Firestore. Ensure your profile is complete.'
+          : 'Could not submit your gate pass request. Ensure your profile is complete.'
       );
     } finally {
       setIsSubmitting(false);

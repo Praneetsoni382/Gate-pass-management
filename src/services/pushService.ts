@@ -292,7 +292,7 @@ export const pushService = {
         ok: false,
         status: 'MISSING_VAPID_KEY',
         message:
-          'Web Push VAPID key (VITE_FIREBASE_VAPID_KEY) is not configured yet. In-app notifications remain active.',
+          'Device push alerts are not enabled by the system right now. In-app notifications remain active.',
       };
     }
 
@@ -301,7 +301,7 @@ export const pushService = {
         ok: false,
         status: 'MISSING_VAPID_KEY',
         message:
-          'Invalid Web Push VAPID public key format. Copy the exact public Key pair (starts with "B", ~87 chars) from Firebase Console → Project Settings → Cloud Messaging → Web Push certificates.',
+          'Device push notification configuration is currently unavailable. In-app notifications remain active.',
       };
     }
 
@@ -352,7 +352,7 @@ export const pushService = {
         return {
           ok: false,
           status: 'SW_ERROR',
-          message: 'Firebase Cloud Messaging did not return a registration token.',
+          message: 'Browser push registration did not complete on this device. In-app notifications remain active.',
         };
       }
 
@@ -412,7 +412,7 @@ export const pushService = {
           ok: false,
           status: 'SW_ERROR',
           message:
-            'Browser push service rejected subscription ("Registration failed - push service error"). Open the app in a normal (non-Incognito) Chrome/Edge tab (in Brave, enable "Use Google services for push messaging" in Settings → Privacy), verify your VAPID public key matches project ai-studio-project-gatepass, and ensure fcm.googleapis.com is not blocked by a VPN/firewall.',
+            'This browser could not subscribe to push notifications right now (try opening in a standard non-private browser window or checking browser notification settings). In-app notifications remain active.',
         };
       }
       return {

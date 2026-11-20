@@ -160,27 +160,5 @@ export const batchService = {
     const derivedAcademicYear = cleaned.length >= 4 ? cleaned.slice(0, 30) : `${cleaned} Batch`;
     return this.createBatch(cleaned, derivedAcademicYear, departmentId, hodUid, hodName);
   },
-
-  async archiveBatch(batchId: string, batchName: string, hodUid: string, hodName: string): Promise<void> {
-    const batch = writeBatch(db);
-    batch.update(doc(db, BATCHES_COLLECTION, batchId), {
-      status: 'ARCHIVED',
-      updatedAt: serverTimestamp(),
-    });
-
-    const audit = buildAuditEventDoc({
-      actorUid: hodUid,
-      actorRole: 'HOD',
-      actorName: hodName,
-      action: 'BATCH_ARCHIVED',
-      metadata: { batchId, batchName },
-    });
-    batch.set(doc(db, AUDIT_COLLECTION, audit.id), audit.payload);
-
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `${BATCHES_COLLECTION}/${batchId}`);
-    }
-  },
 };
+

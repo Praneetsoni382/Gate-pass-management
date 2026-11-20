@@ -8,8 +8,7 @@ import {
   ShieldCheck,
   Send,
   Lock,
-  Link2,
-  Copy,
+  Loader2,
 } from 'lucide-react';
 import {
   UserAccount,
@@ -21,6 +20,11 @@ import {
 } from '../../types';
 import { authService } from '../../services/authService';
 import { CameraCaptureModal } from '../common/CameraCaptureModal';
+import {
+  loadStudentDraft,
+  saveStudentDraft,
+  clearStudentDraft,
+} from '../../utils/onboardingDraftStorage';
 
 interface ProfileSetupModalProps {
   isOpen: boolean;
@@ -62,19 +66,11 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
   const [parentContact, setParentContact] = useState(existingProfile?.parentContact || '');
   const [photoUrl, setPhotoUrl] = useState<string>(existingProfile?.photoUrl || '');
 
-  // Firebase Email Link Verification state
   const [recoveryEmail, setRecoveryEmail] = useState(initialVerificationEmail || '');
-  const [verificationUrlInput, setVerificationUrlInput] = useState(initialVerificationUrl || '');
-  const [linkSentInfo, setLinkSentInfo] = useState<{
-    sentTo: string;
-    redirectOrigin: string;
-    usedFallbackAuthDomain: boolean;
-    previewHost: string;
-  } | null>(null);
+  const [linkSentTo, setLinkSentTo] = useState<string | null>(null);
   const [sendingLink, setSendingLink] = useState(false);
   const [verifyingLink, setVerifyingLink] = useState(false);
   const [verifiedRecoveryEmail, setVerifiedRecoveryEmail] = useState<string | null>(null);
-  const [copiedHost, setCopiedHost] = useState(false);
 
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -82,6 +78,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
   const autoVerifiedUrlRef = useRef<string | null>(null);
+  const draftHydratedUidRef = useRef<string | null>(null);
 
   const branchOptions = Array.from(
     new Set([
@@ -94,54 +91,148 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     ])
   );
 
+  // Hydrate persisted draft (including captured live photo & entered details) when modal opens
+  useEffect(() => {
+    if (!isOpen || !currentUser.uid) return;
+    if (draftHydratedUidRef.current === currentUser.uid) return;
+
+    let active = true;
+
+    const hydrate = async () => {
+      const [draft, invite] = await Promise.all([
+        loadStudentDraft(currentUser.uid),
+        !existingProfile
+          ? authService.getMyStudentInvite(currentUser.loginId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!active) return;
+
+      if (draft) {
+        if (draft.fullName) setFullName(draft.fullName);
+        if (draft.contactNumber) setContactNumber(draft.contactNumber);
+        if (draft.branch) setBranch(draft.branch);
+        if (draft.batchId) setBatchId(draft.batchId);
+        if (draft.assignedTgUid) setAssignedTgUid(draft.assignedTgUid);
+        if (draft.parentContact) setParentContact(draft.parentContact);
+        if (draft.photoUrl) setPhotoUrl(draft.photoUrl);
+
+        if (initialVerificationEmail) {
+          setRecoveryEmail(initialVerificationEmail.trim().toLowerCase());
+        } else if (draft.recoveryEmail) {
+          setRecoveryEmail(draft.recoveryEmail);
+        }
+
+        if (
+          draft.verifiedRecoveryEmail &&
+          draft.recoveryEmail &&
+          draft.verifiedRecoveryEmail === draft.recoveryEmail.trim().toLowerCase() &&
+          (!initialVerificationEmail ||
+            initialVerificationEmail.trim().toLowerCase() === draft.verifiedRecoveryEmail)
+        ) {
+          setVerifiedRecoveryEmail(draft.verifiedRecoveryEmail);
+        }
+      } else {
+        setFullName(existingProfile?.fullName || currentUser.displayName || '');
+        setContactNumber(existingProfile?.contactNumber || '');
+        setBranch(
+          existingProfile?.branch || invite?.branch || 'Artificial Intelligence & Data Science'
+        );
+        const preferredBatchId =
+          existingProfile?.batchId ||
+          (invite?.batchId && batches.some((b) => b.id === invite.batchId)
+            ? invite.batchId
+            : batches[0]?.id || '');
+        setBatchId(preferredBatchId);
+        setAssignedTgUid(existingProfile?.assignedTgUid || tgs[0]?.uid || '');
+        setParentContact(existingProfile?.parentContact || '');
+        setPhotoUrl(existingProfile?.photoUrl || '');
+        if (initialVerificationEmail) {
+          setRecoveryEmail(initialVerificationEmail.trim().toLowerCase());
+        }
+      }
+
+      setError(null);
+      draftHydratedUidRef.current = currentUser.uid;
+    };
+
+    void hydrate();
+
+    return () => {
+      active = false;
+    };
+  }, [
+    isOpen,
+    currentUser.uid,
+    currentUser.loginId,
+    currentUser.displayName,
+    existingProfile,
+    batches,
+    tgs,
+    initialVerificationEmail,
+  ]);
+
+  // Fill async batch/TG selection only if user hasn't picked one yet
   useEffect(() => {
     if (!isOpen) return;
-    setFullName(existingProfile?.fullName || currentUser.displayName || '');
-    setContactNumber(existingProfile?.contactNumber || '');
-    setBranch(existingProfile?.branch || 'Artificial Intelligence & Data Science');
-    setBatchId(existingProfile?.batchId || batches[0]?.id || '');
-    setAssignedTgUid(existingProfile?.assignedTgUid || tgs[0]?.uid || '');
-    setParentContact(existingProfile?.parentContact || '');
-    setPhotoUrl(existingProfile?.photoUrl || '');
-    setError(null);
-
-    if (!existingProfile) {
-      let active = true;
-      authService.getMyStudentInvite(currentUser.loginId).then((inv) => {
-        if (!active || !inv) return;
-        if (inv.branch) setBranch(inv.branch);
-        if (inv.batchId && batches.some((b) => b.id === inv.batchId)) {
-          setBatchId(inv.batchId);
-        }
-      });
-      return () => {
-        active = false;
-      };
+    if (!batchId && batches.length > 0) {
+      const firstActive = batches.find((b) => b.status === 'ACTIVE') || batches[0];
+      if (firstActive) setBatchId(firstActive.id);
     }
-    return undefined;
-  }, [isOpen, currentUser.uid, currentUser.loginId, currentUser.displayName, existingProfile, batches, tgs]);
+    if (!assignedTgUid && tgs.length > 0) {
+      setAssignedTgUid(tgs[0].uid);
+    }
+  }, [isOpen, batches, tgs, batchId, assignedTgUid]);
 
-  // Auto-complete Firebase Email Link verification when opened via AI Studio redirect URL
+  // Continuously preserve registration inputs and live photo across email verification redirects
+  useEffect(() => {
+    if (!isOpen || !currentUser.uid) return;
+    if (draftHydratedUidRef.current !== currentUser.uid) return;
+
+    void saveStudentDraft({
+      uid: currentUser.uid,
+      fullName,
+      contactNumber,
+      branch,
+      batchId,
+      assignedTgUid,
+      parentContact,
+      photoUrl,
+      recoveryEmail,
+      verifiedRecoveryEmail,
+    });
+  }, [
+    isOpen,
+    currentUser.uid,
+    fullName,
+    contactNumber,
+    branch,
+    batchId,
+    assignedTgUid,
+    parentContact,
+    photoUrl,
+    recoveryEmail,
+    verifiedRecoveryEmail,
+  ]);
+
+  // Auto-complete 1-click verification when opened via emailed verification link
   useEffect(() => {
     if (!isOpen || !initialVerificationUrl) return;
     if (autoVerifiedUrlRef.current === initialVerificationUrl) return;
 
-    const cleanEmail = (initialVerificationEmail || '').trim().toLowerCase();
+    const cleanEmail = (initialVerificationEmail || recoveryEmail || '').trim().toLowerCase();
     if (cleanEmail) {
       setRecoveryEmail(cleanEmail);
     }
-    setVerificationUrlInput(initialVerificationUrl);
 
     if (!cleanEmail) {
-      setInfoNotice(
-        'Verification link detected from URL. Enter your personal recovery email below and click "Verify Email Link".'
-      );
+      setError('Could not read the recovery email from your verification link. Enter your email and click "Send Verification Link" to receive a fresh link.');
       return;
     }
 
     const parsedEmail = recoveryEmailSchema.safeParse(cleanEmail);
     if (!parsedEmail.success) {
-      setError(parsedEmail.error.errors[0]?.message || 'Invalid personal recovery email in redirect link.');
+      setError(parsedEmail.error.errors[0]?.message || 'Invalid personal recovery email in verification link.');
       return;
     }
 
@@ -153,22 +244,21 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       .then((res) => {
         setVerifiedRecoveryEmail(res.verifiedEmail);
         setInfoNotice(
-          `Personal recovery email (${res.verifiedEmail}) verified! Complete your remaining profile fields and live photo to lock your account.`
+          `Personal recovery email (${res.verifiedEmail}) verified! Review your preserved registration details and click Finalize to lock your profile.`
         );
       })
       .catch((err: unknown) => {
         setError(
           err instanceof Error
             ? err.message
-            : 'Could not verify the email link from the redirect URL.'
+            : 'Verification link could not be confirmed. Click "Resend Verification Link" to send a fresh verification email.'
         );
       })
       .finally(() => {
         setVerifyingLink(false);
       });
-  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid]);
+  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid, recoveryEmail]);
 
-  // Permanent immutability guard: finalized profiles cannot be reopened/edited
   if (!isOpen || currentUser.profileCompleted) return null;
 
   const activeBatches = batches.filter((b) => b.status === 'ACTIVE');
@@ -188,21 +278,27 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
 
     setSendingLink(true);
     try {
-      const res = await authService.sendRecoveryEmailVerificationLink(
+      await saveStudentDraft({
+        uid: currentUser.uid,
+        fullName,
+        contactNumber,
+        branch,
+        batchId,
+        assignedTgUid,
+        parentContact,
+        photoUrl,
+        recoveryEmail: parsedEmail.data,
+        verifiedRecoveryEmail: null,
+      });
+
+      await authService.sendRecoveryEmailVerificationLink(
         parsedEmail.data,
         currentUser.uid
       );
       setVerifiedRecoveryEmail(null);
-      setLinkSentInfo({
-        sentTo: parsedEmail.data,
-        redirectOrigin: res.redirectOrigin,
-        usedFallbackAuthDomain: res.usedFallbackAuthDomain,
-        previewHost: res.previewHost,
-      });
+      setLinkSentTo(parsedEmail.data);
       setInfoNotice(
-        res.provider === 'BREVO'
-          ? `Verification link sent via Brevo to ${parsedEmail.data}. Open your inbox and click "Verify Recovery Email" (or paste the link below).`
-          : `Verification link sent to ${parsedEmail.data}. Open your inbox and either click the link OR copy-paste the verification link URL below.`
+        `Verification link sent to ${parsedEmail.data}. Open your email and click "Verify Recovery Email" — your entered details and photo are saved automatically.`
       );
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to send verification link.');
@@ -211,39 +307,12 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     }
   };
 
-  const handleVerifyLink = async () => {
-    setError(null);
-    setInfoNotice(null);
-
-    const parsedEmail = recoveryEmailSchema.safeParse(recoveryEmail);
-    if (!parsedEmail.success) {
-      setError(parsedEmail.error.errors[0]?.message || 'Enter a valid personal recovery email first.');
-      return;
+  const handleSignOutClick = async () => {
+    if (currentUser.uid) {
+      await clearStudentDraft(currentUser.uid);
     }
-
-    const cleanUrl = verificationUrlInput.trim();
-    if (!cleanUrl) {
-      setError('Paste the full verification URL from your email inbox (or open the emailed link).');
-      return;
-    }
-
-    setVerifyingLink(true);
-    try {
-      const res = await authService.completeRecoveryEmailLinkVerification(
-        parsedEmail.data,
-        cleanUrl,
-        currentUser.uid
-      );
-      setVerifiedRecoveryEmail(res.verifiedEmail);
-      setInfoNotice(
-        `Verified! ${res.verifiedEmail} is confirmed. You can now finalize and lock your profile.`
-      );
-    } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Failed to verify the pasted email link.'
-      );
-    } finally {
-      setVerifyingLink(false);
+    if (onLogout) {
+      await onLogout();
     }
   };
 
@@ -278,7 +347,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
 
     if (!isEmailVerified || !verifiedRecoveryEmail) {
       setError(
-        'Verify your personal recovery email via Firebase Email Link (redirect or paste URL) before finalizing.'
+        'Verify your personal recovery email by clicking the link sent to your inbox before finalizing.'
       );
       return;
     }
@@ -311,6 +380,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         profileCompletedAt: Date.now(),
         createdAt: currentUser.createdAt,
       });
+      await clearStudentDraft(currentUser.uid);
       onComplete();
     } catch (err: unknown) {
       setError(
@@ -337,7 +407,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
           {onLogout && (
             <button
               type="button"
-              onClick={onLogout}
+              onClick={() => void handleSignOutClick()}
               className="text-xs text-slate-300 hover:text-white flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-800"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -347,6 +417,13 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         </div>
 
         <div className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
+          {verifyingLink && (
+            <div className="p-3 bg-blue-50 border border-blue-200 text-blue-900 rounded-xl text-xs flex items-center gap-2 font-semibold">
+              <Loader2 className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
+              <span>Verifying your recovery email link automatically…</span>
+            </div>
+          )}
+
           {error && (
             <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs flex items-start gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-500" />
@@ -481,7 +558,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
               </div>
             </div>
 
-            {/* Firebase Email Link Verification Section */}
+            {/* 1-Click Recovery Email Verification Section */}
             <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-3">
               <div className="flex items-start gap-2">
                 <Mail className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
@@ -512,48 +589,19 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
                 <button
                   type="button"
                   disabled={sendingLink || verifyingLink}
-                  onClick={handleSendVerificationLink}
+                  onClick={() => void handleSendVerificationLink()}
                   className="px-3 py-2 bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>
                     {sendingLink
                       ? 'Sending Link…'
-                      : linkSentInfo
+                      : linkSentTo || error
                       ? 'Resend Verification Link'
                       : 'Send Verification Link'}
                   </span>
                 </button>
               </div>
-
-              {linkSentInfo?.usedFallbackAuthDomain && (
-                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900 space-y-1.5">
-                  <div className="font-bold">AI Studio Preview Copy-Paste Mode Active</div>
-                  <p>
-                    Firebase hides the raw URL behind the blue <strong>&ldquo;Sign in to …&rdquo;</strong> link in Gmail. To copy it without clicking: <strong>Right-click &ldquo;Sign in to …&rdquo; → Copy link address</strong> (or long-press on mobile → Copy URL), then paste it below. (Or click the link and copy the URL from the new tab&rsquo;s address bar.)
-                  </p>
-                  {linkSentInfo.previewHost && (
-                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-amber-200/70">
-                      <span className="text-[10px]">For 1-click auto-redirect, add domain to Firebase Authorized Domains:</span>
-                      <code className="px-1.5 py-0.5 bg-white border border-amber-300 rounded font-mono text-[10px]">
-                        {linkSentInfo.previewHost}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(linkSentInfo.previewHost);
-                          setCopiedHost(true);
-                          setTimeout(() => setCopiedHost(false), 2000);
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-200 hover:bg-amber-300 text-amber-950 rounded font-bold text-[10px]"
-                      >
-                        <Copy className="w-3 h-3" />
-                        <span>{copiedHost ? 'Copied' : 'Copy Domain'}</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
 
               {isEmailVerified ? (
                 <div className="p-2.5 bg-emerald-100/80 border border-emerald-300 rounded-lg text-emerald-900 text-xs font-semibold flex items-center gap-2">
@@ -561,29 +609,9 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
                   <span>Recovery Email Verified: {verifiedRecoveryEmail}</span>
                 </div>
               ) : (
-                <div className="pt-1 space-y-1.5">
-                  <label className="block text-slate-700 font-bold">
-                    Paste Verification URL from Email (Right-click &ldquo;Sign in to …&rdquo; → Copy link address)
-                  </label>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="url"
-                      value={verificationUrlInput}
-                      onChange={(e) => setVerificationUrlInput(e.target.value)}
-                      placeholder="https://ai-studio-project-gatepass.firebaseapp.com/__/auth/action?..."
-                      className="flex-1 p-2 border border-blue-300 rounded-lg text-xs font-mono bg-white"
-                    />
-                    <button
-                      type="button"
-                      disabled={verifyingLink || !verificationUrlInput.trim()}
-                      onClick={handleVerifyLink}
-                      className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:text-slate-500 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Link2 className="w-3.5 h-3.5" />
-                      <span>{verifyingLink ? 'Verifying…' : 'Verify Email Link'}</span>
-                    </button>
-                  </div>
-                </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Click <strong>Send Verification Link</strong>, then open the verification button inside your email inbox. You will return here automatically with your entered details and photo preserved.
+                </p>
               )}
             </div>
 

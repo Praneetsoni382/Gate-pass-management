@@ -459,6 +459,42 @@ export function createRecoveryRouter(): Router {
     });
   });
 
+function resolveSafeClientOrigin(req: Request, rawRequestedOrigin: string): string {
+  const serverBase = resolveAppBaseUrl(req);
+  const candidate = rawRequestedOrigin.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(candidate)) {
+    return serverBase;
+  }
+
+  try {
+    const parsedCandidate = new URL(candidate);
+    const parsedServer = new URL(serverBase);
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+
+    if (
+      parsedCandidate.host.toLowerCase() === parsedServer.host.toLowerCase() ||
+      (rawHost && parsedCandidate.host.toLowerCase() === rawHost)
+    ) {
+      return parsedCandidate.origin;
+    }
+  } catch {
+    // Fall back to serverBase
+  }
+  return serverBase;
+}
+
+function escapeEmailHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
   // 1B. Send Profile Completion Recovery Email Verification Link via Brevo / external email provider
   router.post('/send-profile-verification', async (req: Request, res: Response) => {
     const emailStatus = getEmailProviderStatus();
@@ -466,7 +502,7 @@ export function createRecoveryRouter(): Router {
       res.status(503).json({
         code: 'MISSING_EMAIL_CONFIG',
         error:
-          'External email provider (Brevo) is not configured on the server. Set BREVO_API_KEY and BREVO_SENDER_EMAIL (or EMAIL_FROM).',
+          'External email delivery service is not configured on the server. Contact your system administrator.',
         missingConfig: emailStatus.missing,
       });
       return;
@@ -501,7 +537,7 @@ export function createRecoveryRouter(): Router {
         }
       } catch (err) {
         res.status(401).json({
-          error: err instanceof Error ? err.message : 'Invalid or expired Firebase session token.',
+          error: err instanceof Error ? err.message : 'Invalid or expired session token.',
         });
         return;
       }
@@ -527,17 +563,16 @@ export function createRecoveryRouter(): Router {
       nonce,
     });
 
-    const requestedOrigin = String(req.body?.origin || '').trim().replace(/\/+$/, '');
-    const appBaseUrl =
-      /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(requestedOrigin)
-        ? requestedOrigin
-        : resolveAppBaseUrl(req);
+    const appBaseUrl = resolveSafeClientOrigin(req, String(req.body?.origin || ''));
 
     const verifyUrl = `${appBaseUrl}/?recoveryVerify=1&provider=brevo&token=${encodeURIComponent(
       token
     )}&uid=${encodeURIComponent(verifiedUid)}&recoveryEmail=${encodeURIComponent(
       emailCheck.normalized
     )}`;
+
+    const safeDisplayName = escapeEmailHtml(displayName);
+    const safeLoginId = escapeEmailHtml(loginId);
 
     try {
       if (adminRes.ok) {
@@ -562,7 +597,7 @@ export function createRecoveryRouter(): Router {
             loginId ? ` (${loginId})` : ''
           }.`,
           '',
-          'Click the verification link below (valid for 30 minutes):',
+          'Open the link below to verify automatically and return to your registration form (valid for 30 minutes):',
           verifyUrl,
           '',
           'Note: This email is used ONLY for password recovery. Always sign in using your institutional login ID.',
@@ -570,9 +605,9 @@ export function createRecoveryRouter(): Router {
         html: `
           <div style="font-family: sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a;">
             <h2 style="color: #0b235a;">SISTec Digital Gate Pass — Email Verification</h2>
-            <p>Hello <strong>${displayName}</strong>,</p>
+            <p>Hello <strong>${safeDisplayName}</strong>,</p>
             <p>Confirm this personal recovery email for your SISTec Digital Gate Pass profile${
-              loginId ? ` (<code>${loginId}</code>)` : ''
+              safeLoginId ? ` (<code>${safeLoginId}</code>)` : ''
             }.</p>
             <p style="margin: 24px 0;">
               <a href="${verifyUrl}" style="display: inline-block; background: #1768eb; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 10px;">
@@ -580,8 +615,8 @@ export function createRecoveryRouter(): Router {
               </a>
             </p>
             <p style="font-size: 12px; color: #475569;">
-              If the button does not open directly, copy and paste this full verification link into the profile setup form:<br/>
-              <span style="word-break: break-all; color: #1d4ed8;">${verifyUrl}</span>
+              If the button does not open automatically, click or open this link in your browser:<br/>
+              <a href="${verifyUrl}" style="word-break: break-all; color: #1d4ed8;">${verifyUrl}</a>
             </p>
             <p style="font-size: 12px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 12px;">
               This link expires in 30 minutes. Always sign in using your institutional ID, not your personal recovery email.

@@ -97,10 +97,10 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     try {
       const result = await authService.purgeStudentAccountByHOD(purgeConfirmTarget.uid);
       const authSuffix = result.authDeleted
-        ? 'Firebase Authentication credential was also permanently deleted.'
-        : 'All Firestore user, profile, invite, lock, and gate pass records were deleted and login access is permanently blocked.';
+        ? 'Portal authentication credentials were also permanently removed.'
+        : 'All portal records were deleted and login access is permanently blocked.';
       setPurgeSuccess(
-        `Permanently purged ${purgeConfirmTarget.fullName} (${purgeConfirmTarget.loginId}) — removed ${result.purgedFirestoreDocs} database record(s). ${authSuffix}`
+        `Permanently purged ${purgeConfirmTarget.fullName} (${purgeConfirmTarget.loginId}) — removed ${result.purgedFirestoreDocs} record(s). ${authSuffix}`
       );
       setPurgeConfirmTarget(null);
       if (activeVaultStudent?.uid === purgeConfirmTarget.uid) {
@@ -565,7 +565,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                       Confirm Permanent Purge of {purgeConfirmTarget.fullName} ({purgeConfirmTarget.loginId})
                     </div>
                     <p className="text-rose-800 font-medium">
-                      This will permanently wipe all database records for this student (`users`, `invites`, `studentProfiles`, `studentRequestLocks`, and `gatePassRequests`) and remove their Firebase Authentication account when Admin SDK credentials are configured. This cannot be undone.
+                      This will permanently delete all portal profile, enrollment, and gate pass records for this student and remove their institutional sign-in access. This cannot be undone.
                     </p>
                     <div className="flex justify-end gap-2">
                       <button

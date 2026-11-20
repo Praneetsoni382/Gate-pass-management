@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Layers, PlusCircle, Archive, CheckCircle2, AlertCircle } from 'lucide-react';
+import { X, Layers, PlusCircle, CheckCircle2, AlertCircle } from 'lucide-react';
 import { AcademicBatch } from '../../types';
 import { batchService } from '../../services/batchService';
 
@@ -24,7 +24,6 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
   const [batchName, setBatchName] = useState('');
   const [academicYear, setAcademicYear] = useState('');
   const [department, setDepartment] = useState('First Year Engineering');
-  const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdNotice, setCreatedNotice] = useState<string | null>(null);
@@ -34,7 +33,6 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
       setShowCreateForm(true);
       setError(null);
       setCreatedNotice(null);
-      setConfirmArchiveId(null);
     }
   }, [isOpen]);
 
@@ -71,21 +69,6 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
       onBatchUpdated?.();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create batch.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleArchive = async (batch: AcademicBatch) => {
-    setError(null);
-    setCreatedNotice(null);
-    setSubmitting(true);
-    try {
-      await batchService.archiveBatch(batch.id, batch.name, hodUid, hodName);
-      setConfirmArchiveId(null);
-      onBatchUpdated?.();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to archive batch.');
     } finally {
       setSubmitting(false);
     }
@@ -209,62 +192,25 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
             {batches.map((batch) => (
               <div
                 key={batch.id}
-                className="p-3.5 bg-white border border-slate-200 rounded-xl flex items-center justify-between hover:shadow-sm transition-all"
+                className="p-3.5 bg-white border border-slate-200 rounded-xl flex items-center justify-between"
               >
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-slate-900 text-sm">{batch.name}</span>
                     <span
-                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                        batch.status === 'ACTIVE'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-slate-100 text-slate-600'
+                      className={`text-[11px] font-bold ${
+                        batch.status === 'ACTIVE' ? 'text-emerald-700' : 'text-slate-500'
                       }`}
                     >
-                      {batch.status}
+                      {batch.status === 'ACTIVE' ? 'Active' : batch.status}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
                     {batch.departmentId} • {batch.academicYear}
                   </p>
                 </div>
-
-                {batch.status === 'ACTIVE' &&
-                  (confirmArchiveId === batch.id ? (
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <button
-                        disabled={submitting}
-                        onClick={() => handleArchive(batch)}
-                        className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold"
-                      >
-                        Confirm
-                      </button>
-                      <button
-                        onClick={() => setConfirmArchiveId(null)}
-                        className="px-2 py-1 border border-slate-300 rounded-lg text-slate-600"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={() => setConfirmArchiveId(batch.id)}
-                      className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-amber-700 p-2 rounded-lg hover:bg-amber-50 transition-all"
-                      title="Archive batch without deleting records"
-                    >
-                      <Archive className="w-4 h-4" />
-                      <span>Archive</span>
-                    </button>
-                  ))}
               </div>
             ))}
-          </div>
-
-          <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-[11px] text-blue-800 flex items-start gap-2">
-            <CheckCircle2 className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
-            <span>
-              Archiving a batch protects historical data. Past gate pass requests and student accounts are never deleted.
-            </span>
           </div>
         </div>
 

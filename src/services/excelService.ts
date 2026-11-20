@@ -341,7 +341,7 @@ export const excelService = {
       sheet.mergeCells('A1:E1');
       const warningCell = sheet.getCell('A1');
       warningCell.value =
-        'CONFIDENTIAL: Initial passwords are NOT stored in Firestore. Students must change password on first login.';
+        'CONFIDENTIAL: Initial passwords are not stored in the system database. Students must change password on first login.';
       warningCell.fill = {
         type: 'pattern',
         pattern: 'solid',
@@ -371,7 +371,7 @@ export const excelService = {
       sheet.mergeCells('A1:C1');
       const warningCell = sheet.getCell('A1');
       warningCell.value =
-        'CONFIDENTIAL: Initial passwords are NOT stored in Firestore. TGs must change password on first login.';
+        'CONFIDENTIAL: Initial passwords are not stored in the system database. TGs must change password on first login.';
       warningCell.fill = {
         type: 'pattern',
         pattern: 'solid',

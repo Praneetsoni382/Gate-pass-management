@@ -300,7 +300,7 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                     <span>
                       {currentUser.recoveryEmailVerified
                         ? 'Recovery Email Verified'
-                        : 'Legacy Record'}
+                        : 'Pending Verification'}
                     </span>
                   </p>
                 </div>
@@ -737,7 +737,7 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                       Verified Student Identity
                     </h3>
                     <p className="text-xs sm:text-sm font-medium text-slate-500">
-                      Locked institutional record synced with Firestore
+                      Verified and permanently locked institutional student identity
                     </p>
                   </div>
                   <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-full">

@@ -11,7 +11,6 @@ import {
   CheckCircle2,
   ShieldCheck,
   Link2,
-  Copy,
   Send,
   Mail,
   Lock,
@@ -87,7 +86,6 @@ export function LoginPage({
     usedFallbackAuthDomain: boolean;
     previewHost: string;
   } | null>(null);
-  const [copiedHost, setCopiedHost] = useState(false);
   const [pastedUrlInput, setPastedUrlInput] = useState(initialPasswordRecovery?.url || '');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
@@ -264,7 +262,7 @@ export function LoginPage({
           previewHost: linkRes.previewHost,
         });
         setResetSuccess(
-          `Firebase verification link sent strictly to your registered personal recovery email (${result.confirmedRecoveryEmail}). Open your inbox and either click the link OR copy-paste its URL below.`
+          `Verification link sent strictly to your registered personal recovery email (${result.confirmedRecoveryEmail}). Open your inbox and click the link to continue password reset.`
         );
         return;
       }
@@ -311,17 +309,17 @@ export function LoginPage({
       return;
     }
 
-    // Case B: Firebase Email Link (?mode=signIn&oobCode=...) -> confirm against challenge + set new password
+    // Case B: Email Link (?mode=signIn&oobCode=...) -> confirm against challenge + set new password
     if (!authService.isFirebaseEmailVerificationLink(rawUrl)) {
       setResetError(
-        'The pasted URL is not a valid Firebase password reset or verification link. Right-click the link in your email → "Copy link address" and paste the full https://... URL.'
+        'The entered link is not a valid password reset or verification link. Open the email button directly or copy the full link URL from your email.'
       );
       return;
     }
 
     if (!activeChallengeId) {
       setResetError(
-        'Request the Firebase verification link first by entering your Institutional Login ID and registered Personal Recovery Email above.'
+        'Request the recovery verification link first by entering your Institutional Login ID and registered Personal Recovery Email above.'
       );
       return;
     }
@@ -758,11 +756,10 @@ export function LoginPage({
                       <div className="p-3 bg-rose-950/90 border border-rose-400/60 rounded-xl text-[11px] text-rose-100 space-y-1">
                         <div className="font-bold flex items-center gap-1.5 text-rose-200">
                           <AlertCircle className="w-4 h-4 text-rose-300 shrink-0" />
-                          <span>Student/TG Password Reset Backend Not Configured</span>
+                          <span>Password Recovery Temporarily Unavailable</span>
                         </div>
                         <p>
-                          Firebase Client SDK cannot reset a forgotten <span className="font-mono">@sistec.com</span> / <span className="font-mono">@tg.com</span> password without Firebase Admin SDK credentials on the server. Set{' '}
-                          <code className="font-mono font-bold text-[#FFBE16]">FIREBASE_SERVICE_ACCOUNT_JSON</code> (or <code className="font-mono font-bold text-[#FFBE16]">GOOGLE_APPLICATION_CREDENTIALS</code>) in server environment variables so the backend can verify your registered recovery email and update your institutional password.
+                          Automated password recovery is not configured on the server yet. Please contact the department HOD administrator for assistance.
                         </p>
                       </div>
                     )}
@@ -833,54 +830,31 @@ export function LoginPage({
                           ? 'Sending Verification Link…'
                           : requiresRecoveryEmailConfirm &&
                               resetEmail.trim().toLowerCase() !== FIXED_HOD_EMAIL
-                            ? 'Send Firebase Recovery Link'
+                            ? 'Send Recovery Verification Link'
                             : 'Send Password Reset Link'}
                       </span>
                     </button>
                   </form>
 
-                  {linkSentInfo?.usedFallbackAuthDomain && (
-                    <div className="p-3 bg-amber-950/85 border border-amber-400/50 rounded-xl text-[11px] text-amber-100 space-y-1.5">
-                      <div className="font-bold text-[#FFBE16]">AI Studio Preview Copy-Paste Mode Active</div>
-                      <p>
-                        Firebase hides the raw URL behind the blue <strong>&ldquo;Sign in to …&rdquo;</strong> link in Gmail. <strong>Right-click &ldquo;Sign in to …&rdquo; → Copy link address</strong> (or click the link and copy the new tab&rsquo;s address bar URL), then paste it below.
-                      </p>
-                      {linkSentInfo.previewHost && (
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-amber-400/30">
-                          <span className="text-[10px]">Add to Firebase Authorized Domains for 1-click redirect:</span>
-                          <code className="px-1.5 py-0.5 bg-[#041536] border border-amber-400/40 rounded font-mono text-[10px] text-[#FFBE16]">
-                            {linkSentInfo.previewHost}
-                          </code>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(linkSentInfo.previewHost);
-                              setCopiedHost(true);
-                              setTimeout(() => setCopiedHost(false), 2000);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#FFBE16] hover:bg-[#fcd34d] text-[#041536] rounded font-bold text-[10px]"
-                          >
-                            <Copy className="w-3 h-3" />
-                            <span>{copiedHost ? 'Copied' : 'Copy Domain'}</span>
-                          </button>
-                        </div>
-                      )}
+                  {linkSentInfo && (
+                    <div className="p-3 bg-blue-950/80 border border-blue-400/40 rounded-xl text-[11px] text-blue-100 leading-relaxed">
+                      Open your personal inbox (<strong className="text-white">{linkSentInfo.sentTo}</strong>) and click the verification button in the email to continue automatically.
                     </div>
                   )}
 
-                  {/* Paste Email Verification / Reset Link URL box */}
+                  {/* Optional Reset Link Completion Card */}
                   <form
                     onSubmit={handleOpenOrApplyPastedUrl}
                     className="p-3 bg-[#091f54]/80 border border-[#3d68bd]/55 rounded-2xl space-y-2.5 text-xs"
                   >
                     <div className="font-bold text-white flex items-center gap-1.5">
                       <Link2 className="w-4 h-4 text-[#FFBE16]" />
-                      <span>Verify via Clicked Link or Pasted Email URL</span>
+                      <span>Complete Recovery via Email Link</span>
                     </div>
 
                     <div className="space-y-1">
                       <label className="block text-[11px] font-semibold text-blue-100/85">
-                        Paste Reset / Verification Link from Inbox (Right-click email link → Copy link address)
+                        If the email link opened in another browser, enter the recovery link URL below
                       </label>
                       <input
                         type="url"
@@ -889,7 +863,7 @@ export function LoginPage({
                           setPastedUrlInput(e.target.value);
                           setResetError(null);
                         }}
-                        placeholder="https://ai-studio-project-gatepass.firebaseapp.com/__/auth/action?..."
+                        placeholder="https://..."
                         className="w-full p-2.5 border border-[#4572cc]/70 rounded-xl text-xs font-mono bg-[#041536] text-white placeholder:text-blue-300/50"
                       />
                     </div>

@@ -1,0 +1,930 @@
+# SISTEC DIGITAL GATE PASS SYSTEM — CONTROLLED FEATURE ENHANCEMENT AND BUG-FREE IMPLEMENTATION
+
+You are working on my EXISTING SISTec Digital Gate Pass Management System.
+
+I want to implement the following enhancements to the existing Student, TG (Teacher Guardian), and HOD dashboards.
+
+These are modifications to an already functioning application, NOT a request to rebuild the application.
+
+Your first responsibility is to understand the existing codebase, authentication architecture, Firestore database structure, existing user roles, registration workflow, email verification mechanism, gate pass approval lifecycle, and dashboard components.
+
+Do not make assumptions about the existing implementation.
+
+Do not invent collections, fields, status values, routes, or APIs before inspecting the actual code.
+
+Do not replace existing working functionality merely because a different implementation appears easier.
+
+The objective is to implement the requested features while maintaining the stability, security, and existing functionality of the application.
+
+---
+
+# PHASE 0 — MANDATORY CODEBASE AUDIT BEFORE IMPLEMENTATION
+
+Before modifying any files, inspect:
+
+1. Student registration and first-login workflow.
+2. TG registration and first-login workflow.
+3. Existing institutional authentication IDs and password-change enforcement.
+4. Existing recovery-email collection and verification process.
+5. Existing email delivery mechanism, including Brevo if currently used.
+6. Existing email verification action links and redirect handlers.
+7. Existing student and TG profile Firestore documents.
+8. Existing profile immutability and Firestore security rules.
+9. Existing HOD dashboard structure and sidebar navigation.
+10. Existing TG dashboard structure and sidebar navigation.
+11. Existing batch management and archive batch implementation.
+12. Existing student management and TG assignment relationships.
+13. Existing student information vault and profile details visible to HOD.
+14. Existing gate pass request documents and approval statuses.
+15. Existing TG-to-student and TG-to-HOD approval relationships.
+16. Existing history, audit, and filtering functionality.
+17. Existing Firebase Authentication, Firestore, backend APIs, and FCM integration.
+
+Create an internal implementation map before changing code.
+
+Identify which existing components, services, queries, and database fields can be reused.
+
+If an existing feature already implements part of a requirement, extend it instead of creating a duplicate implementation.
+
+Do not make changes until you understand the data relationships and authorization boundaries.
+
+---
+
+# PHASE 1 — STUDENT AND TG EMAIL VERIFICATION WITHOUT LOSING REGISTRATION DATA
+
+## 1.1 Existing registration flow to preserve
+
+Both Student and TG accounts use institution-generated login IDs.
+
+These institutional IDs are used for authentication and must remain the permanent login identities.
+
+During the first login:
+
+- The user completes the required profile registration.
+- The user provides a personal recovery email address.
+- The user uploads their profile photograph.
+- The recovery email must be verified.
+- Profile registration is completed only after successful email verification.
+
+The recovery email is exclusively for account recovery and verification.
+
+It must NOT become the user's authentication ID.
+
+Do not change the existing institutional login system.
+
+Do not allow authentication through the recovery email.
+
+Do not change mandatory first-login password-change enforcement.
+
+## 1.2 Remove manual verification-link handling
+
+Currently, the registration workflow has an inconvenient manual verification process.
+
+Remove the requirement for users to manually copy and paste verification links or codes.
+
+Implement a proper email-click verification experience.
+
+Required workflow:
+
+1. Student or TG enters all required profile information.
+2. Student or TG uploads their profile photograph.
+3. User submits the registration form.
+4. The system validates the submitted information.
+5. The system securely preserves the complete registration draft.
+6. A verification email is sent to the supplied recovery email.
+7. User opens the email and clicks the verification link.
+8. The verification action is processed automatically.
+9. The user is redirected to the same registration page.
+10. The application recognizes successful verification.
+11. The previously entered registration information is restored.
+12. The uploaded profile photograph is also restored.
+13. The user can review the information and complete registration without filling the form again.
+
+The user must not be asked to manually copy and paste a verification link, code, or token.
+
+## 1.3 Critical bug: registration form data disappears after email verification
+
+This is a high-priority bug to fix.
+
+Currently, after submitting registration and clicking the email verification link, the user returns to the application but previously entered information disappears.
+
+The user is forced to fill the entire form again.
+
+This must be eliminated.
+
+Preserve ALL registration information across the external email verification redirect, including:
+
+- Student/TG name.
+- Institutional login ID.
+- Branch or department, wherever applicable.
+- Phone number and other existing profile fields.
+- Recovery email.
+- Uploaded profile photograph.
+- Any other fields already present in the existing registration form.
+
+Do not preserve only the text fields and forget the photograph.
+
+### Required implementation considerations
+
+First inspect the current registration and verification implementation to identify why the form state is being lost.
+
+Determine whether the current flow uses:
+
+- Firebase email verification.
+- Custom verification tokens.
+- Brevo transactional email.
+- A backend verification endpoint.
+- Firebase action links.
+- A custom email action handler.
+
+Do not assume that Firebase's standard sendEmailVerification method verifies an alternate recovery email when the Firebase Auth email is the synthetic institutional login ID.
+
+The verification must apply to the actual personal recovery email supplied by the student or TG.
+
+Implement a secure and durable draft-preservation mechanism compatible with the existing architecture.
+
+The mechanism must preserve the draft across a complete browser redirect and page reload.
+
+If local browser persistence is used, account for the uploaded photograph separately; a File object or in-memory React state cannot be relied upon to survive a redirect.
+
+If a server-side pending registration draft is more appropriate, use a securely scoped, temporary draft associated with the authenticated account and a high-entropy, short-lived verification reference.
+
+For any temporary server-side draft:
+
+- Restrict access to the correct user.
+- Do not expose sensitive profile information through URL parameters.
+- Never place passwords, private credentials, or raw personal information in verification URLs.
+- Apply expiry and cleanup to abandoned drafts.
+- Prevent another user from accessing or completing the draft.
+- Ensure a verification link cannot be reused indefinitely.
+
+Use the existing photo storage strategy where possible. Do not introduce Firebase Storage or another paid service without first checking the existing architecture and its deployment constraints.
+
+### Verification link behavior
+
+The email verification link must:
+
+- Use HTTPS in production.
+- Open the application's intended verification handler.
+- Validate the one-time verification token.
+- Verify the recovery email associated with the correct account and registration draft.
+- Prevent token replay.
+- Redirect to the correct Student or TG registration route.
+- Restore the correct pending draft.
+- Display a clear successful-verification message.
+
+If verification expires, provide a controlled resend-verification flow without discarding the draft.
+
+Do not display a false success message before the backend confirms verification.
+
+## 1.4 Recovery email immutability
+
+After successful profile registration:
+
+- The recovery email must be marked verified.
+- The verified recovery email must remain the one originally provided at registration.
+- Students and TGs must not be able to change it through profile editing.
+- The existing profile must not be recreated to bypass verification.
+- Do not allow an unverified email to be used for password recovery.
+
+Do not accidentally make other immutable profile fields editable.
+
+## 1.5 Profile immutability after registration
+
+Once a Student or TG successfully completes first-login profile registration:
+
+- Their profile becomes finalized.
+- They must not be able to edit or overwrite finalized profile information.
+- They must not be able to change their recovery email.
+- They must not be able to replace their registered profile photograph through normal profile editing.
+- They must not be able to register another profile for the same account.
+- They must not be able to bypass the finalized-profile restriction through direct API calls or Firestore writes.
+
+Enforce this through backend authorization and Firestore security rules, not merely by hiding edit buttons in the frontend.
+
+Preserve legitimate HOD administrative permissions and existing authorized administrative workflows.
+
+---
+
+# PHASE 2 — HOD DASHBOARD CLEANUP AND INFORMATION PRIVACY
+
+## 2.1 Remove Archive Batch functionality completely
+
+I want the unnecessary Archive Batch feature removed.
+
+Inspect the existing implementation and remove the archive batch functionality from every relevant location:
+
+- HOD sidebar.
+- HOD dashboard pages.
+- Batch management screens.
+- Action menus.
+- Buttons and dialogs.
+- Related frontend components.
+- Related routes.
+- Related API endpoints.
+- Unnecessary archive-specific services and state.
+- Related permissions and UI references.
+
+Remove the feature completely from the user-facing application.
+
+IMPORTANT:
+
+Do not accidentally remove normal batch management functionality.
+
+Preserve:
+
+- Create Batch.
+- Existing batch listing.
+- Student import/provisioning.
+- Existing batch-to-student relationships.
+- Any legitimate batch operations unrelated to archiving.
+
+Do not delete existing student accounts, batch records, or historical gate pass records simply because the archive feature is being removed.
+
+Do not perform destructive database migrations.
+
+---
+
+## 2.2 Remove all internal technical information from user-facing dashboards
+
+The HOD dashboard currently contains unnecessary technical information that should never be exposed to ordinary application users.
+
+Immediately remove and hide all user-facing references to:
+
+- Firebase project settings.
+- Firebase project identifiers.
+- Firestore database configuration.
+- Firebase Authentication implementation details.
+- Brevo configuration.
+- Email provider configuration.
+- FCM implementation details.
+- VAPID configuration.
+- Service-account information.
+- Backend environment variables.
+- API configuration.
+- Database implementation details.
+- Developer notes.
+- Technical warnings about the codebase.
+- Internal configuration diagnostics.
+- Potential implementation risks.
+- Deployment configuration.
+- Internal debugging information.
+- Any other infrastructure or developer-only technical details.
+
+Inspect the entire HOD interface, including:
+
+- Home dashboard.
+- Sidebar.
+- Settings.
+- Profile and account screens.
+- Information cards.
+- System status panels.
+- Alerts.
+- Tooltips.
+- Modals.
+- Footer sections.
+- Help and support areas.
+
+These technical details must not be visible to HOD, Student, or TG users.
+
+Do not confuse internal technical diagnostics with legitimate operational information.
+
+For example, a HOD may see whether a gate pass request is pending or approved, but must not see Firebase credentials or backend configuration details.
+
+Keep detailed technical logs exclusively in protected server-side logs accessible to authorized developers.
+
+Do not expose secrets or internal stack traces through frontend responses.
+
+---
+
+# PHASE 3 — HOD PENDING APPROVAL DASHBOARD REDESIGN
+
+I want the HOD pending approval interface to become a structured, efficient, row-wise management dashboard.
+
+The purpose is to allow HOD to identify pending requests quickly and open the relevant gate pass before making the final approval decision.
+
+## 3.1 Row-wise pending approval layout
+
+Replace the existing unnecessarily large or inconvenient pending-request presentation with a structured table.
+
+Each pending HOD approval must appear as an individual row.
+
+Include relevant information from the existing request and user records, such as:
+
+1. Student Name.
+2. Student Institutional ID / Email.
+3. Branch.
+4. Assigned TG Name.
+5. TG Approval Status.
+6. Request Date.
+7. Requested Departure Date/Time, if applicable.
+8. Current Approval Status.
+9. Final Action.
+
+Use the actual available fields from the existing database.
+
+Do not display fabricated information or invent missing values.
+
+The final column must contain an **Open Pass** action.
+
+## 3.2 Open Pass and final approval workflow
+
+When HOD clicks Open Pass:
+
+- Open the complete gate pass details.
+- Display the existing student information.
+- Display the purpose/reason for leaving.
+- Display departure and return details, wherever applicable.
+- Display the relevant TG approval information.
+- Display the existing supporting details.
+- Provide the final HOD approval action.
+
+HOD must review the request before approving it.
+
+Preserve the existing approval mechanism and authorization checks.
+
+Do not create a new approval process alongside the existing one.
+
+## 3.3 Automatic removal after approval
+
+Once HOD successfully approves a request:
+
+- Update the existing authoritative request status.
+- Ensure the operation is committed successfully.
+- Remove the request from the HOD Pending Approval list automatically.
+- Update the dashboard in real time.
+- Ensure the same request appears in the appropriate history view.
+- Prevent duplicate approvals or repeated submissions.
+
+Use existing Firestore realtime listeners if already implemented.
+
+Do not simply hide the row locally without updating the database.
+
+If the approval operation fails, retain the request in the pending list and display an appropriate error.
+
+## 3.4 Search functionality
+
+Add a search bar above the pending approval table.
+
+HOD must be able to search pending requests using:
+
+- Student name.
+- Student institutional email/login ID.
+- Student branch.
+- Assigned TG name.
+
+Search must be case-insensitive and handle partial matches.
+
+Search should work together with the existing pending-approval data.
+
+When the search input is cleared, all eligible pending HOD approval requests must reappear.
+
+Do not query the entire database unnecessarily on every keystroke.
+
+Use the existing data model and appropriate indexed queries or safe client-side filtering of already-authorized data.
+
+## 3.5 Dashboard usability
+
+Ensure:
+
+- Table headers are clear.
+- Important statuses are visually distinguishable.
+- Long names and institutional IDs do not break the layout.
+- Loading states are visible.
+- Empty states are meaningful.
+- Errors are handled.
+- Pagination or controlled loading is used if the request volume requires it.
+
+The HOD dashboard is primarily intended for laptop and desktop use.
+
+Maintain a polished, professional college administration interface.
+
+Do not unnecessarily redesign unrelated HOD dashboard sections.
+
+---
+
+# PHASE 4 — NEW HOD GATE PASS HISTORY
+
+Add a dedicated **Gate Pass History** section to the HOD dashboard's left sidebar.
+
+This must be separate from the Pending Approval screen.
+
+The purpose is to give HOD a centralized view of gate pass requests across the college.
+
+## 4.1 History data
+
+HOD must be able to inspect all authorized gate pass request records, including:
+
+- Approved requests.
+- Requests pending TG approval.
+- Requests approved by TG and awaiting HOD approval.
+- Requests already approved by HOD.
+
+If the existing system supports additional legitimate lifecycle states, preserve their correct meaning.
+
+Do not invent new statuses.
+
+The history must be based on the authoritative existing gate pass records, not a separately maintained copy.
+
+Display the complete relevant request information using the existing Open Pass/details functionality.
+
+## 4.2 History filters
+
+Implement the following filters:
+
+1. Student Name.
+2. Branch.
+3. Assigned TG.
+4. Date From.
+5. Date To.
+6. Status.
+
+Status filter must support:
+
+- Approved.
+- Pending.
+
+Use the existing application status model to define these categories accurately.
+
+In particular, distinguish TG approval from final HOD approval. A request approved by TG but not yet approved by HOD must not be incorrectly labelled as finally approved.
+
+If the existing schema contains multiple pending stages, map them correctly without changing stored historical records.
+
+## 4.3 Filter behavior
+
+All selected filters must work together.
+
+Example:
+
+If HOD selects:
+
+- Branch = AI & DS.
+- TG = TG A.
+- Date From = selected start date.
+- Date To = selected end date.
+- Status = Approved.
+
+Then display only the requests matching ALL selected conditions.
+
+Requirements:
+
+- Filters must remain active until changed or cleared.
+- Changing one filter must not reset unrelated filters.
+- Clearing one filter must not clear all other filters.
+- Provide a Clear All option.
+- Date From and Date To must work correctly.
+- Include the selected boundary dates.
+- Handle timezone consistently with the existing application's date handling.
+- Do not silently exclude requests because of timestamp conversion errors.
+
+The results must update correctly when the underlying request records change.
+
+Use the existing Firestore realtime architecture where appropriate.
+
+## 4.4 History security
+
+HOD can view college-wide authorized gate pass history.
+
+Students and TGs must not gain access to this college-wide history through manipulated URLs, direct API requests, or modified frontend state.
+
+Enforce access through backend authorization and Firestore security rules.
+
+---
+
+# PHASE 5 — TG DASHBOARD: VIEW STUDENTS FEATURE
+
+Add a separate **View Students** feature to the TG dashboard's left sidebar.
+
+The purpose is to allow each TG to view the students assigned to their own group.
+
+This should provide a student-management experience similar to the existing HOD Manage Students interface.
+
+## 5.1 Student listing
+
+The TG must be able to view all students assigned to that particular TG.
+
+Display relevant existing student profile information, such as:
+
+- Student name.
+- Institutional login ID.
+- Branch.
+- Student profile photograph.
+- Verified recovery email, if permitted by the existing administrative information-access policy.
+- Other existing authorized profile fields.
+
+Use the same polished presentation and information organization as the HOD Manage Students feature.
+
+Do not create duplicate student profiles.
+
+Do not create a separate TG-specific copy of the student database.
+
+## 5.2 Student information vault
+
+The HOD currently has access to detailed student information through the existing student management/vault functionality.
+
+Implement equivalent student-detail viewing capability for TG.
+
+When a TG opens an assigned student's profile, the TG should be able to inspect the authorized information already available through the HOD student information view.
+
+However, this is a strictly scoped permission.
+
+A TG may only view students who are actually assigned to that TG according to the authoritative database relationship.
+
+The TG must never be able to:
+
+- View another TG's students.
+- View unassigned students.
+- Change student profile details.
+- Edit the student's recovery email.
+- Change the student's password.
+- Access HOD-only administrative controls.
+- Modify student account roles or assignments without existing authorization.
+
+Do not expose passwords, authentication secrets, service-account information, or other credentials in the student vault.
+
+If some existing HOD-only field is not appropriate for TG access, retain its restriction and document that permission boundary.
+
+## 5.3 Real-time assignment correctness
+
+If a student's TG assignment changes through an authorized HOD operation:
+
+- The student's listing must update correctly.
+- The previous TG must no longer have access to the student through the TG interface.
+- The newly assigned TG must gain the appropriate access.
+- Previously loaded cached data must not continue exposing the reassigned student's information.
+
+The backend must verify current assignments, not merely trust a student list stored in the browser.
+
+---
+
+# PHASE 6 — TG GATE PASS HISTORY
+
+Add a separate **Gate Pass History** feature to the TG dashboard's left sidebar.
+
+This is a TG-specific history view, not a copy of the HOD's college-wide history.
+
+## 6.1 Scope of records
+
+A TG can see gate pass requests belonging only to students currently assigned to that TG, subject to the existing application authorization rules.
+
+Do not expose requests from other TG groups.
+
+Use the authoritative existing gate pass records.
+
+## 6.2 TG history filters
+
+Implement the following filters:
+
+1. Branch.
+2. Date From.
+3. Date To.
+4. Status.
+
+Status options must support:
+
+- Pending.
+- Approved.
+- HOD Approved.
+
+IMPORTANT: Inspect the actual existing request status model before mapping these labels.
+
+The intended distinction is:
+
+- Pending: Request is still awaiting the relevant approval stage.
+- Approved: TG has approved the request, but final HOD approval has not yet been completed.
+- HOD Approved: Final HOD approval has been completed.
+
+If the existing database uses different status values, map the displayed labels to the actual authoritative states without rewriting or corrupting historical records.
+
+Do not interpret a TG-approved request as HOD-approved.
+
+## 6.3 TG history filter behavior
+
+All filters must work together.
+
+For example:
+
+Branch + Date From + Date To + Status.
+
+Results must reflect all selected criteria simultaneously.
+
+Requirements:
+
+- Filters persist until changed or cleared.
+- Changing one filter must not reset another.
+- Provide Clear All.
+- Date ranges include both selected boundary dates.
+- Use consistent timezone handling.
+- Empty results must show a proper message.
+- Realtime changes must be reflected correctly.
+
+## 6.4 TG access boundaries
+
+Enforce all access restrictions on the server and database rules.
+
+The TG must not be able to manipulate query parameters or API requests to retrieve:
+
+- Another TG's requests.
+- Unassigned students' requests.
+- College-wide history.
+- HOD-only administrative records.
+
+Do not rely on frontend filtering as a security mechanism.
+
+---
+
+# PHASE 7 — DATA CONSISTENCY AND ARCHITECTURE REQUIREMENTS
+
+All new features must reuse the existing database and application architecture.
+
+Do not create duplicate sources of truth.
+
+Specifically:
+
+1. Existing student profiles remain authoritative.
+2. Existing TG profiles remain authoritative.
+3. Existing TG-student assignments remain authoritative.
+4. Existing gate pass requests remain authoritative.
+5. Existing approval status fields remain authoritative.
+6. Existing authentication UIDs remain authoritative.
+7. Existing timestamps and audit records must be preserved.
+
+Do not introduce new status values without a documented need.
+
+Do not rename existing fields simply to make the new frontend easier.
+
+If any schema change is genuinely required:
+
+- Explain why.
+- Make it backward-compatible.
+- Provide a safe migration strategy.
+- Preserve historical records.
+- Update security rules and indexes.
+- Do not perform destructive migrations.
+- Ensure old application records continue to work.
+
+For Firestore:
+
+- Avoid unnecessary full-collection reads.
+- Use appropriate indexes.
+- Handle Firestore query limitations.
+- Use pagination where required.
+- Use server timestamps for authoritative actions.
+- Avoid unbounded listeners.
+- Unsubscribe from listeners when components unmount or users change.
+- Avoid duplicate listeners and memory leaks.
+
+For approval operations:
+
+- Prevent duplicate approval.
+- Verify the current request status before transition.
+- Use a transaction or secure server-side conditional update where necessary.
+- Preserve audit events.
+- Ensure the dashboard updates only after the authoritative operation succeeds.
+
+---
+
+# PHASE 8 — AUTHORIZATION AND SECURITY AUDIT
+
+This phase is mandatory because the new TG student-management and history features introduce additional data-access permissions.
+
+Verify the following:
+
+### HOD
+
+- Can view authorized college-wide student records.
+- Can view authorized college-wide gate pass history.
+- Can view HOD pending approvals.
+- Can perform existing final approval actions.
+- Cannot expose infrastructure credentials through the interface.
+
+### TG
+
+- Can view only assigned students.
+- Can view only authorized details of assigned students.
+- Can view only their group's gate pass history.
+- Can approve requests assigned to them according to existing rules.
+- Cannot perform HOD final approvals.
+- Cannot access another TG's records.
+- Cannot edit immutable student profiles.
+
+### Student
+
+- Can access only their own profile and authorized gate pass records.
+- Cannot access HOD or TG dashboards.
+- Cannot access another student's profile or history.
+- Cannot modify finalized profile information.
+
+### Email verification
+
+- A verification token must be tied to the correct user and recovery email.
+- Verification tokens must expire and be single-use.
+- Unverified recovery emails must not be accepted for recovery.
+- Verification must not grant a user another account's permissions.
+- Do not store plaintext passwords or secrets in Firestore.
+
+Review Firestore rules and backend authorization together.
+
+Admin SDK operations bypass Firestore Security Rules, so every privileged backend operation must independently validate the caller's identity and role.
+
+Do not weaken existing security rules to make new screens work.
+
+---
+
+# PHASE 9 — UI/UX REQUIREMENTS
+
+Maintain a sophisticated, professional institutional design consistent with the existing SISTec Digital Gate Pass System.
+
+HOD dashboard:
+
+- Optimized primarily for laptop and desktop.
+- Professional row-wise approval table.
+- Clear search and filter controls.
+- Easy-to-read approval statuses.
+- Separate Gate Pass History navigation item.
+
+TG dashboard:
+
+- Fully responsive for laptop and mobile.
+- New View Students navigation item.
+- New Gate Pass History navigation item.
+- Organized student listing and detailed student view.
+- Clear history filtering.
+
+All dashboards:
+
+- Consistent spacing and typography.
+- Responsive layouts.
+- Loading skeletons or indicators.
+- Proper empty states.
+- Error states with actionable messages.
+- Confirmation for sensitive operations.
+- No unnecessary technical information.
+- No broken navigation.
+- No duplicate sidebar items.
+- No dead buttons or non-functional controls.
+
+Do not redesign unrelated screens or replace existing branding.
+
+---
+
+# PHASE 10 — TESTING AND REGRESSION PREVENTION
+
+Do not finish implementation merely because the application builds.
+
+Perform a structured test of all changed functionality.
+
+## A. Registration tests
+
+1. Student enters all profile fields and uploads a photograph.
+2. Student submits registration.
+3. Verification email is received at the personal recovery email.
+4. Student clicks the verification link.
+5. Student is redirected to the registration page.
+6. All previous fields are restored.
+7. Photograph is restored.
+8. Student completes registration.
+9. Profile becomes finalized.
+10. Student cannot edit finalized profile information.
+11. Student cannot change the verified recovery email.
+
+Repeat the same complete workflow for TG.
+
+Also test:
+
+- Expired verification link.
+- Reused verification link.
+- Invalid verification token.
+- Resend verification.
+- Browser refresh during the process.
+- Browser tab closure and reopening.
+- Verification link opened in a different browser context, if supported.
+- Network failure during verification.
+- Failed profile finalization after successful email verification.
+
+No scenario should silently destroy a valid registration draft.
+
+## B. HOD tests
+
+1. Archive Batch is no longer available anywhere in the HOD interface.
+2. Normal batch creation and management still work.
+3. Technical configuration information is hidden from all user-facing screens.
+4. Pending approvals appear in rows.
+5. Search works using name, branch, TG, and institutional email.
+6. Open Pass displays the correct request.
+7. HOD can perform final approval.
+8. Approved request disappears from Pending Approval.
+9. Approved request appears in Gate Pass History.
+10. All HOD filters work individually and together.
+11. Clear All restores the unfiltered history.
+
+## C. TG tests
+
+1. View Students appears in the TG sidebar.
+2. Only assigned students are visible.
+3. Student detail/vault view displays authorized information.
+4. Direct requests for another TG's students are denied.
+5. Reassignment removes access from the old TG.
+6. Reassignment grants access to the new TG.
+7. TG Gate Pass History shows only authorized requests.
+8. Branch filter works.
+9. Date From and Date To work.
+10. Pending status is correctly mapped.
+11. TG Approved status is correctly mapped.
+12. HOD Approved status is correctly mapped.
+13. Multiple filters work together.
+14. Clear All restores all authorized records.
+
+## D. Existing system regression tests
+
+Confirm that all of these remain operational:
+
+- Student login.
+- TG login.
+- HOD login.
+- Mandatory first-login password change.
+- Profile completion.
+- Gate pass creation.
+- TG approval.
+- HOD final approval.
+- FCM notification routing.
+- Existing audit trail.
+- Existing student and TG account provisioning.
+- Existing batch relationships.
+- Existing Firestore data.
+- Logout and session handling.
+
+Ensure that no new notification is sent to an unauthorized role.
+
+The notification routing must remain:
+
+Student creates request → ONLY concerned TG.
+
+TG approves → ONLY concerned HOD.
+
+HOD approves → ONLY concerned Student.
+
+---
+
+# PHASE 11 — DEPLOYMENT SAFETY AND FINAL REPORT
+
+Before completing:
+
+1. Run the production build.
+2. Run lint and available automated tests.
+3. Check for TypeScript errors.
+4. Check for broken imports.
+5. Check browser console errors.
+6. Check backend runtime logs.
+7. Check Firestore permission errors.
+8. Check missing Firestore indexes.
+9. Check all changed routes.
+10. Verify that the deployment configuration remains compatible with the existing hosting platform.
+
+Do not overwrite production data during testing.
+
+Do not create real test approvals in live student records without an explicit test environment or authorized test accounts.
+
+Use a staging environment or isolated test records wherever possible.
+
+Provide a final implementation report containing:
+
+- Features implemented.
+- Existing files reused.
+- Files created.
+- Files modified.
+- Existing database fields reused.
+- Any schema changes.
+- Security-rule changes.
+- Backend/API changes.
+- Email verification changes.
+- Build and test results.
+- Any deployment settings I must configure manually.
+- Remaining issues or limitations.
+
+Clearly distinguish between tests completed locally and functionality actually verified in production.
+
+If something cannot be implemented safely without additional information or configuration, stop that specific change and explain the blocker rather than introducing a risky workaround.
+
+# FINAL NON-NEGOTIABLE INSTRUCTIONS
+
+- Do not rebuild the application.
+- Do not migrate to another database.
+- Do not replace Firebase Authentication.
+- Do not replace Firestore.
+- Do not remove working gate pass functionality.
+- Do not change institutional login IDs.
+- Do not make recovery email the login identity.
+- Do not weaken authentication or authorization.
+- Do not make finalized Student/TG profiles editable.
+- Do not expose technical configuration to users.
+- Do not duplicate existing collections or sources of truth.
+- Do not silently change approval statuses.
+- Do not grant TG college-wide access.
+- Do not break FCM notification routing.
+- Do not delete historical records.
+- Do not claim a feature is working without testing it.
+
+Implement these requirements in controlled stages, verify each stage, and preserve all existing working functionality.
+
+The priority is a stable, secure, maintainable production application—not simply completing the visible UI changes.

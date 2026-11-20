@@ -214,7 +214,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
       }
     } catch (err: unknown) {
       setParseError(
-        err instanceof Error ? err.message : 'Failed to provision Firebase Auth accounts.'
+        err instanceof Error ? err.message : 'Failed to provision institutional accounts.'
       );
     } finally {
       setIsProcessing(false);
@@ -248,7 +248,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
             <div>
               <h3 className="font-bold text-lg leading-tight">{modalTitle}</h3>
               <p className="text-xs text-slate-300">
-                Create real Firebase Auth Email/Password accounts via Excel (.xlsx / .csv)
+                Create institutional login accounts via Excel (.xlsx / .csv)
               </p>
             </div>
           </div>
@@ -298,12 +298,12 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
               <CheckCircle2 className="w-12 h-12 text-emerald-600 mx-auto" />
               <div>
                 <h4 className="text-lg font-bold text-emerald-900">
-                  Provisioned {provisionedCredentials.length} Real Firebase Auth Account(s)
+                  Provisioned {provisionedCredentials.length} Institutional Account(s)
                 </h4>
                 <p className="text-xs text-emerald-700 mt-1">
                   {failedRecords.length > 0
                     ? `${failedRecords.length} record(s) failed and were excluded from the credential export.`
-                    : 'All valid rows created real Email/Password credentials in Firebase Authentication and Firestore.'}
+                    : 'All valid rows created active institutional login credentials.'}
                 </p>
               </div>
 
@@ -322,7 +322,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                 <ShieldAlert className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
                 <div>
                   <strong className="font-semibold block">Confidentiality Warning:</strong>
-                  Initial passwords are NOT saved in Firestore or logs. Download this spreadsheet now; users will be forced to change their password on first login.
+                  Initial passwords are not stored in the system database or activity logs. Download this spreadsheet now; users will be required to change their password on first login.
                 </div>
               </div>
 
@@ -396,7 +396,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
                     </svg>
                     <p className="text-xs font-semibold">
-                      Creating Firebase Authentication accounts &amp; Firestore records…
+                      Creating institutional accounts and directory records…
                     </p>
                   </div>
                 ) : (

@@ -71,10 +71,10 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
     try {
       const result = await authService.purgeTGAccountByHOD(purgeConfirmTarget.uid);
       const authSuffix = result.authDeleted
-        ? 'Firebase Authentication credential was also permanently deleted.'
-        : 'All Firestore TG user, invite, profile, directory, and pending queue references were deleted and login access is permanently blocked.';
+        ? 'Portal authentication credentials were also permanently removed.'
+        : 'All TG portal records and directory references were deleted and login access is permanently blocked.';
       setPurgeSuccess(
-        `Permanently purged ${purgeConfirmTarget.fullName} (${purgeConfirmTarget.loginId}) — removed ${result.purgedFirestoreDocs} database record(s). ${authSuffix}`
+        `Permanently purged ${purgeConfirmTarget.fullName} (${purgeConfirmTarget.loginId}) — removed ${result.purgedFirestoreDocs} record(s). ${authSuffix}`
       );
       setPurgeConfirmTarget(null);
       if (activeVaultTG?.uid === purgeConfirmTarget.uid) {
@@ -464,7 +464,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
                       Confirm Permanent Purge of {purgeConfirmTarget.fullName} ({purgeConfirmTarget.loginId})
                     </div>
                     <p className="text-rose-800 font-medium">
-                      This will permanently delete all database records for this TG (`users`, `invites`, `tgProfiles`, `tgDirectory`, and any pending TG queue items) and delete their Firebase Authentication account when Admin SDK credentials are configured. This cannot be undone.
+                      This will permanently delete all portal records and directory assignments for this Teacher Guardian and remove their institutional sign-in access. This cannot be undone.
                     </p>
                     <div className="flex justify-end gap-2">
                       <button

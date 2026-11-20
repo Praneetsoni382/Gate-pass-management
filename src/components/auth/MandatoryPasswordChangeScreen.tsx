@@ -45,7 +45,7 @@ export const MandatoryPasswordChangeScreen: React.FC<MandatoryPasswordChangeScre
       );
       onPasswordChanged();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update Firebase Auth password.';
+      const msg = err instanceof Error ? err.message : 'Failed to update institutional password.';
       if (msg === 'REAUTH_REQUIRED') {
         setNeedsReauth(true);
         setError(
@@ -89,7 +89,7 @@ export const MandatoryPasswordChangeScreen: React.FC<MandatoryPasswordChangeScre
             <ShieldAlert className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
             <div>
               <strong className="block font-bold">Action Required for {currentUser.loginId}</strong>
-              You signed in with a temporary HOD-issued password. You must set a new permanent Firebase Authentication password before accessing the portal.
+              You signed in with a temporary HOD-issued password. Set a new permanent password for your institutional account before accessing the portal.
             </div>
           </div>
 
@@ -147,7 +147,7 @@ export const MandatoryPasswordChangeScreen: React.FC<MandatoryPasswordChangeScre
             disabled={saving}
             className="w-full py-3 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-50 text-sm"
           >
-            <span>{saving ? 'Updating Firebase Auth…' : 'Update Password & Continue'}</span>
+            <span>{saving ? 'Updating Password…' : 'Update Password & Continue'}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>

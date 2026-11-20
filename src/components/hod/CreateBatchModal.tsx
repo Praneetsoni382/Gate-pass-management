@@ -11,7 +11,6 @@ import {
   GraduationCap,
   Info,
   ArrowLeft,
-  Archive,
 } from 'lucide-react';
 import { AcademicBatch, UserAccount } from '../../types';
 import {
@@ -51,8 +50,6 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
 }) => {
   const [selectedChoice, setSelectedChoice] = useState<'STUDENT' | 'TG' | null>(null);
   const [batchNumberInput, setBatchNumberInput] = useState<string>(batches[0]?.name || '2025-29');
-  const [showArchiveDrawer, setShowArchiveDrawer] = useState(false);
-  const [archivingId, setArchivingId] = useState<string | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -80,7 +77,6 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
     setParseError(null);
     setProvisionedCredentials(null);
     setFailedRecords([]);
-    setShowArchiveDrawer(false);
   };
 
   const handleClose = () => {
@@ -223,7 +219,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
       setFailedRecords(res.failed);
     } catch (err: unknown) {
       setParseError(
-        err instanceof Error ? err.message : 'Failed to provision Firebase Auth accounts.'
+        err instanceof Error ? err.message : 'Failed to provision institutional accounts.'
       );
     } finally {
       setIsProcessing(false);
@@ -233,18 +229,6 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
   const handleDownloadCredentials = async () => {
     if (provisionedCredentials && provisionedCredentials.length > 0) {
       await excelService.exportCredentialsExcel(provisionedCredentials, provisionedRole);
-    }
-  };
-
-  const handleArchiveBatch = async (batch: AcademicBatch) => {
-    setParseError(null);
-    setArchivingId(batch.id);
-    try {
-      await batchService.archiveBatch(batch.id, batch.name, hodUid, hodName);
-    } catch (err: unknown) {
-      setParseError(err instanceof Error ? err.message : 'Failed to archive batch.');
-    } finally {
-      setArchivingId(null);
     }
   };
 
@@ -286,7 +270,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                   : 'Teacher Guardian Provisioning'}
               </h3>
               <p className="text-xs text-slate-300">
-                Real Firebase Authentication account generation without stored plaintext passwords
+                Institutional account generation with mandatory first-login password setup
               </p>
             </div>
           </div>
@@ -306,12 +290,12 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
               <CheckCircle2 className="w-12 h-12 text-emerald-600 mx-auto" />
               <div>
                 <h4 className="text-lg font-bold text-emerald-900 tabular-nums">
-                  Provisioned {provisionedCredentials.length} Firebase Auth Account(s)
+                  Provisioned {provisionedCredentials.length} Institutional Account(s)
                 </h4>
                 <p className="text-xs text-emerald-700 mt-1">
                   {failedRecords.length > 0
                     ? `${failedRecords.length} record(s) failed and were excluded from the credential export.`
-                    : 'All valid rows created real Email/Password credentials in Firebase Authentication and Firestore.'}
+                    : 'All valid rows created active institutional login credentials.'}
                 </p>
               </div>
 
@@ -359,7 +343,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                 <ShieldAlert className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
                 <div>
                   <strong className="font-semibold block">Controlled Temporary Credential Export:</strong>
-                  Initial passwords are NOT saved in Firestore or audit logs. Download the Excel file now; accounts require password rotation on first login.
+                  Initial passwords are not stored in the system database or activity logs. Download the Excel file now; users must change their password on first login.
                 </div>
               </div>
 
@@ -418,55 +402,11 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                   <div>
                     <div className="font-bold text-slate-900 text-base">TGs</div>
                     <p className="text-xs text-slate-500 mt-1">
-                      Upload Teacher Guardian roster with TG Name and generate <span className="font-mono">@tg.com</span> Firebase Auth accounts.
+                      Upload Teacher Guardian roster with TG Name and generate <span className="font-mono">@tg.com</span> institutional accounts.
                     </p>
                   </div>
                 </button>
               </div>
-
-              {batches.length > 0 && (
-                <div className="pt-2 border-t border-slate-200">
-                  <button
-                    type="button"
-                    onClick={() => setShowArchiveDrawer(!showArchiveDrawer)}
-                    className="text-xs font-semibold text-slate-600 hover:text-slate-900 flex items-center gap-1.5"
-                  >
-                    <Archive className="w-3.5 h-3.5" />
-                    <span>
-                      {showArchiveDrawer
-                        ? 'Hide Existing Academic Batches'
-                        : `Manage Existing Batches (${batches.length})`}
-                    </span>
-                  </button>
-
-                  {showArchiveDrawer && (
-                    <div className="mt-3 space-y-2 max-h-44 overflow-y-auto">
-                      {batches.map((b) => (
-                        <div
-                          key={b.id}
-                          className="flex items-center justify-between px-3 py-2 border border-slate-200 rounded-xl text-xs"
-                        >
-                          <div>
-                            <span className="font-semibold text-slate-900">{b.name}</span>
-                            <span className="text-slate-400 mx-1.5">·</span>
-                            <span className="text-slate-500">{b.status}</span>
-                          </div>
-                          {b.status === 'ACTIVE' && (
-                            <button
-                              type="button"
-                              disabled={archivingId === b.id}
-                              onClick={() => handleArchiveBatch(b)}
-                              className="px-2.5 py-1 border border-slate-300 hover:bg-amber-50 hover:text-amber-800 rounded-lg font-medium disabled:opacity-50"
-                            >
-                              {archivingId === b.id ? 'Archiving…' : 'Archive'}
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           ) : (
             /* Step 2: Selected Workflow (Students or TGs) */
@@ -519,7 +459,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                     </>
                   ) : (
                     <>
-                      Upload Excel (.xlsx / .csv) with a <strong>TG Name</strong> column (supports Name / Full Name / Faculty Name variations). Creates separate <span className="font-mono">@tg.com</span> Firebase Auth credentials.
+                      Upload Excel (.xlsx / .csv) with a <strong>TG Name</strong> column (supports Name / Full Name / Faculty Name variations). Creates separate <span className="font-mono">@tg.com</span> institutional login credentials.
                     </>
                   )}
                 </div>
@@ -540,7 +480,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                   <div className="flex flex-col items-center gap-3 text-blue-700">
                     <div className="w-7 h-7 border-4 border-blue-600 border-t-transparent rounded-full animate-spin" />
                     <p className="text-xs font-semibold">
-                      Creating Firebase Authentication accounts &amp; Firestore records…
+                      Creating institutional accounts and directory records…
                     </p>
                   </div>
                 ) : (
