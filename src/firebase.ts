@@ -2,6 +2,8 @@ import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   initializeAuth,
+  indexedDBLocalPersistence,
+  browserLocalPersistence,
   inMemoryPersistence,
   Auth,
 } from 'firebase/auth';
@@ -21,8 +23,17 @@ export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 // Initialize Firestore targeting the provisioned named database
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
-// Initialize Auth (Email/Password only; Google Sign-In disabled)
-export const auth = getAuth(app);
+// Initialize Auth with explicit device-local persistence (IndexedDB -> localStorage fallback)
+// so returning users on this device enter directly into their own active session
+export const auth: Auth = (() => {
+  try {
+    return initializeAuth(app, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+    });
+  } catch {
+    return getAuth(app);
+  }
+})();
 
 // Initialize Cloud Functions client (note: deployment requires Blaze billing; Spark stays undeployed)
 export const functions = getFunctions(app, 'asia-south1');

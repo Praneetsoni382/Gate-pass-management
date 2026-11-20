@@ -217,6 +217,12 @@ export default function App() {
       setStudentProfile(null);
       setTgProfile(null);
       setAuditLogs([]);
+      setNotifications([]);
+      setInspectPassTarget(null);
+      setHighlightedRequestId(null);
+      setHodSection('HOME');
+      setTgTab('PENDING');
+      setStudentTab('ACTIVE_PASS');
       return;
     }
 

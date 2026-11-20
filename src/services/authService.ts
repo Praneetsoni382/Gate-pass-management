@@ -138,6 +138,29 @@ function mapUserDoc(data: Record<string, unknown>, uid: string): UserAccount {
   };
 }
 
+async function getUserDocWithRetry(userRef: DocumentReference, retries = 2) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await getDoc(userRef);
+    } catch (err) {
+      lastError = err;
+      const code = (err as { code?: string })?.code || '';
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      const isTransient =
+        code === 'unavailable' ||
+        code === 'deadline-exceeded' ||
+        msg.includes('offline') ||
+        msg.includes('network');
+      if (!isTransient || attempt === retries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
 export const authService = {
   subscribeAuthState(
     callback: (result: AuthResolutionResult) => void
@@ -193,7 +216,7 @@ export const authService = {
 
       let userSnap;
       try {
-        userSnap = await getDoc(userRef);
+        userSnap = await getUserDocWithRetry(userRef);
       } catch (error) {
         handleFirestoreError(error, OperationType.GET, `${USERS_COL}/${fbUser.uid}`);
       }
@@ -258,7 +281,7 @@ export const authService = {
     const userRef = doc(db, USERS_COL, fbUser.uid);
     let userSnap;
     try {
-      userSnap = await getDoc(userRef);
+      userSnap = await getUserDocWithRetry(userRef);
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, `${USERS_COL}/${fbUser.uid}`);
     }

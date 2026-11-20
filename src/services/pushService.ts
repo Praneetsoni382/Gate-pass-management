@@ -347,11 +347,22 @@ export const pushService = {
       });
 
       if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
+        const rawText = await resp.text().catch(() => '');
+        let parsedError = '';
+        try {
+          const data = JSON.parse(rawText) as { error?: string; code?: string };
+          parsedError = data.error ? String(data.error) : '';
+        } catch {
+          // Non-JSON response (e.g. proxy/gateway HTML error page)
+        }
+        const detail =
+          parsedError ||
+          (rawText && !rawText.trim().startsWith('<') ? rawText.trim().slice(0, 180) : '') ||
+          `Server returned HTTP ${resp.status} while registering push device.`;
         return {
           ok: false,
           status: 'BACKEND_UNAVAILABLE',
-          message: String(data.error || 'Could not register browser push device with server.'),
+          message: detail,
         };
       }
 
