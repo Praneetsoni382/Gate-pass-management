@@ -84,7 +84,7 @@ export interface RecoveryBackendStatus {
   ok: boolean;
   adminSdkConfigured: boolean;
   emailProviderConfigured: boolean;
-  emailProvider: 'RESEND' | 'SMTP' | null;
+  emailProvider: 'BREVO' | 'RESEND' | 'SMTP' | null;
   missingConfig: string[];
   hmacSecretConfigured: boolean;
 }
@@ -516,13 +516,55 @@ export const authService = {
     redirectOrigin: string;
     usedFallbackAuthDomain: boolean;
     previewHost: string;
+    provider?: 'BREVO' | 'RESEND' | 'SMTP' | 'FIREBASE';
   }> {
     const cleanEmail = recoveryEmail.trim().toLowerCase();
     const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
     const currentOrigin =
       typeof window !== 'undefined' ? window.location.origin : `https://${FIREBASE_AUTH_DOMAIN}`;
-    const recoveryAuth = getRecoveryAuth();
 
+    // 1. Prefer server-configured external email provider (Brevo / Resend / SMTP) when active
+    try {
+      const backendStatus = await this.getRecoveryBackendStatus();
+      if (backendStatus.emailProviderConfigured) {
+        const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+        const resp = await fetch('/api/recovery/send-profile-verification', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify({
+            recoveryEmail: cleanEmail,
+            uid: targetUid,
+            displayName: auth.currentUser?.displayName || '',
+            loginId: auth.currentUser?.email || '',
+            origin: currentOrigin,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(
+            String(data.error || 'Failed to send verification link via external email provider.')
+          );
+        }
+        return {
+          sent: true,
+          redirectOrigin: String(data.redirectOrigin || currentOrigin),
+          usedFallbackAuthDomain: false,
+          previewHost: currentHost,
+          provider: (data.provider as 'BREVO' | 'RESEND' | 'SMTP') || 'BREVO',
+        };
+      }
+    } catch (err) {
+      // If Brevo/provider was configured and explicitly rejected delivery, surface the error clearly
+      if (err instanceof Error && !err.message.includes('Failed to fetch')) {
+        throw err;
+      }
+    }
+
+    // 2. Fallback to Firebase Auth Email Link when no external email provider is configured
+    const recoveryAuth = getRecoveryAuth();
     const buildContinueUrl = (originBase: string) =>
       `${originBase}/?recoveryVerify=1&uid=${encodeURIComponent(targetUid)}&recoveryEmail=${encodeURIComponent(cleanEmail)}`;
 
@@ -536,6 +578,7 @@ export const authService = {
         redirectOrigin: currentOrigin,
         usedFallbackAuthDomain: false,
         previewHost: currentHost,
+        provider: 'FIREBASE',
       };
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
@@ -550,11 +593,12 @@ export const authService = {
           redirectOrigin: fallbackOrigin,
           usedFallbackAuthDomain: true,
           previewHost: currentHost,
+          provider: 'FIREBASE',
         };
       }
       if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
         throw new Error(
-          'Firebase Email Link sign-in is disabled. Enable "Email link (passwordless sign-in)" under Firebase Console → Authentication → Sign-in method → Email/Password.'
+          'Firebase Email Link sign-in is disabled. Configure Brevo (BREVO_API_KEY) on the server OR enable "Email link (passwordless sign-in)" in Firebase Console.'
         );
       }
       if (code === 'auth/too-many-requests' || code === 'auth/quota-exceeded') {
@@ -586,6 +630,31 @@ export const authService = {
     }
   },
 
+  extractBrevoVerificationToken(rawUrl: string): {
+    token: string;
+    recoveryEmail?: string;
+    uid?: string;
+  } | null {
+    const normalized = this.normalizeFirebaseVerificationUrl(rawUrl);
+    if (!normalized) return null;
+    try {
+      const parsed = new URL(normalized);
+      const token = (parsed.searchParams.get('token') || '').trim();
+      const provider = (parsed.searchParams.get('provider') || '').trim().toLowerCase();
+      const isRecoveryVerify = parsed.searchParams.get('recoveryVerify') === '1';
+      if (token && (provider === 'brevo' || isRecoveryVerify)) {
+        return {
+          token,
+          recoveryEmail: (parsed.searchParams.get('recoveryEmail') || '').trim().toLowerCase() || undefined,
+          uid: (parsed.searchParams.get('uid') || '').trim() || undefined,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
   isFirebaseEmailVerificationLink(url: string): boolean {
     if (!url || typeof url !== 'string') return false;
     try {
@@ -598,15 +667,41 @@ export const authService = {
 
   async completeRecoveryEmailLinkVerification(
     recoveryEmail: string,
-    verificationUrl: string
-  ): Promise<{ verifiedEmail: string }> {
+    verificationUrl: string,
+    expectedUid?: string
+  ): Promise<{ verifiedEmail: string; provider?: 'BREVO' | 'FIREBASE' }> {
     const cleanEmail = recoveryEmail.trim().toLowerCase();
     const cleanUrl = this.normalizeFirebaseVerificationUrl(verificationUrl);
-    const recoveryAuth = getRecoveryAuth();
 
+    // 1. Check for Brevo / external server-signed verification link first
+    const brevoParsed = this.extractBrevoVerificationToken(cleanUrl);
+    if (brevoParsed) {
+      const resp = await fetch('/api/recovery/verify-profile-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: brevoParsed.token,
+          recoveryEmail: cleanEmail,
+          uid: expectedUid || brevoParsed.uid || auth.currentUser?.uid || '',
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(
+          String(data.error || 'Could not verify the email verification link. Request a fresh link.')
+        );
+      }
+      return {
+        verifiedEmail: String(data.verifiedEmail || cleanEmail).trim().toLowerCase(),
+        provider: 'BREVO',
+      };
+    }
+
+    // 2. Fallback: Firebase Email Link verification
+    const recoveryAuth = getRecoveryAuth();
     if (!isSignInWithEmailLink(recoveryAuth, cleanUrl)) {
       throw new Error(
-        'The pasted URL is not a valid Firebase email verification link. Right-click "Sign in to ..." in the email → "Copy link address" and paste the full https://... URL.'
+        'The pasted URL is not a valid email verification link. Copy the full verification URL from your email and paste it here.'
       );
     }
 
@@ -625,13 +720,13 @@ export const authService = {
         throw new Error('Verified email address does not match the entered personal recovery email.');
       }
 
-      return { verifiedEmail: confirmedEmail };
+      return { verifiedEmail: confirmedEmail, provider: 'FIREBASE' };
     } catch (err: unknown) {
       await signOut(recoveryAuth).catch(() => {});
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/invalid-action-code' || code === 'auth/expired-action-code') {
         throw new Error(
-          'This Firebase verification link has expired or has already been used. Send a fresh verification link.'
+          'This verification link has expired or has already been used. Send a fresh verification link.'
         );
       }
       if (code === 'auth/invalid-email') {

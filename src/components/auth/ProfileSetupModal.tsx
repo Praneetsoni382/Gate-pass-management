@@ -149,24 +149,24 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     setVerifyingLink(true);
     setError(null);
     authService
-      .completeRecoveryEmailLinkVerification(parsedEmail.data, initialVerificationUrl)
+      .completeRecoveryEmailLinkVerification(parsedEmail.data, initialVerificationUrl, currentUser.uid)
       .then((res) => {
         setVerifiedRecoveryEmail(res.verifiedEmail);
         setInfoNotice(
-          `Personal recovery email (${res.verifiedEmail}) verified via Firebase Email Link! Complete your remaining profile fields and live photo to lock your account.`
+          `Personal recovery email (${res.verifiedEmail}) verified! Complete your remaining profile fields and live photo to lock your account.`
         );
       })
       .catch((err: unknown) => {
         setError(
           err instanceof Error
             ? err.message
-            : 'Could not verify the Firebase email link from the redirect URL.'
+            : 'Could not verify the email link from the redirect URL.'
         );
       })
       .finally(() => {
         setVerifyingLink(false);
       });
-  }, [isOpen, initialVerificationUrl, initialVerificationEmail]);
+  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid]);
 
   // Permanent immutability guard: finalized profiles cannot be reopened/edited
   if (!isOpen || currentUser.profileCompleted) return null;
@@ -200,10 +200,12 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         previewHost: res.previewHost,
       });
       setInfoNotice(
-        `Firebase verification link sent to ${parsedEmail.data}. Open your inbox and either click the link OR copy-paste the verification link URL below.`
+        res.provider === 'BREVO'
+          ? `Verification link sent via Brevo to ${parsedEmail.data}. Open your inbox and click "Verify Recovery Email" (or paste the link below).`
+          : `Verification link sent to ${parsedEmail.data}. Open your inbox and either click the link OR copy-paste the verification link URL below.`
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to send Firebase verification link.');
+      setError(err instanceof Error ? err.message : 'Failed to send verification link.');
     } finally {
       setSendingLink(false);
     }
@@ -229,15 +231,16 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     try {
       const res = await authService.completeRecoveryEmailLinkVerification(
         parsedEmail.data,
-        cleanUrl
+        cleanUrl,
+        currentUser.uid
       );
       setVerifiedRecoveryEmail(res.verifiedEmail);
       setInfoNotice(
-        `Verified! ${res.verifiedEmail} is confirmed via Firebase Email Link. You can now finalize and lock your profile.`
+        `Verified! ${res.verifiedEmail} is confirmed. You can now finalize and lock your profile.`
       );
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : 'Failed to verify the pasted Firebase email link.'
+        err instanceof Error ? err.message : 'Failed to verify the pasted email link.'
       );
     } finally {
       setVerifyingLink(false);

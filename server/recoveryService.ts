@@ -109,11 +109,16 @@ const strongPasswordSchema = z
 
 export interface EmailProviderStatus {
   configured: boolean;
-  provider: 'RESEND' | 'SMTP' | null;
+  provider: 'BREVO' | 'RESEND' | 'SMTP' | null;
   missing: string[];
 }
 
 export function getEmailProviderStatus(): EmailProviderStatus {
+  const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+  if (brevoKey) {
+    return { configured: true, provider: 'BREVO', missing: [] };
+  }
+
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   if (resendKey) {
     return { configured: true, provider: 'RESEND', missing: [] };
@@ -129,8 +134,43 @@ export function getEmailProviderStatus(): EmailProviderStatus {
   return {
     configured: false,
     provider: null,
-    missing: ['RESEND_API_KEY (or SMTP_HOST, SMTP_USER, SMTP_PASS)'],
+    missing: ['BREVO_API_KEY (or RESEND_API_KEY / SMTP_HOST, SMTP_USER, SMTP_PASS)'],
   };
+}
+
+function parseSenderIdentity(): { name: string; email: string; formatted: string } {
+  const explicitEmail = (process.env.BREVO_SENDER_EMAIL || '').trim();
+  const explicitName = (process.env.BREVO_SENDER_NAME || '').trim();
+  const rawFrom = (process.env.EMAIL_FROM || '').trim();
+
+  if (explicitEmail) {
+    const name = explicitName || 'SISTec Digital Gate Pass';
+    return { name, email: explicitEmail, formatted: `${name} <${explicitEmail}>` };
+  }
+
+  if (rawFrom) {
+    const angleMatch = rawFrom.match(/^(.+?)\s*<([^>]+)>$/);
+    if (angleMatch) {
+      const name = angleMatch[1].trim().replace(/^["']|["']$/g, '') || 'SISTec Digital Gate Pass';
+      const email = angleMatch[2].trim();
+      return { name, email, formatted: `${name} <${email}>` };
+    }
+    return {
+      name: explicitName || 'SISTec Digital Gate Pass',
+      email: rawFrom,
+      formatted: `${explicitName || 'SISTec Digital Gate Pass'} <${rawFrom}>`,
+    };
+  }
+
+  if (process.env.SMTP_USER?.trim()) {
+    const email = process.env.SMTP_USER.trim();
+    const name = explicitName || 'SISTec Digital Gate Pass';
+    return { name, email, formatted: `${name} <${email}>` };
+  }
+
+  const fallbackEmail = 'no-reply@sistec.ac.in';
+  const fallbackName = explicitName || 'SISTec Digital Gate Pass';
+  return { name: fallbackName, email: fallbackEmail, formatted: `${fallbackName} <${fallbackEmail}>` };
 }
 
 async function sendTransactionalEmail(params: {
@@ -144,11 +184,35 @@ async function sendTransactionalEmail(params: {
     throw new Error('MISSING_EMAIL_CONFIG');
   }
 
-  const from =
-    (process.env.EMAIL_FROM || '').trim() ||
-    (process.env.SMTP_USER
-      ? `SISTec Digital Gate Pass <${process.env.SMTP_USER.trim()}>`
-      : 'SISTec Digital Gate Pass <no-reply@sistec.ac.in>');
+  const sender = parseSenderIdentity();
+
+  if (status.provider === 'BREVO') {
+    const brevoKey = (process.env.BREVO_API_KEY || '').trim();
+    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': brevoKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender: {
+          name: sender.name,
+          email: sender.email,
+        },
+        to: [{ email: params.to }],
+        subject: params.subject,
+        textContent: params.text,
+        htmlContent: params.html,
+      }),
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      throw new Error(`Email delivery rejected by Brevo (${resp.status}): ${errBody}`);
+    }
+    return;
+  }
 
   if (status.provider === 'RESEND') {
     const resp = await fetch('https://api.resend.com/emails', {
@@ -158,7 +222,7 @@ async function sendTransactionalEmail(params: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        from,
+        from: sender.formatted,
         to: [params.to],
         subject: params.subject,
         text: params.text,
@@ -186,12 +250,92 @@ async function sendTransactionalEmail(params: {
   });
 
   await transporter.sendMail({
-    from,
+    from: sender.formatted,
     to: params.to,
     subject: params.subject,
     text: params.text,
     html: params.html,
   });
+}
+
+const PROFILE_VERIFY_TTL_MS = 30 * 60 * 1000;
+const usedProfileVerifyNonces = new Set<string>();
+
+function getProfileVerifyHmacSecret(): string {
+  return (
+    (process.env.BREVO_API_KEY || '').trim() ||
+    (process.env.RESEND_API_KEY || '').trim() ||
+    (process.env.SMTP_PASS || '').trim() ||
+    'sistec-gatepass-profile-verify-fallback'
+  );
+}
+
+function signProfileVerificationToken(payload: {
+  uid: string;
+  email: string;
+  exp: number;
+  nonce: string;
+}): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getProfileVerifyHmacSecret())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyProfileVerificationToken(token: string): {
+  valid: boolean;
+  payload?: { uid: string; email: string; exp: number; nonce: string };
+  error?: string;
+} {
+  const parts = token.trim().split('.');
+  if (parts.length !== 2) {
+    return { valid: false, error: 'Malformed verification token.' };
+  }
+  const [encoded, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getProfileVerifyHmacSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  const providedBuf = Buffer.from(providedSig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    return { valid: false, error: 'Invalid verification link signature.' };
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+      uid?: string;
+      email?: string;
+      exp?: number;
+      nonce?: string;
+    };
+    if (!parsed.uid || !parsed.email || !parsed.exp || !parsed.nonce) {
+      return { valid: false, error: 'Incomplete verification token payload.' };
+    }
+    if (Date.now() > Number(parsed.exp)) {
+      return {
+        valid: false,
+        error: 'This verification link has expired. Please request a fresh verification link.',
+      };
+    }
+    return {
+      valid: true,
+      payload: {
+        uid: String(parsed.uid),
+        email: String(parsed.email).trim().toLowerCase(),
+        exp: Number(parsed.exp),
+        nonce: String(parsed.nonce),
+      },
+    };
+  } catch {
+    return { valid: false, error: 'Could not decode verification token.' };
+  }
 }
 
 async function enforceFirestoreRateLimit(
@@ -313,6 +457,217 @@ export function createRecoveryRouter(): Router {
       firebaseLinkResetAvailable: adminRes.ok,
       missingConfig,
     });
+  });
+
+  // 1B. Send Profile Completion Recovery Email Verification Link via Brevo / external email provider
+  router.post('/send-profile-verification', async (req: Request, res: Response) => {
+    const emailStatus = getEmailProviderStatus();
+    if (!emailStatus.configured) {
+      res.status(503).json({
+        code: 'MISSING_EMAIL_CONFIG',
+        error:
+          'External email provider (Brevo) is not configured on the server. Set BREVO_API_KEY and BREVO_SENDER_EMAIL (or EMAIL_FROM).',
+        missingConfig: emailStatus.missing,
+      });
+      return;
+    }
+
+    const rawEmail = String(req.body?.recoveryEmail || '').trim().toLowerCase();
+    const emailCheck = validatePersonalRecoveryEmail(rawEmail);
+    if (!emailCheck.valid || !emailCheck.normalized) {
+      res.status(400).json({ error: emailCheck.error || 'Enter a valid personal recovery email.' });
+      return;
+    }
+
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    let verifiedUid = String(req.body?.uid || '').trim();
+    let displayName = String(req.body?.displayName || 'SISTec User').trim().slice(0, 100);
+    let loginId = String(req.body?.loginId || '').trim().toLowerCase();
+
+    const adminRes = getAdminServices();
+    if (adminRes.ok) {
+      if (!idToken) {
+        res.status(401).json({ error: 'Missing Authorization Bearer ID token.' });
+        return;
+      }
+      try {
+        const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+        verifiedUid = decoded.uid;
+        loginId = String(decoded.email || loginId).trim().toLowerCase();
+        const userSnap = await adminRes.db.collection('users').doc(decoded.uid).get();
+        if (userSnap.exists) {
+          displayName = String(userSnap.data()?.displayName || displayName);
+        }
+      } catch (err) {
+        res.status(401).json({
+          error: err instanceof Error ? err.message : 'Invalid or expired Firebase session token.',
+        });
+        return;
+      }
+    } else if (!verifiedUid) {
+      res.status(400).json({ error: 'Missing user identifier for email verification.' });
+      return;
+    }
+
+    const memAllowed = checkSlidingWindowMemoryLimit(`profile_verify:${verifiedUid}`, 6);
+    if (!memAllowed) {
+      res.status(429).json({
+        error: 'Too many verification emails requested. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
+
+    const nonce = crypto.randomBytes(12).toString('hex');
+    const exp = Date.now() + PROFILE_VERIFY_TTL_MS;
+    const token = signProfileVerificationToken({
+      uid: verifiedUid,
+      email: emailCheck.normalized,
+      exp,
+      nonce,
+    });
+
+    const requestedOrigin = String(req.body?.origin || '').trim().replace(/\/+$/, '');
+    const appBaseUrl =
+      /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(requestedOrigin)
+        ? requestedOrigin
+        : resolveAppBaseUrl(req);
+
+    const verifyUrl = `${appBaseUrl}/?recoveryVerify=1&provider=brevo&token=${encodeURIComponent(
+      token
+    )}&uid=${encodeURIComponent(verifiedUid)}&recoveryEmail=${encodeURIComponent(
+      emailCheck.normalized
+    )}`;
+
+    try {
+      if (adminRes.ok) {
+        await adminRes.db.collection('recoveryChallenges').doc(`pv_${nonce}`).set({
+          id: `pv_${nonce}`,
+          type: 'PROFILE_EMAIL_VERIFY',
+          uid: verifiedUid,
+          recoveryEmail: emailCheck.normalized,
+          expiresAt: exp,
+          used: false,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      await sendTransactionalEmail({
+        to: emailCheck.normalized,
+        subject: 'SISTec Digital Gate Pass — Verify Your Personal Recovery Email',
+        text: [
+          `Hello ${displayName},`,
+          '',
+          `Please verify this personal recovery email for your SISTec Digital Gate Pass profile${
+            loginId ? ` (${loginId})` : ''
+          }.`,
+          '',
+          'Click the verification link below (valid for 30 minutes):',
+          verifyUrl,
+          '',
+          'Note: This email is used ONLY for password recovery. Always sign in using your institutional login ID.',
+        ].join('\n'),
+        html: `
+          <div style="font-family: sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a;">
+            <h2 style="color: #0b235a;">SISTec Digital Gate Pass — Email Verification</h2>
+            <p>Hello <strong>${displayName}</strong>,</p>
+            <p>Confirm this personal recovery email for your SISTec Digital Gate Pass profile${
+              loginId ? ` (<code>${loginId}</code>)` : ''
+            }.</p>
+            <p style="margin: 24px 0;">
+              <a href="${verifyUrl}" style="display: inline-block; background: #1768eb; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 10px;">
+                Verify Recovery Email
+              </a>
+            </p>
+            <p style="font-size: 12px; color: #475569;">
+              If the button does not open directly, copy and paste this full verification link into the profile setup form:<br/>
+              <span style="word-break: break-all; color: #1d4ed8;">${verifyUrl}</span>
+            </p>
+            <p style="font-size: 12px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 12px;">
+              This link expires in 30 minutes. Always sign in using your institutional ID, not your personal recovery email.
+            </p>
+          </div>
+        `,
+      });
+
+      res.json({
+        sent: true,
+        provider: emailStatus.provider,
+        redirectOrigin: appBaseUrl,
+        sentTo: emailCheck.normalized,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to send verification email via external provider.',
+      });
+    }
+  });
+
+  // 1C. Verify Profile Completion Recovery Email Token sent via Brevo
+  router.post('/verify-profile-token', async (req: Request, res: Response) => {
+    const token = String(req.body?.token || '').trim();
+    const expectedEmail = String(req.body?.recoveryEmail || '').trim().toLowerCase();
+    const expectedUid = String(req.body?.uid || '').trim();
+
+    if (!token) {
+      res.status(400).json({ error: 'Missing verification token.' });
+      return;
+    }
+
+    const check = verifyProfileVerificationToken(token);
+    if (!check.valid || !check.payload) {
+      res.status(400).json({ error: check.error || 'Invalid or expired verification link.' });
+      return;
+    }
+
+    const { uid, email, nonce } = check.payload;
+    if (expectedEmail && email !== expectedEmail) {
+      res.status(400).json({
+        error: 'The verification link does not match the entered personal recovery email.',
+      });
+      return;
+    }
+    if (expectedUid && uid !== expectedUid) {
+      res.status(403).json({
+        error: 'This verification link belongs to a different institutional account.',
+      });
+      return;
+    }
+
+    if (usedProfileVerifyNonces.has(nonce)) {
+      res.status(400).json({
+        error: 'This verification link has already been used. Request a fresh verification link.',
+      });
+      return;
+    }
+
+    const adminRes = getAdminServices();
+    if (adminRes.ok) {
+      try {
+        const ref = adminRes.db.collection('recoveryChallenges').doc(`pv_${nonce}`);
+        const snap = await ref.get();
+        if (snap.exists && snap.data()?.used === true) {
+          res.status(400).json({
+            error: 'This verification link has already been used. Request a fresh verification link.',
+          });
+          return;
+        }
+        if (snap.exists) {
+          await ref.update({
+            used: true,
+            usedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      } catch {
+        // Non-fatal if Firestore check fails; HMAC signature & expiry already validated
+      }
+    }
+
+    usedProfileVerifyNonces.add(nonce);
+    res.json({ ok: true, verifiedEmail: email, uid });
   });
 
   // 2. Institutional Forgot Password for Students & TGs:

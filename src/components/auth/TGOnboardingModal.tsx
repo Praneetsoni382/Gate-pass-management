@@ -97,24 +97,24 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
     setVerifyingLink(true);
     setError(null);
     authService
-      .completeRecoveryEmailLinkVerification(parsedEmail.data, initialVerificationUrl)
+      .completeRecoveryEmailLinkVerification(parsedEmail.data, initialVerificationUrl, currentUser.uid)
       .then((res) => {
         setVerifiedRecoveryEmail(res.verifiedEmail);
         setInfoNotice(
-          `Personal recovery email (${res.verifiedEmail}) verified via Firebase Email Link! Confirm your faculty details below to complete onboarding.`
+          `Personal recovery email (${res.verifiedEmail}) verified! Confirm your faculty details below to complete onboarding.`
         );
       })
       .catch((err: unknown) => {
         setError(
           err instanceof Error
             ? err.message
-            : 'Could not verify the Firebase email link from the redirect URL.'
+            : 'Could not verify the email link from the redirect URL.'
         );
       })
       .finally(() => {
         setVerifyingLink(false);
       });
-  }, [isOpen, initialVerificationUrl, initialVerificationEmail]);
+  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid]);
 
   if (!isOpen || currentUser.profileCompleted) return null;
 
@@ -146,10 +146,12 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
         previewHost: res.previewHost,
       });
       setInfoNotice(
-        `Firebase verification link sent to ${parsedEmail.data}. Open your inbox and either click the link OR copy-paste the verification link URL below.`
+        res.provider === 'BREVO'
+          ? `Verification link sent via Brevo to ${parsedEmail.data}. Open your inbox and click "Verify Recovery Email" (or paste the link below).`
+          : `Verification link sent to ${parsedEmail.data}. Open your inbox and either click the link OR copy-paste the verification link URL below.`
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to send Firebase verification link.');
+      setError(err instanceof Error ? err.message : 'Failed to send verification link.');
     } finally {
       setSendingLink(false);
     }
@@ -175,15 +177,16 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
     try {
       const res = await authService.completeRecoveryEmailLinkVerification(
         parsedEmail.data,
-        cleanUrl
+        cleanUrl,
+        currentUser.uid
       );
       setVerifiedRecoveryEmail(res.verifiedEmail);
       setInfoNotice(
-        `Verified! ${res.verifiedEmail} is confirmed via Firebase Email Link. You can now finalize your faculty profile.`
+        `Verified! ${res.verifiedEmail} is confirmed. You can now finalize your faculty profile.`
       );
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : 'Failed to verify the pasted Firebase email link.'
+        err instanceof Error ? err.message : 'Failed to verify the pasted email link.'
       );
     } finally {
       setVerifyingLink(false);

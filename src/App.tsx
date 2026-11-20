@@ -28,10 +28,8 @@ import { notificationService } from './services/notificationService';
 import {
   getBrowserPermissionState,
   isBrowserPushSupported,
-  isNotificationBannerDismissed,
   isValidSafeInternalPath,
   pushService,
-  setNotificationBannerDismissed,
 } from './services/pushService';
 
 import { LoginPage } from './pages/LoginPage';
@@ -94,9 +92,12 @@ export default function App() {
   const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserPermissionState()
   );
-  const [pushBannerDismissed, setPushBannerDismissed] = useState(true);
+  // Session-only dismissal: always re-appears on every fresh visit / sign-in until user enables notifications
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
+  const [pushActivatedSuccess, setPushActivatedSuccess] = useState(false);
+  const [justCompletedProfile, setJustCompletedProfile] = useState(false);
   const [foregroundToasts, setForegroundToasts] = useState<ForegroundToastItem[]>([]);
   const [highlightedRequestId, setHighlightedRequestId] = useState<string | null>(null);
   const pendingDeepLinkRef = useRef<string | null>(
@@ -316,12 +317,12 @@ export default function App() {
     const initPush = async () => {
       const supported = await isBrowserPushSupported();
       const perm = getBrowserPermissionState();
-      const dismissed = await isNotificationBannerDismissed(currentUser.uid);
 
       if (cancelled) return;
       setPushSupported(supported);
       setPushPermission(perm);
-      setPushBannerDismissed(dismissed);
+      // Always show prompt on every visit after signing in if notifications are not yet enabled
+      setPushBannerDismissed(false);
 
       // Silent automatic registration ONLY if user already granted permission previously
       if (supported && perm === 'granted') {
@@ -403,14 +404,19 @@ export default function App() {
     if (!currentUser) return;
     setPushBusy(true);
     setPushStatusMessage(null);
+    setPushActivatedSuccess(false);
     try {
       const res = await pushService.syncDevicePushToken({ requestPermission: true });
       setPushPermission(getBrowserPermissionState());
       if (res.ok) {
         setPushBannerDismissed(true);
-        await setNotificationBannerDismissed(currentUser.uid);
-        setPushStatusMessage('Browser push notifications enabled for this device.');
+        setJustCompletedProfile(false);
+        setPushActivatedSuccess(true);
+        setPushStatusMessage(
+          'Browser push notifications successfully activated for this device.'
+        );
       } else if (res.message) {
+        setPushBannerDismissed(false);
         setPushStatusMessage(res.message);
       }
     } finally {
@@ -419,9 +425,9 @@ export default function App() {
   };
 
   const handleDismissPushBanner = () => {
-    if (!currentUser) return;
+    // Dismiss only for the current page session — will pop up again on next sign-in / visit
     setPushBannerDismissed(true);
-    void setNotificationBannerDismissed(currentUser.uid);
+    setJustCompletedProfile(false);
   };
 
   // ── Auto-expire active passes after 30 minutes (server-validated) ─────────
@@ -480,6 +486,9 @@ export default function App() {
   const handleLogout = async () => {
     await authService.logout();
     setCurrentUser(null);
+    setPushActivatedSuccess(false);
+    setJustCompletedProfile(false);
+    setPushBannerDismissed(false);
   };
 
   // ── TG / HOD actions ─────────────────────────────────────────────────────
@@ -598,6 +607,9 @@ export default function App() {
         onLogout={handleLogout}
         onComplete={() => {
           setPendingRecoveryVerify(null);
+          setJustCompletedProfile(true);
+          setPushBannerDismissed(false);
+          setPushActivatedSuccess(false);
           setCurrentUser((prev) =>
             prev
               ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
@@ -623,6 +635,9 @@ export default function App() {
         onComplete={() => {
           setPendingRecoveryVerify(null);
           setIsProfileModalOpen(false);
+          setJustCompletedProfile(true);
+          setPushBannerDismissed(false);
+          setPushActivatedSuccess(false);
           setCurrentUser((prev) =>
             prev
               ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
@@ -688,9 +703,12 @@ export default function App() {
       supported={pushSupported}
       dismissed={pushBannerDismissed}
       busy={pushBusy}
+      justActivated={pushActivatedSuccess}
+      justCompletedProfile={justCompletedProfile}
       statusMessage={pushStatusMessage}
       onEnable={handleEnablePushNotifications}
       onDismiss={handleDismissPushBanner}
+      onDismissSuccess={() => setPushActivatedSuccess(false)}
     />
   );
 
@@ -1079,6 +1097,9 @@ export default function App() {
         onComplete={() => {
           setPendingRecoveryVerify(null);
           setIsProfileModalOpen(false);
+          setJustCompletedProfile(true);
+          setPushBannerDismissed(false);
+          setPushActivatedSuccess(false);
           setCurrentUser((prev) =>
             prev ? { ...prev, profileCompleted: true, recoveryEmailVerified: true } : prev
           );
