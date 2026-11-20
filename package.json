@@ -44,5 +44,10 @@
     "typescript": "~5.7.2",
     "vite": "^6.2.0",
     "vitest": "^3.0.7"
+  },
+  "overrides": {
+    "jwks-rsa": {
+      "jose": "5.10.0"
+    }
   }
 }
