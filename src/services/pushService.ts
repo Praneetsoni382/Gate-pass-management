@@ -286,12 +286,22 @@ export const pushService = {
     }
 
     const config = await getPushPublicConfig();
-    if (!config.vapidKeyConfigured || !config.vapidKey) {
+    const cleanVapidKey = (config.vapidKey || '').trim().replace(/^["']+|["']+$/g, '');
+    if (!config.vapidKeyConfigured || !cleanVapidKey) {
       return {
         ok: false,
         status: 'MISSING_VAPID_KEY',
         message:
           'Web Push VAPID key (VITE_FIREBASE_VAPID_KEY) is not configured yet. In-app notifications remain active.',
+      };
+    }
+
+    if (!/^B[A-Za-z0-9_-]{80,96}$/.test(cleanVapidKey)) {
+      return {
+        ok: false,
+        status: 'MISSING_VAPID_KEY',
+        message:
+          'Invalid Web Push VAPID public key format. Copy the exact public Key pair (starts with "B", ~87 chars) from Firebase Console → Project Settings → Cloud Messaging → Web Push certificates.',
       };
     }
 
@@ -309,10 +319,34 @@ export const pushService = {
 
     try {
       const messaging = getMessaging(app);
-      const fcmToken = await getToken(messaging, {
-        vapidKey: config.vapidKey,
-        serviceWorkerRegistration: swRegistration,
-      });
+      let fcmToken: string;
+      try {
+        fcmToken = await getToken(messaging, {
+          vapidKey: cleanVapidKey,
+          serviceWorkerRegistration: swRegistration,
+        });
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        // Auto-recover if a stale/mismatched PushSubscription exists in the service worker
+        if (
+          /push service error|AbortError|InvalidStateError|applicationServerKey/i.test(firstMsg)
+        ) {
+          try {
+            const existingSub = await swRegistration.pushManager.getSubscription();
+            if (existingSub) {
+              await existingSub.unsubscribe();
+            }
+          } catch {
+            // Ignore cleanup failure and still attempt one fresh getToken
+          }
+          fcmToken = await getToken(messaging, {
+            vapidKey: cleanVapidKey,
+            serviceWorkerRegistration: swRegistration,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
 
       if (!fcmToken) {
         return {
@@ -372,10 +406,19 @@ export const pushService = {
         deviceId,
       };
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Failed to initialize browser push token.';
+      if (/push service error/i.test(rawMsg)) {
+        return {
+          ok: false,
+          status: 'SW_ERROR',
+          message:
+            'Browser push service rejected subscription ("Registration failed - push service error"). Open the app in a normal (non-Incognito) Chrome/Edge tab (in Brave, enable "Use Google services for push messaging" in Settings → Privacy), verify your VAPID public key matches project ai-studio-project-gatepass, and ensure fcm.googleapis.com is not blocked by a VPN/firewall.',
+        };
+      }
       return {
         ok: false,
         status: 'SW_ERROR',
-        message: err instanceof Error ? err.message : 'Failed to initialize browser push token.',
+        message: rawMsg,
       };
     }
   },
