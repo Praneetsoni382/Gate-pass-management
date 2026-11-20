@@ -570,26 +570,37 @@ export const pushService = {
     if (!headers) {
       return { ok: false, sentCount: 0, failureCount: 0, message: 'Sign in required.' };
     }
-    const resp = await fetch('/api/push/test', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
+    try {
+      const resp = await fetch('/api/push/test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          sentCount: 0,
+          failureCount: 0,
+          message: String(
+            data.message || data.error || `Could not send test notification (HTTP ${resp.status}).`
+          ),
+        };
+      }
+      return {
+        ok: true,
+        sentCount: Number(data.sentCount || 0),
+        failureCount: Number(data.failureCount || 0),
+        status: String(data.status || 'SENT'),
+        message: data.message ? String(data.message) : undefined,
+      };
+    } catch (err) {
       return {
         ok: false,
         sentCount: 0,
         failureCount: 0,
-        message: String(data.error || 'Could not send test notification.'),
+        message: err instanceof Error ? err.message : 'Network error sending test notification.',
       };
     }
-    return {
-      ok: true,
-      sentCount: Number(data.sentCount || 0),
-      failureCount: Number(data.failureCount || 0),
-      status: String(data.status || 'SENT'),
-      message: data.message ? String(data.message) : undefined,
-    };
   },
 };

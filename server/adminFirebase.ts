@@ -26,16 +26,35 @@ export interface FirebaseAppletConfig {
   vapidKey?: string;
 }
 
+/**
+ * Public (non-secret) Firebase Web App fallback configuration matching firebase-applet-config.json.
+ * Guarantees loadAppletConfig() never crashes serverless routes if the JSON file is not
+ * present at process.cwd() in a bundled serverless runtime.
+ */
+const FALLBACK_PUBLIC_APPLET_CONFIG: FirebaseAppletConfig = {
+  projectId: 'ai-studio-project-gatepass',
+  appId: '1:443360314362:web:667eb3a7b628621d985a43',
+  apiKey: 'AIzaSyBATFyZ9ZCU38YSMO-zpUSrL_XdlskqLLg',
+  authDomain: 'ai-studio-project-gatepass.firebaseapp.com',
+  firestoreDatabaseId: 'ai-studio-gatepassmanageme-7a072f0f-ab23-4b32-8495-2f0917393bf8',
+  storageBucket: 'ai-studio-project-gatepass.firebasestorage.app',
+  messagingSenderId: '443360314362',
+};
+
 let cachedAppletConfig: FirebaseAppletConfig | null = null;
 let cachedAdminApp: AdminApp | null = null;
 
 export function loadAppletConfig(): FirebaseAppletConfig {
   if (cachedAppletConfig) return cachedAppletConfig;
 
-  const cwdCandidate = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(cwdCandidate)) {
-    cachedAppletConfig = JSON.parse(fs.readFileSync(cwdCandidate, 'utf8')) as FirebaseAppletConfig;
-    return cachedAppletConfig;
+  try {
+    const cwdCandidate = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cwdCandidate)) {
+      cachedAppletConfig = JSON.parse(fs.readFileSync(cwdCandidate, 'utf8')) as FirebaseAppletConfig;
+      return cachedAppletConfig;
+    }
+  } catch {
+    // Fall through to relative/embedded resolution
   }
 
   try {
@@ -48,10 +67,9 @@ export function loadAppletConfig(): FirebaseAppletConfig {
     const req = createRequire(import.meta.url);
     cachedAppletConfig = req('../firebase-applet-config.json') as FirebaseAppletConfig;
     return cachedAppletConfig;
-  } catch (err) {
-    throw new Error(
-      `Unable to load firebase-applet-config.json: ${err instanceof Error ? err.message : String(err)}`
-    );
+  } catch {
+    cachedAppletConfig = { ...FALLBACK_PUBLIC_APPLET_CONFIG };
+    return cachedAppletConfig;
   }
 }
 
@@ -70,6 +88,17 @@ export type AdminResolution =
       message: string;
       missingConfig: string[];
     };
+
+function normalizePrivateKey(raw: string): string {
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  return cleaned.replace(/\\n/g, '\n');
+}
 
 function parseServiceAccountJson(raw: string): Record<string, unknown> {
   let trimmed = raw.trim();
@@ -92,7 +121,7 @@ function parseServiceAccountJson(raw: string): Record<string, unknown> {
   }
 
   if (typeof parsed.private_key === 'string') {
-    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    parsed.private_key = normalizePrivateKey(parsed.private_key);
   }
   return parsed;
 }
@@ -100,29 +129,55 @@ function parseServiceAccountJson(raw: string): Record<string, unknown> {
 export function getAdminServices(): AdminResolution {
   const appletConfig = loadAppletConfig();
   const serviceAccountRaw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  const splitClientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const splitPrivateKeyRaw = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
+  const splitProjectId = (process.env.FIREBASE_PROJECT_ID || appletConfig.projectId).trim();
   const credsPath = (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
 
-  if (!serviceAccountRaw && !credsPath) {
+  const hasSplitCredentials = Boolean(splitClientEmail && splitPrivateKeyRaw);
+
+  if (!serviceAccountRaw && !hasSplitCredentials && !credsPath) {
     return {
       ok: false,
       code: 'MISSING_ADMIN_CREDENTIALS',
       message:
-        'Firebase Admin SDK credentials are not configured on the server. Set FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS for project ai-studio-project-gatepass.',
-      missingConfig: ['FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS'],
+        'Firebase Admin SDK credentials are not configured on the server. Set FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY) for project ai-studio-project-gatepass.',
+      missingConfig: [
+        'FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY)',
+      ],
     };
   }
 
   try {
     if (!cachedAdminApp) {
-      const existing = getApps().find((a) => a.name === 'gatepass-backend');
-      if (existing) {
-        cachedAdminApp = existing;
+      const apps = getApps();
+      const existingNamed = apps.find((a) => a.name === 'gatepass-backend');
+      const existingDefault = apps.find((a) => a.name === '[DEFAULT]');
+
+      if (existingNamed) {
+        cachedAdminApp = existingNamed;
+      } else if (existingDefault) {
+        cachedAdminApp = existingDefault;
       } else if (serviceAccountRaw) {
         const parsedSa = parseServiceAccountJson(serviceAccountRaw);
         cachedAdminApp = initializeApp(
           {
             credential: cert(parsedSa),
-            projectId: appletConfig.projectId,
+            projectId:
+              (typeof parsedSa.project_id === 'string' && parsedSa.project_id.trim()) ||
+              appletConfig.projectId,
+          },
+          'gatepass-backend'
+        );
+      } else if (hasSplitCredentials) {
+        cachedAdminApp = initializeApp(
+          {
+            credential: cert({
+              projectId: splitProjectId,
+              clientEmail: splitClientEmail,
+              privateKey: normalizePrivateKey(splitPrivateKeyRaw),
+            }),
+            projectId: splitProjectId,
           },
           'gatepass-backend'
         );
@@ -130,6 +185,9 @@ export function getAdminServices(): AdminResolution {
         const resolvedPath = path.resolve(process.cwd(), credsPath);
         if (fs.existsSync(resolvedPath)) {
           const parsedFile = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
+          if (typeof parsedFile.private_key === 'string') {
+            parsedFile.private_key = normalizePrivateKey(parsedFile.private_key);
+          }
           cachedAdminApp = initializeApp(
             {
               credential: cert(parsedFile),
@@ -150,18 +208,38 @@ export function getAdminServices(): AdminResolution {
     }
 
     const adminAuth = getAuth(cachedAdminApp);
-    const db = getFirestore(cachedAdminApp, appletConfig.firestoreDatabaseId);
+    const dbId = (appletConfig.firestoreDatabaseId || '').trim();
+    const db =
+      dbId && dbId !== '(default)'
+        ? getFirestore(cachedAdminApp, dbId)
+        : getFirestore(cachedAdminApp);
     const messaging = getMessaging(cachedAdminApp);
     return { ok: true, adminApp: cachedAdminApp, adminAuth, db, messaging, appletConfig };
   } catch (err) {
+    const safeReason =
+      err instanceof Error
+        ? err.message.replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/g, '[REDACTED_KEY]').slice(0, 220)
+        : 'Unknown initialization error';
+    console.error(
+      '[AdminFirebase]',
+      JSON.stringify({
+        code: 'ADMIN_INIT_FAILED',
+        projectId: appletConfig.projectId,
+        credentialSource: serviceAccountRaw
+          ? 'FIREBASE_SERVICE_ACCOUNT_JSON'
+          : hasSplitCredentials
+          ? 'FIREBASE_CLIENT_EMAIL+FIREBASE_PRIVATE_KEY'
+          : 'GOOGLE_APPLICATION_CREDENTIALS',
+        reason: safeReason,
+      })
+    );
     return {
       ok: false,
       code: 'ADMIN_INIT_FAILED',
-      message:
-        err instanceof Error
-          ? `Failed to initialize Firebase Admin SDK: ${err.message}`
-          : 'Failed to initialize Firebase Admin SDK.',
-      missingConfig: ['Valid FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS'],
+      message: 'Failed to initialize Firebase Admin SDK. Verify server credentials configuration.',
+      missingConfig: [
+        'Valid FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY',
+      ],
     };
   }
 }

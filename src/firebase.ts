@@ -23,7 +23,7 @@ export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 // Initialize Firestore targeting the provisioned named database
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
-// Initialize Auth with explicit device-local persistence (IndexedDB -> localStorage fallback)
+// Initialize Auth with explicit device-local persistence (IndexedDB -> browser persistence fallback)
 // so returning users on this device enter directly into their own active session
 export const auth: Auth = (() => {
   try {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import type { Request, Response, Router } from 'express';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -9,6 +10,37 @@ import {
   getAdminServices,
   loadAppletConfig,
 } from './adminFirebase.js';
+
+function sendPushError(
+  res: Response,
+  status: number,
+  code: string,
+  message: string,
+  route: string,
+  internalErr?: unknown
+): void {
+  const requestId = crypto.randomUUID();
+  if (internalErr) {
+    const raw = internalErr instanceof Error ? internalErr.message : String(internalErr);
+    const sanitized = raw
+      .replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/g, '[REDACTED_KEY]')
+      .slice(0, 260);
+    console.error(
+      '[PushAPI]',
+      JSON.stringify({ requestId, route, status, code, detail: sanitized })
+    );
+  }
+  if (!res.headersSent) {
+    res.status(status).json({
+      success: false,
+      ok: false,
+      code,
+      message,
+      error: message,
+      requestId,
+    });
+  }
+}
 
 export type ServerPushEventType = 'GATE_PASS_CREATED' | 'TG_APPROVED' | 'HOD_APPROVED';
 export type ServerUserRole = 'HOD' | 'TG' | 'STUDENT';
@@ -450,36 +482,71 @@ const dispatchEventSchema = z
 export function createPushRouter(): Router {
   const router = express.Router();
 
-  // 1. Public Web Push Configuration (public keys only — never private keys/secrets)
+  // 1. Public Web Push Configuration (public keys only — never private keys/secrets or Admin SDK)
   router.get('/config', (_req: Request, res: Response) => {
-    const appletConfig = loadAppletConfig();
-    const vapidKey = (
-      process.env.VITE_FIREBASE_VAPID_KEY ||
-      process.env.FIREBASE_WEB_VAPID_KEY ||
-      appletConfig.vapidKey ||
-      ''
-    ).trim();
+    try {
+      const appletConfig = loadAppletConfig();
+      const rawVapidKey = (
+        process.env.VITE_FIREBASE_VAPID_KEY ||
+        process.env.FIREBASE_WEB_VAPID_KEY ||
+        appletConfig.vapidKey ||
+        ''
+      )
+        .trim()
+        .replace(/^["']+|["']+$/g, '');
 
-    res.json({
-      ok: true,
-      vapidKeyConfigured: Boolean(vapidKey),
-      vapidKey,
-      firebaseConfig: {
+      const vapidKeyConfigured = Boolean(rawVapidKey);
+      const vapidKeyValid = vapidKeyConfigured && /^B[A-Za-z0-9_-]{80,96}$/.test(rawVapidKey);
+      const configured = Boolean(
+        appletConfig.projectId && appletConfig.messagingSenderId && vapidKeyValid
+      );
+
+      res.status(200).json({
+        success: true,
+        ok: true,
+        configured,
         projectId: appletConfig.projectId,
-        appId: appletConfig.appId,
-        apiKey: appletConfig.apiKey,
-        authDomain: appletConfig.authDomain,
-        storageBucket: appletConfig.storageBucket || '',
         messagingSenderId: appletConfig.messagingSenderId,
-      },
-    });
+        vapidKeyConfigured,
+        vapidKeyValid,
+        vapidKey: rawVapidKey,
+        ...(!vapidKeyConfigured
+          ? {
+              diagnostic:
+                'Public Web Push VAPID key is not set (configure VITE_FIREBASE_VAPID_KEY or FIREBASE_WEB_VAPID_KEY).',
+            }
+          : !vapidKeyValid
+          ? {
+              diagnostic:
+                'Public Web Push VAPID key format looks invalid (expected ~87-char Base64URL public key starting with "B").',
+            }
+          : {}),
+        firebaseConfig: {
+          projectId: appletConfig.projectId,
+          appId: appletConfig.appId,
+          apiKey: appletConfig.apiKey,
+          authDomain: appletConfig.authDomain,
+          storageBucket: appletConfig.storageBucket || '',
+          messagingSenderId: appletConfig.messagingSenderId,
+        },
+      });
+    } catch (err) {
+      sendPushError(
+        res,
+        500,
+        'PUSH_CONFIGURATION_ERROR',
+        'Push configuration is temporarily unavailable.',
+        'GET /api/push/config',
+        err
+      );
+    }
   });
 
   // 2. Register or refresh device FCM token exclusively for verified caller (enforces multi-account rebinding)
   router.post('/register', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'POST /api/push/register');
       return;
     }
 
@@ -556,6 +623,7 @@ export function createPushRouter(): Router {
       await batch.commit();
 
       res.json({
+        success: true,
         ok: true,
         deviceRecordId: docId,
         deviceId,
@@ -563,9 +631,14 @@ export function createPushRouter(): Router {
         reboundPreviousAccounts: staleIds.size,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to register push device.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_REGISTER_FAILED',
+        'Failed to register push device on the server.',
+        'POST /api/push/register',
+        err
+      );
     }
   });
 
@@ -573,7 +646,7 @@ export function createPushRouter(): Router {
   router.get('/devices', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'GET /api/push/devices');
       return;
     }
 
@@ -608,11 +681,16 @@ export function createPushRouter(): Router {
         })
         .sort((a, b) => b.lastSeenAt - a.lastSeenAt);
 
-      res.json({ ok: true, devices });
+      res.json({ success: true, ok: true, devices });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to list registered push devices.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_DEVICES_LIST_FAILED',
+        'Failed to load registered push devices.',
+        'GET /api/push/devices',
+        err
+      );
     }
   });
 
@@ -620,7 +698,7 @@ export function createPushRouter(): Router {
   router.patch('/devices/:deviceId', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'PATCH /api/push/devices/:deviceId');
       return;
     }
 
@@ -654,11 +732,16 @@ export function createPushRouter(): Router {
       if (parsed.data.browserName) updates.browserName = parsed.data.browserName;
 
       await ref.update(updates);
-      res.json({ ok: true });
+      res.json({ success: true, ok: true });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update push device.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_DEVICE_UPDATE_FAILED',
+        'Failed to update push device.',
+        'PATCH /api/push/devices/:deviceId',
+        err
+      );
     }
   });
 
@@ -666,7 +749,7 @@ export function createPushRouter(): Router {
   router.delete('/devices/:deviceId', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'DELETE /api/push/devices/:deviceId');
       return;
     }
 
@@ -682,7 +765,7 @@ export function createPushRouter(): Router {
     try {
       const snap = await ref.get();
       if (!snap.exists) {
-        res.json({ ok: true, deactivated: false });
+        res.json({ success: true, ok: true, deactivated: false });
         return;
       }
       if (snap.data()?.userId !== caller.uid) {
@@ -694,11 +777,16 @@ export function createPushRouter(): Router {
         deactivatedReason: 'USER_LOGOUT_OR_REMOVED',
         updatedAt: FieldValue.serverTimestamp(),
       });
-      res.json({ ok: true, deactivated: true });
+      res.json({ success: true, ok: true, deactivated: true });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to deactivate push device.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_DEVICE_DELETE_FAILED',
+        'Failed to deactivate push device.',
+        'DELETE /api/push/devices/:deviceId',
+        err
+      );
     }
   });
 
@@ -706,7 +794,7 @@ export function createPushRouter(): Router {
   router.get('/preferences', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'GET /api/push/preferences');
       return;
     }
 
@@ -714,6 +802,7 @@ export function createPushRouter(): Router {
       const snap = await caller.adminRes.db.collection(PREFS_COL).doc(caller.uid).get();
       const data = snap.exists ? snap.data()! : {};
       res.json({
+        success: true,
         ok: true,
         preferences: {
           uid: caller.uid,
@@ -723,16 +812,21 @@ export function createPushRouter(): Router {
         },
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load notification preferences.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_PREFERENCES_LOAD_FAILED',
+        'Failed to load notification preferences.',
+        'GET /api/push/preferences',
+        err
+      );
     }
   });
 
   router.patch('/preferences', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'PATCH /api/push/preferences');
       return;
     }
 
@@ -754,6 +848,7 @@ export function createPushRouter(): Router {
       };
       await ref.set(next, { merge: true });
       res.json({
+        success: true,
         ok: true,
         preferences: {
           uid: caller.uid,
@@ -763,9 +858,14 @@ export function createPushRouter(): Router {
         },
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to save notification preferences.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_PREFERENCES_SAVE_FAILED',
+        'Failed to save notification preferences.',
+        'PATCH /api/push/preferences',
+        err
+      );
     }
   });
 
@@ -773,7 +873,7 @@ export function createPushRouter(): Router {
   router.post('/test', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'POST /api/push/test');
       return;
     }
 
@@ -873,15 +973,21 @@ export function createPushRouter(): Router {
       }
 
       res.json({
+        success: true,
         ok: true,
         sentCount,
         failureCount,
         status: sentCount > 0 ? 'SENT' : 'FAILED',
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to send self-test push notification.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_SELF_TEST_FAILED',
+        'Failed to send self-test push notification.',
+        'POST /api/push/test',
+        err
+      );
     }
   });
 
@@ -889,7 +995,7 @@ export function createPushRouter(): Router {
   router.post('/dispatch-event', async (req: Request, res: Response) => {
     const caller = await verifyCallerAuth(req);
     if (!caller.ok) {
-      res.status(caller.status).json({ error: caller.error, code: caller.code });
+      sendPushError(res, caller.status, caller.code, caller.error, 'POST /api/push/dispatch-event');
       return;
     }
 
@@ -1187,9 +1293,14 @@ export function createPushRouter(): Router {
         failureCount,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to dispatch gate pass notification.',
-      });
+      sendPushError(
+        res,
+        500,
+        'PUSH_DISPATCH_FAILED',
+        'Failed to dispatch gate pass notification.',
+        'POST /api/push/dispatch-event',
+        err
+      );
     }
   });
 

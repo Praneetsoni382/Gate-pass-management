@@ -1304,5 +1304,30 @@ export function createApiApp(): express.Express {
   app.use('/api/recovery', createRecoveryRouter());
   app.use('/api/push', createPushRouter());
 
+  // Final Express error handler — guarantees every route error returns structured JSON
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const requestId = crypto.randomUUID();
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error(
+      '[ApiError]',
+      JSON.stringify({
+        requestId,
+        method: req.method,
+        path: req.originalUrl || req.url,
+        error: detail.slice(0, 300),
+      })
+    );
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        ok: false,
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'An unexpected server error occurred. Please try again.',
+        error: 'An unexpected server error occurred. Please try again.',
+        requestId,
+      });
+    }
+  });
+
   return app;
 }
