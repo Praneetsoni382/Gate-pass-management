@@ -253,6 +253,7 @@ export type SharedRateLimitScope =
   | 'CONFIRM_LINK_RESET'
   | 'PURGE_USER'
   | 'BATCH_PURGE'
+  | 'TG_BULK_PURGE'
   | 'PROVISION_CHUNK'
   | 'PUSH_REGISTER'
   | 'PUSH_TEST'

@@ -1906,6 +1906,361 @@ function escapeEmailHtml(value: string): string {
     }
   });
 
+  // 5C. HOD-only Bulk All-TGs Firebase Auth + server-side records permanent purge
+  router.post('/purge-all-tgs-auth-users', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      res.status(401).json({ error: 'Missing Authorization Bearer ID token.' });
+      return;
+    }
+
+    const purgeAllTgsSchema = z
+      .object({
+        hodName: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(100).optional()),
+        serverFullPurge: z.boolean().optional(),
+        purgedPendingRequestsCount: z.number().int().min(0).max(100000).optional(),
+        tgUids: z
+          .array(z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/))
+          .max(1000),
+        tgLoginIds: z.array(z.string().trim().email().max(128)).max(1000).optional(),
+      })
+      .strict();
+
+    const parsed = purgeAllTgsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid bulk TG purge request payload.' });
+      return;
+    }
+
+    const {
+      hodName,
+      serverFullPurge = false,
+      purgedPendingRequestsCount: clientPendingRequestsCount = 0,
+      tgUids,
+      tgLoginIds = [],
+    } = parsed.data;
+
+    const adminRes = getAdminServices();
+    if (!adminRes.ok) {
+      res.json({
+        success: true,
+        authDeleted: false,
+        authDeletedCount: 0,
+        authFailedCount: 0,
+        cleanedServerRecordsCount: 0,
+        code: adminRes.code,
+        reason: adminRes.message,
+      });
+      return;
+    }
+
+    try {
+      const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+      const callerEmail = String(decoded.email || '').trim().toLowerCase();
+      const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)
+        ?.sign_in_provider;
+      if (
+        callerEmail !== FIXED_HOD_EMAIL ||
+        decoded.email_verified !== true ||
+        signInProvider !== 'password'
+      ) {
+        res.status(403).json({
+          error: 'Only the verified institutional HOD account may purge Teacher Guardian credentials.',
+        });
+        return;
+      }
+
+      if (
+        tgUids.includes(decoded.uid) ||
+        tgLoginIds.some((email) => email.trim().toLowerCase() === FIXED_HOD_EMAIL)
+      ) {
+        res.status(403).json({ error: 'Cannot delete the HOD administrator account.' });
+        return;
+      }
+
+      const [adminDoc, callerUserDoc] = await Promise.all([
+        adminRes.db.collection('admins').doc(decoded.uid).get(),
+        adminRes.db.collection('users').doc(decoded.uid).get(),
+      ]);
+      if (
+        !adminDoc.exists ||
+        !callerUserDoc.exists ||
+        callerUserDoc.data()?.role !== 'HOD' ||
+        callerUserDoc.data()?.accountStatus !== 'ACTIVE'
+      ) {
+        res.status(403).json({ error: 'Authoritative HOD admin verification failed.' });
+        return;
+      }
+
+      const purgeAllowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `tg_bulk_purge_${decoded.uid}`,
+        'TG_BULK_PURGE',
+        30
+      );
+      if (!purgeAllowed) {
+        res.status(429).json({
+          error: 'Too many bulk TG purge operations in a short window. Wait 15 minutes and try again.',
+        });
+        return;
+      }
+
+      const targetUidSet = new Set<string>(tgUids.filter((u) => u && u !== decoded.uid));
+      const targetEmailSet = new Set<string>(
+        tgLoginIds
+          .map((e) => e.trim().toLowerCase())
+          .filter((e) => e && e !== FIXED_HOD_EMAIL && /@tg\.com$/i.test(e))
+      );
+
+      // Server-side discovery safeguard for any remaining TG records
+      const [remTgUsersSnap, remTgInvitesSnap, remTgProfilesSnap, remTgDirSnap, pendingTgReqsSnap] =
+        await Promise.all([
+          adminRes.db.collection('users').where('role', '==', 'TG').get(),
+          adminRes.db.collection('invites').where('role', '==', 'TG').get(),
+          adminRes.db.collection('tgProfiles').get(),
+          adminRes.db.collection('tgDirectory').get(),
+          adminRes.db.collection('gatePassRequests').where('status', '==', 'PENDING_TG').get(),
+        ]);
+
+      const refsToDelete = new Map<string, FirebaseFirestore.DocumentReference>();
+      const discoveredTgUids = new Set<string>();
+      const deletedRequestIds = new Set<string>();
+
+      remTgUsersSnap.docs.forEach((d) => {
+        const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+        if (d.id === decoded.uid || loginId === FIXED_HOD_EMAIL) return;
+        refsToDelete.set(d.ref.path, d.ref);
+        targetUidSet.add(d.id);
+        discoveredTgUids.add(d.id);
+        if (loginId && /@tg\.com$/i.test(loginId)) targetEmailSet.add(loginId);
+      });
+
+      remTgInvitesSnap.docs.forEach((d) => {
+        const claimed = String(d.data()?.claimedByUid || '').trim();
+        const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+        if (loginId === FIXED_HOD_EMAIL || claimed === decoded.uid) return;
+        refsToDelete.set(d.ref.path, d.ref);
+        if (claimed) {
+          targetUidSet.add(claimed);
+          discoveredTgUids.add(claimed);
+        }
+        if (loginId && /@tg\.com$/i.test(loginId)) targetEmailSet.add(loginId);
+      });
+
+      remTgProfilesSnap.docs.forEach((d) => {
+        const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+        if (d.id === decoded.uid || loginId === FIXED_HOD_EMAIL) return;
+        refsToDelete.set(d.ref.path, d.ref);
+        targetUidSet.add(d.id);
+        discoveredTgUids.add(d.id);
+        if (loginId && /@tg\.com$/i.test(loginId)) targetEmailSet.add(loginId);
+      });
+
+      remTgDirSnap.docs.forEach((d) => {
+        if (d.id === decoded.uid) return;
+        refsToDelete.set(d.ref.path, d.ref);
+        targetUidSet.add(d.id);
+        discoveredTgUids.add(d.id);
+      });
+
+      // Verify candidate UIDs strictly belong to TG accounts (never HOD or STUDENT)
+      const candidateUids = Array.from(targetUidSet);
+      const verifiedTgUids = new Set<string>();
+
+      for (let i = 0; i < candidateUids.length; i += 100) {
+        const chunk = candidateUids.slice(i, i + 100);
+        const userRefs = chunk.map((uid) => adminRes.db.collection('users').doc(uid));
+        const studentRefs = chunk.map((uid) => adminRes.db.collection('studentProfiles').doc(uid));
+        const adminRefs = chunk.map((uid) => adminRes.db.collection('admins').doc(uid));
+        const [userSnaps, studentSnaps, adminSnaps] =
+          chunk.length > 0
+            ? await Promise.all([
+                adminRes.db.getAll(...userRefs),
+                adminRes.db.getAll(...studentRefs),
+                adminRes.db.getAll(...adminRefs),
+              ])
+            : [[], [], []];
+
+        userSnaps.forEach((snap, idx) => {
+          const uid = chunk[idx];
+          if (uid === decoded.uid || adminSnaps[idx]?.exists || studentSnaps[idx]?.exists) {
+            return;
+          }
+          if (!snap.exists) {
+            // User doc already deleted by client TG purge; safe to purge TG Auth/challenges/notifications
+            verifiedTgUids.add(uid);
+            return;
+          }
+          const data = snap.data()!;
+          const role = String(data.role || '');
+          const loginId = String(data.loginId || '').trim().toLowerCase();
+          if (role === 'TG' && loginId !== FIXED_HOD_EMAIL) {
+            verifiedTgUids.add(uid);
+            refsToDelete.set(snap.ref.path, snap.ref);
+            refsToDelete.set(
+              adminRes.db.collection('tgProfiles').doc(uid).path,
+              adminRes.db.collection('tgProfiles').doc(uid)
+            );
+            refsToDelete.set(
+              adminRes.db.collection('tgDirectory').doc(uid).path,
+              adminRes.db.collection('tgDirectory').doc(uid)
+            );
+          }
+        });
+      }
+
+      // Resolve any remaining email-only Auth users (strictly @tg.com, never HOD or STUDENT)
+      const candidateEmails = Array.from(targetEmailSet);
+      for (let i = 0; i < candidateEmails.length; i += 100) {
+        const emailChunk = candidateEmails
+          .slice(i, i + 100)
+          .filter((email) => email !== FIXED_HOD_EMAIL && /@tg\.com$/i.test(email));
+        if (emailChunk.length === 0) continue;
+        const lookupRes = await adminRes.adminAuth.getUsers(
+          emailChunk.map((email) => ({ email }))
+        );
+        lookupRes.users.forEach((userRecord) => {
+          const authEmail = String(userRecord.email || '').trim().toLowerCase();
+          if (
+            userRecord.uid !== decoded.uid &&
+            authEmail !== FIXED_HOD_EMAIL &&
+            /@tg\.com$/i.test(authEmail)
+          ) {
+            verifiedTgUids.add(userRecord.uid);
+          }
+        });
+      }
+
+      const finalUids = Array.from(verifiedTgUids).filter((uid) => uid !== decoded.uid);
+
+      // Clear stuck PENDING_TG requests and unlock affected students
+      const candidateLockStudentUids: Array<{ reqId: string; studentUid: string }> = [];
+      pendingTgReqsSnap.docs.forEach((d) => {
+        const reqTgUid = String(d.data()?.tgUid || '').trim();
+        const studentUid = String(d.data()?.studentUid || '').trim();
+        if (serverFullPurge || verifiedTgUids.has(reqTgUid) || discoveredTgUids.has(reqTgUid)) {
+          refsToDelete.set(d.ref.path, d.ref);
+          deletedRequestIds.add(d.id);
+          if (studentUid) {
+            candidateLockStudentUids.push({ reqId: d.id, studentUid });
+          }
+        }
+      });
+
+      for (let i = 0; i < candidateLockStudentUids.length; i += 100) {
+        const slice = candidateLockStudentUids.slice(i, i + 100);
+        const lockRefs = slice.map((item) =>
+          adminRes.db.collection('studentRequestLocks').doc(item.studentUid)
+        );
+        const lockSnaps = lockRefs.length > 0 ? await adminRes.db.getAll(...lockRefs) : [];
+        lockSnaps.forEach((lockSnap, idx) => {
+          if (
+            lockSnap.exists &&
+            lockSnap.data()?.activeRequestId === slice[idx].reqId
+          ) {
+            refsToDelete.set(lockSnap.ref.path, lockSnap.ref);
+          }
+        });
+      }
+
+      // Collect recoveryChallenges for verified TG UIDs
+      for (let i = 0; i < finalUids.length; i += 30) {
+        const uidChunk = finalUids.slice(i, i + 30);
+        const challengesSnap = await adminRes.db
+          .collection('recoveryChallenges')
+          .where('uid', 'in', uidChunk)
+          .get();
+        challengesSnap.docs.forEach((d) => refsToDelete.set(d.ref.path, d.ref));
+      }
+
+      // Commit Firestore deletions
+      let cleanedServerRecordsCount = 0;
+      const allDeleteRefs = Array.from(refsToDelete.values());
+      for (let i = 0; i < allDeleteRefs.length; i += 400) {
+        const chunk = allDeleteRefs.slice(i, i + 400);
+        const batch = adminRes.db.batch();
+        chunk.forEach((ref) => batch.delete(ref));
+        await batch.commit();
+        cleanedServerRecordsCount += chunk.length;
+      }
+
+      // Purge notifications, devices, and preferences for all purged TGs
+      for (let i = 0; i < finalUids.length; i += 10) {
+        const slice = finalUids.slice(i, i + 10);
+        const counts = await Promise.all(
+          slice.map((uid) => purgeUserNotificationRecords(adminRes.db, uid).catch(() => 0))
+        );
+        cleanedServerRecordsCount += counts.reduce((acc, n) => acc + n, 0);
+      }
+
+      // Bulk-delete Firebase Authentication TG accounts (max 1000 per deleteUsers call)
+      let authDeletedCount = 0;
+      let authFailedCount = 0;
+
+      for (let i = 0; i < finalUids.length; i += 1000) {
+        const uidChunk = finalUids.slice(i, i + 1000);
+        if (uidChunk.length === 0) continue;
+        const delResult = await adminRes.adminAuth.deleteUsers(uidChunk);
+        authDeletedCount += delResult.successCount;
+        for (const errItem of delResult.errors) {
+          const code = (errItem.error as { code?: string } | undefined)?.code;
+          if (code === 'auth/user-not-found') {
+            authDeletedCount += 1;
+          } else {
+            authFailedCount += 1;
+          }
+        }
+      }
+
+      const totalPurgedPendingRequests = Math.max(
+        clientPendingRequestsCount,
+        deletedRequestIds.size
+      );
+
+      if (serverFullPurge) {
+        const auditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        await adminRes.db
+          .collection('gatePassAuditEvents')
+          .doc(auditId)
+          .set({
+            id: auditId,
+            requestId: 'ALL_TGS',
+            actorUid: decoded.uid,
+            actorRole: 'HOD',
+            actorName: (hodName || 'Dr. Vivek Sharma (HOD)').slice(0, 100),
+            action: 'ALL_TGS_PURGED',
+            timestamp: FieldValue.serverTimestamp(),
+            metadata: {
+              purgedTgsCount: finalUids.length,
+              purgedPendingRequestsCount: totalPurgedPendingRequests,
+              purgedFirestoreDocs: cleanedServerRecordsCount,
+            },
+          });
+      }
+
+      res.json({
+        success: true,
+        serverPurgeCompleted: true,
+        authDeleted: authFailedCount === 0,
+        authDeletedCount,
+        authFailedCount,
+        cleanedServerRecordsCount,
+        purgedTgsCount: finalUids.length,
+        purgedPendingRequestsCount: totalPurgedPendingRequests,
+      });
+    } catch (err) {
+      sendSafeRecoveryError(
+        res,
+        500,
+        'PURGE_ALL_TGS_AUTH_USERS_FAILED',
+        'Failed to purge Teacher Guardian authentication credentials.',
+        'POST /api/recovery/purge-all-tgs-auth-users',
+        err
+      );
+    }
+  });
+
   // 6. HOD-only Chunked Firebase Admin SDK Roster Provisioning (bypasses client signup IP limits)
   router.post('/provision-roster-chunk', async (req: Request, res: Response) => {
     const authHeader = String(req.headers.authorization || '');
@@ -2058,14 +2413,33 @@ function escapeEmailHtml(value: string): string {
         error: string;
       }> = [];
 
+      const reservedChunkEmails = new Set<string>(
+        rows.map((r) => r.loginId.trim().toLowerCase()).filter(Boolean)
+      );
+
+      const allocateFreshLoginId = (name: string): string => {
+        for (let guard = 0; guard < 100; guard++) {
+          const next = generateServerInstitutionalLoginId(name, role);
+          if (!reservedChunkEmails.has(next)) {
+            reservedChunkEmails.add(next);
+            return next;
+          }
+        }
+        const fallback = generateServerInstitutionalLoginId(name, role);
+        reservedChunkEmails.add(fallback);
+        return fallback;
+      };
+
       const createAdminAuthWithRetry = async (row: (typeof rows)[number]) => {
         const cleanName = row.fullName.trim().slice(0, 100);
         let candidate = row.loginId.trim().toLowerCase();
         if (!candidate.endsWith(expectedDomain) || candidate === FIXED_HOD_EMAIL) {
-          candidate = generateServerInstitutionalLoginId(cleanName, role);
+          candidate = allocateFreshLoginId(cleanName);
+        } else {
+          reservedChunkEmails.add(candidate);
         }
 
-        for (let attempt = 0; attempt < 4; attempt++) {
+        for (let attempt = 0; attempt < 6; attempt++) {
           try {
             const userRecord = await adminRes.adminAuth.createUser({
               email: candidate,
@@ -2085,9 +2459,9 @@ function escapeEmailHtml(value: string): string {
             const code = (err as { code?: string })?.code || '';
             if (
               (code === 'auth/email-already-exists' || code === 'auth/email-already-in-use') &&
-              attempt < 3
+              attempt < 5
             ) {
-              candidate = generateServerInstitutionalLoginId(cleanName, role);
+              candidate = allocateFreshLoginId(cleanName);
               continue;
             }
             const msg = err instanceof Error ? err.message : 'Account provisioning failed.';

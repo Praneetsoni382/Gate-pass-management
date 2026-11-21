@@ -846,6 +846,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               tgProfiles={allTgProfiles}
               tgDirectory={tgs}
               batches={batches}
+              allRequests={allRequests}
               hodUid={currentUser.uid}
               hodName={currentUser.displayName}
             />

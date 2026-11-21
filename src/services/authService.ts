@@ -87,6 +87,15 @@ export interface PurgeBatchResult {
   authNotice?: string;
 }
 
+export interface PurgeAllTGsResult {
+  purgedTgsCount: number;
+  purgedPendingRequestsCount: number;
+  purgedFirestoreDocs: number;
+  authDeletedCount: number;
+  authDeleted: boolean;
+  authNotice?: string;
+}
+
 export class BackendConfigurationError extends Error {
   public readonly code: string;
   public readonly missingConfig: string[];
@@ -1688,6 +1697,9 @@ export const authService = {
 
     // ── Phase 2: Paced Client-Side Fallback with IndexedDB Checkpoints ─────
     const secondaryAuth = getProvisioningAuth();
+    const reservedClientLoginIds = new Set<string>(
+      [...remainingStudents, ...remainingTgs].map((item) => item.loginId.trim().toLowerCase())
+    );
 
     const createAuthWithCollisionRetry = async (
       initialLoginId: string,
@@ -1696,7 +1708,8 @@ export const authService = {
       role: 'STUDENT' | 'TG'
     ): Promise<{ uid: string; finalLoginId: string }> => {
       let candidate = initialLoginId.trim().toLowerCase();
-      for (let attempt = 0; attempt < 4; attempt++) {
+      reservedClientLoginIds.add(candidate);
+      for (let attempt = 0; attempt < 6; attempt++) {
         try {
           const created = await createUserWithEmailAndPassword(
             secondaryAuth,
@@ -1708,11 +1721,15 @@ export const authService = {
           return { uid, finalLoginId: candidate };
         } catch (err: unknown) {
           const code = (err as { code?: string })?.code || '';
-          if (code === 'auth/email-already-in-use' && attempt < 3) {
-            candidate =
-              role === 'STUDENT'
-                ? generateStudentLoginId(fullName)
-                : generateTGLoginId(fullName);
+          if (code === 'auth/email-already-in-use' && attempt < 5) {
+            do {
+              candidate = (
+                role === 'STUDENT'
+                  ? generateStudentLoginId(fullName)
+                  : generateTGLoginId(fullName)
+              ).toLowerCase();
+            } while (reservedClientLoginIds.has(candidate));
+            reservedClientLoginIds.add(candidate);
             continue;
           }
           throw err;
@@ -2594,6 +2611,316 @@ export const authService = {
       batchName,
       purgedStudentsCount: finalUidList.length,
       purgedRequestsCount: purgedRequestIds.size,
+      purgedFirestoreDocs: allDeleteRefs.length,
+      authDeletedCount,
+      authDeleted: finalUidList.length === 0 ? true : authDeleted,
+      authNotice,
+    };
+  },
+
+  /**
+   * Privileged HOD-Only Bulk All-TG Permanent Purge.
+   * Deletes all Teacher Guardian records (`users` role TG, `invites` role TG,
+   * `tgProfiles`, `tgDirectory`), clears any stuck `PENDING_TG` `gatePassRequests`
+   * along with their matching `studentRequestLocks`, writes an `ALL_TGS_PURGED`
+   * audit record, and invokes `/api/recovery/purge-all-tgs-auth-users` to bulk-remove
+   * Firebase Auth credentials, server recovery challenges, and notification records.
+   * Student accounts, historical completed passes, and the HOD account are preserved.
+   */
+  async purgeAllTGsByHOD(): Promise<PurgeAllTGsResult> {
+    if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
+      throw new Error('Only the authorized HOD account may permanently delete all Teacher Guardians.');
+    }
+
+    const hodUid = auth.currentUser.uid;
+    let tgUsersSnap;
+    let tgInvitesSnap;
+    let tgProfilesSnap;
+    let tgDirSnap;
+    let pendingTgReqsSnap;
+
+    try {
+      [tgUsersSnap, tgInvitesSnap, tgProfilesSnap, tgDirSnap, pendingTgReqsSnap] =
+        await Promise.all([
+          getDocs(query(collection(db, USERS_COL), where('role', '==', 'TG'))),
+          getDocs(query(collection(db, INVITES_COL), where('role', '==', 'TG'))),
+          getDocs(collection(db, TG_PROFILES_COL)),
+          getDocs(collection(db, TG_DIR_COL)),
+          getDocs(query(collection(db, 'gatePassRequests'), where('status', '==', 'PENDING_TG'))),
+        ]);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, TG_DIR_COL);
+    }
+
+    const refsToDelete = new Map<string, DocumentReference>();
+    const verifiedTgUids = new Set<string>();
+    const verifiedLoginIds = new Set<string>();
+
+    tgUsersSnap.docs.forEach((d) => {
+      const uid = d.id;
+      const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+      if (uid === hodUid || loginId === FIXED_HOD_EMAIL) return;
+      refsToDelete.set(d.ref.path, d.ref);
+      verifiedTgUids.add(uid);
+      if (loginId) verifiedLoginIds.add(loginId);
+    });
+
+    tgInvitesSnap.docs.forEach((d) => {
+      const claimed = String(d.data()?.claimedByUid || '').trim();
+      const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+      if (claimed === hodUid || loginId === FIXED_HOD_EMAIL) return;
+      refsToDelete.set(d.ref.path, d.ref);
+      if (claimed) verifiedTgUids.add(claimed);
+      if (loginId) verifiedLoginIds.add(loginId);
+    });
+
+    tgProfilesSnap.docs.forEach((d) => {
+      const uid = d.id;
+      const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+      if (uid === hodUid || loginId === FIXED_HOD_EMAIL) return;
+      refsToDelete.set(d.ref.path, d.ref);
+      verifiedTgUids.add(uid);
+      if (loginId) verifiedLoginIds.add(loginId);
+    });
+
+    tgDirSnap.docs.forEach((d) => {
+      const uid = d.id;
+      if (uid === hodUid) return;
+      refsToDelete.set(d.ref.path, d.ref);
+      verifiedTgUids.add(uid);
+    });
+
+    if (refsToDelete.size === 0 && verifiedTgUids.size === 0) {
+      throw new Error('There are no Teacher Guardian accounts to delete.');
+    }
+
+    const purgedPendingRequestIds = new Set<string>();
+    const studentLockChecks: Array<{ reqId: string; studentUid: string }> = [];
+
+    pendingTgReqsSnap.docs.forEach((reqDoc) => {
+      const reqTgUid = String(reqDoc.data()?.tgUid || '').trim();
+      const studentUid = String(reqDoc.data()?.studentUid || '').trim();
+      if (verifiedTgUids.has(reqTgUid) || verifiedTgUids.size > 0) {
+        refsToDelete.set(reqDoc.ref.path, reqDoc.ref);
+        purgedPendingRequestIds.add(reqDoc.id);
+        if (studentUid) {
+          studentLockChecks.push({ reqId: reqDoc.id, studentUid });
+        }
+      }
+    });
+
+    if (studentLockChecks.length > 0) {
+      const seenStudents = new Set<string>();
+      for (const item of studentLockChecks) {
+        if (seenStudents.has(item.studentUid)) continue;
+        seenStudents.add(item.studentUid);
+        const lockRef = doc(db, 'studentRequestLocks', item.studentUid);
+        try {
+          const lockSnap = await getDoc(lockRef);
+          if (
+            lockSnap.exists() &&
+            purgedPendingRequestIds.has(String(lockSnap.data()?.activeRequestId || ''))
+          ) {
+            refsToDelete.set(lockRef.path, lockRef);
+          }
+        } catch (error) {
+          handleFirestoreError(error, OperationType.GET, `studentRequestLocks/${item.studentUid}`);
+        }
+      }
+    }
+
+    const hodName =
+      (auth.currentUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+    const allDeleteRefs = Array.from(refsToDelete.values());
+    const finalUidList = Array.from(verifiedTgUids).filter((uid) => uid && uid !== hodUid);
+    const finalLoginList = Array.from(verifiedLoginIds).filter(
+      (email) => email && email !== FIXED_HOD_EMAIL
+    );
+
+    const invokeServerTgPurge = async (serverFullPurge: boolean) => {
+      const idToken = await auth.currentUser!.getIdToken();
+      const uidChunks: string[][] = [];
+      for (let i = 0; i < finalUidList.length; i += 250) {
+        uidChunks.push(finalUidList.slice(i, i + 250));
+      }
+      const loginChunks: string[][] = [];
+      for (let i = 0; i < finalLoginList.length; i += 250) {
+        loginChunks.push(finalLoginList.slice(i, i + 250));
+      }
+      const totalRequests = Math.max(uidChunks.length, loginChunks.length, 1);
+
+      let totalAuthDeleted = 0;
+      let allAuthDeleted = true;
+      let serverPurgeCompleted = false;
+      let serverCleanedDocs = 0;
+      let serverTgsCount = finalUidList.length;
+      let serverPendingRequestsCount = purgedPendingRequestIds.size;
+      let notice: string | undefined;
+
+      for (let idx = 0; idx < totalRequests; idx += 1) {
+        const uidChunk = uidChunks[idx] || [];
+        const loginChunk = loginChunks[idx] || [];
+
+        const resp = await fetch('/api/recovery/purge-all-tgs-auth-users', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            hodName,
+            serverFullPurge: serverFullPurge && idx === 0,
+            purgedPendingRequestsCount: purgedPendingRequestIds.size,
+            tgUids: uidChunk,
+            tgLoginIds: loginChunk,
+          }),
+        });
+
+        const json = (await resp.json().catch(() => ({}))) as {
+          success?: boolean;
+          serverPurgeCompleted?: boolean;
+          cleanedServerRecordsCount?: number;
+          purgedTgsCount?: number;
+          purgedPendingRequestsCount?: number;
+          authDeleted?: boolean;
+          authDeletedCount?: number;
+          reason?: string;
+          error?: string;
+        };
+
+        if (resp.ok && json.success) {
+          totalAuthDeleted += Number(json.authDeletedCount || 0);
+          serverCleanedDocs += Number(json.cleanedServerRecordsCount || 0);
+          if (typeof json.purgedTgsCount === 'number') {
+            serverTgsCount = Math.max(serverTgsCount, json.purgedTgsCount);
+          }
+          if (typeof json.purgedPendingRequestsCount === 'number') {
+            serverPendingRequestsCount = Math.max(
+              serverPendingRequestsCount,
+              json.purgedPendingRequestsCount
+            );
+          }
+          if (json.serverPurgeCompleted) {
+            serverPurgeCompleted = true;
+          }
+          if (!json.authDeleted) {
+            allAuthDeleted = false;
+            notice =
+              json.reason ||
+              json.error ||
+              'Portal records purged; sign-in credential cleanup is pending administrator configuration.';
+          }
+        } else {
+          allAuthDeleted = false;
+          notice =
+            json.error ||
+            json.reason ||
+            'Portal records purged; sign-in credential cleanup could not be completed on the server.';
+        }
+      }
+
+      return {
+        totalAuthDeleted,
+        allAuthDeleted,
+        serverPurgeCompleted,
+        serverCleanedDocs,
+        serverTgsCount,
+        serverPendingRequestsCount,
+        notice,
+      };
+    };
+
+    let batch = writeBatch(db);
+    let opCount = 0;
+    let clientPermissionError: unknown = null;
+
+    const commitCurrentBatch = async () => {
+      if (opCount === 0) return;
+      try {
+        await batch.commit();
+      } catch (error) {
+        const errCode = (error as { code?: string } | undefined)?.code || '';
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (
+          errCode === 'permission-denied' ||
+          errMsg.toLowerCase().includes('missing or insufficient permissions')
+        ) {
+          clientPermissionError = error;
+          throw error;
+        }
+        handleFirestoreError(error, OperationType.DELETE, TG_DIR_COL);
+      }
+      batch = writeBatch(db);
+      opCount = 0;
+    };
+
+    try {
+      for (const ref of allDeleteRefs) {
+        batch.delete(ref);
+        opCount += 1;
+        if (opCount >= 400) {
+          await commitCurrentBatch();
+        }
+      }
+
+      const audit = buildAuditEventDoc({
+        requestId: 'ALL_TGS',
+        actorUid: hodUid,
+        actorRole: 'HOD',
+        actorName: hodName,
+        action: 'ALL_TGS_PURGED',
+        metadata: {
+          purgedTgsCount: finalUidList.length,
+          purgedPendingRequestsCount: purgedPendingRequestIds.size,
+          purgedFirestoreDocs: allDeleteRefs.length,
+        },
+      });
+      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+      opCount += 1;
+
+      await commitCurrentBatch();
+    } catch (error) {
+      if (!clientPermissionError) {
+        throw error;
+      }
+
+      try {
+        const fallback = await invokeServerTgPurge(true);
+        if (fallback.serverPurgeCompleted) {
+          return {
+            purgedTgsCount: fallback.serverTgsCount,
+            purgedPendingRequestsCount: fallback.serverPendingRequestsCount,
+            purgedFirestoreDocs: Math.max(allDeleteRefs.length, fallback.serverCleanedDocs),
+            authDeletedCount: fallback.totalAuthDeleted,
+            authDeleted: fallback.serverTgsCount === 0 ? true : fallback.allAuthDeleted,
+            authNotice: fallback.notice,
+          };
+        }
+      } catch {
+        // Fall through to structured permission diagnostic
+      }
+
+      handleFirestoreError(clientPermissionError, OperationType.DELETE, TG_DIR_COL);
+    }
+
+    let authDeletedCount = 0;
+    let authDeleted = true;
+    let authNotice: string | undefined;
+
+    try {
+      const serverRes = await invokeServerTgPurge(false);
+      authDeletedCount = serverRes.totalAuthDeleted;
+      authDeleted = serverRes.allAuthDeleted;
+      authNotice = serverRes.notice;
+    } catch {
+      authDeleted = false;
+      authNotice =
+        'Portal records purged; could not reach backend server to finalize credential removal.';
+    }
+
+    return {
+      purgedTgsCount: finalUidList.length,
+      purgedPendingRequestsCount: purgedPendingRequestIds.size,
       purgedFirestoreDocs: allDeleteRefs.length,
       authDeletedCount,
       authDeleted: finalUidList.length === 0 ? true : authDeleted,

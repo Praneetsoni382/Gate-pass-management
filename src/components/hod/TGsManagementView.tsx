@@ -9,18 +9,21 @@ import {
   CheckCircle2,
   UserPlus,
 } from 'lucide-react';
-import { AcademicBatch, TGProfile, UserAccount } from '../../types';
+import { AcademicBatch, GatePassRequest, TGProfile, UserAccount } from '../../types';
 import { buildTGVaultRecords, TGVaultRecord } from '../../utils/vaultHelpers';
 import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
 
+const BULK_TG_CONFIRM_PHRASE = 'DELETE ALL TGS';
+
 interface TGsManagementViewProps {
   allUsers: UserAccount[];
   tgProfiles: TGProfile[];
   tgDirectory: TGProfile[];
   batches: AcademicBatch[];
+  allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
 }
@@ -30,6 +33,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   tgProfiles,
   tgDirectory,
   batches,
+  allRequests = [],
   hodUid,
   hodName,
 }) => {
@@ -42,6 +46,12 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   const [purgeSubmitting, setPurgeSubmitting] = useState(false);
   const [purgeError, setPurgeError] = useState<string | null>(null);
   const [purgeSuccess, setPurgeSuccess] = useState<string | null>(null);
+
+  // Permanent bulk All-TGs purge confirmation state
+  const [bulkPurgeModalOpen, setBulkPurgeModalOpen] = useState(false);
+  const [bulkPurgeConfirmText, setBulkPurgeConfirmText] = useState('');
+  const [bulkPurgeSubmitting, setBulkPurgeSubmitting] = useState(false);
+  const [bulkPurgeError, setBulkPurgeError] = useState<string | null>(null);
 
   const tgRecords = useMemo(
     () => buildTGVaultRecords(allUsers, tgProfiles, tgDirectory, batches),
@@ -56,6 +66,11 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
         tg.fullName.toLowerCase().includes(q) || tg.loginId.toLowerCase().includes(q)
     );
   }, [tgRecords, searchQuery]);
+
+  const pendingTgRequestsCount = useMemo(
+    () => allRequests.filter((r) => r.status === 'PENDING_TG').length,
+    [allRequests]
+  );
 
   const openVault = (tg: TGVaultRecord) => {
     setActiveVaultTG(tg);
@@ -90,6 +105,40 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
     }
   };
 
+  const handleConfirmPurgeAllTGs = async () => {
+    if (bulkPurgeConfirmText.trim() !== BULK_TG_CONFIRM_PHRASE) {
+      setBulkPurgeError(
+        `Type "${BULK_TG_CONFIRM_PHRASE}" exactly to confirm permanent deletion of all Teacher Guardians.`
+      );
+      return;
+    }
+
+    setBulkPurgeError(null);
+    setPurgeError(null);
+    setPurgeSuccess(null);
+    setBulkPurgeSubmitting(true);
+
+    try {
+      const result = await authService.purgeAllTGsByHOD();
+      const authSuffix = result.authDeleted
+        ? 'All TG sign-in credentials were also permanently removed.'
+        : 'All TG portal records were deleted and sign-in access is permanently blocked.';
+      setPurgeSuccess(
+        `Permanently deleted all Teacher Guardians — removed ${result.purgedTgsCount} TG account(s), cleared ${result.purgedPendingRequestsCount} pending TG request(s), and deleted ${result.purgedFirestoreDocs} database record(s). ${authSuffix}`
+      );
+      setBulkPurgeModalOpen(false);
+      setBulkPurgeConfirmText('');
+      setActiveVaultTG(null);
+      setPurgeConfirmTarget(null);
+    } catch (err: unknown) {
+      setBulkPurgeError(
+        formatUserErrorMessage(err, 'Failed to permanently delete all Teacher Guardian accounts.')
+      );
+    } finally {
+      setBulkPurgeSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Top Filter Bar */}
@@ -103,8 +152,8 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3 flex-1 sm:justify-end">
-          <div className="relative flex-1 max-w-sm">
+        <div className="flex items-center gap-3 flex-1 sm:justify-end flex-wrap">
+          <div className="relative flex-1 min-w-[200px] max-w-sm">
             <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
             <input
               type="text"
@@ -125,6 +174,21 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
             <UserPlus className="w-4 h-4" />
             <span>Import TGs</span>
           </button>
+          {tgRecords.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setBulkPurgeError(null);
+                setBulkPurgeConfirmText('');
+                setBulkPurgeModalOpen(true);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-sm font-extrabold transition-colors whitespace-nowrap"
+              title={`Permanently delete all ${tgRecords.length} Teacher Guardian account(s)`}
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>Delete All TGs</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -492,6 +556,111 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
           </div>
         </div>
       )}
+      {/* Bulk All-TGs Permanent Deletion Confirmation Modal */}
+      {bulkPurgeModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl border border-rose-200">
+            <div className="bg-rose-700 text-white px-6 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="font-extrabold text-lg">Confirm Permanent All-TG Deletion</h3>
+              </div>
+              <button
+                type="button"
+                disabled={bulkPurgeSubmitting}
+                onClick={() => setBulkPurgeModalOpen(false)}
+                className="p-1.5 rounded-lg text-rose-100 hover:text-white hover:bg-rose-800 disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-sm">
+              <p className="font-bold text-slate-900 text-base">
+                Permanently delete all{' '}
+                <span className="text-rose-700">{tgRecords.length} Teacher Guardian(s)</span>?
+              </p>
+
+              <div className="grid grid-cols-2 gap-3 bg-rose-50/70 border border-rose-200 rounded-xl p-3.5 text-xs">
+                <div>
+                  <span className="text-rose-700 font-bold block">TGs to Remove</span>
+                  <span className="text-xl font-black text-rose-900 tabular-nums">
+                    {tgRecords.length}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-rose-700 font-bold block">Pending TG Queue to Clear</span>
+                  <span className="text-xl font-black text-rose-900 tabular-nums">
+                    {pendingTgRequestsCount}
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-slate-600 font-medium leading-relaxed">
+                This irreversibly deletes every Teacher Guardian account from the portal — including
+                their sign-in credentials, passwords, roster invites, TG profiles, directory
+                listings, notification devices, and any stuck pending TG queue requests. Student
+                accounts, completed gate passes, and the HOD administrator account remain untouched.
+              </p>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="tgs-view-bulk-purge-confirm"
+                  className="block text-xs font-extrabold text-slate-800"
+                >
+                  Type{' '}
+                  <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded border border-slate-300 text-rose-700">
+                    {BULK_TG_CONFIRM_PHRASE}
+                  </span>{' '}
+                  to confirm:
+                </label>
+                <input
+                  id="tgs-view-bulk-purge-confirm"
+                  type="text"
+                  value={bulkPurgeConfirmText}
+                  disabled={bulkPurgeSubmitting}
+                  onChange={(e) => setBulkPurgeConfirmText(e.target.value)}
+                  placeholder={BULK_TG_CONFIRM_PHRASE}
+                  className="w-full px-3.5 py-2.5 border border-rose-300 rounded-xl bg-white text-slate-900 font-bold outline-none focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+
+              {bulkPurgeError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-start gap-2 font-semibold">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{bulkPurgeError}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={bulkPurgeSubmitting}
+                  onClick={() => {
+                    setBulkPurgeModalOpen(false);
+                    setBulkPurgeConfirmText('');
+                    setBulkPurgeError(null);
+                  }}
+                  className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-xl font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    bulkPurgeSubmitting ||
+                    bulkPurgeConfirmText.trim() !== BULK_TG_CONFIRM_PHRASE
+                  }
+                  onClick={handleConfirmPurgeAllTGs}
+                  className="px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white rounded-xl font-extrabold disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {bulkPurgeSubmitting ? 'Deleting All TGs…' : 'Confirm Delete All TGs'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <ExcelImportModal
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}

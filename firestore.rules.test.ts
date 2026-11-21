@@ -223,7 +223,7 @@ describe('4. ID Generation (4-char suffix), Date Countdown & Strict Excel Roster
     expect(formatCountdown(0)).toBe('00:00');
   });
 
-  it('parses Student Excel with Student Name + Branch, ignores unrelated columns, and skips duplicates', async () => {
+  it('parses Student Excel with Student Name + Branch, keeps same-name students valid, and generates unique login IDs', async () => {
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.aoa_to_sheet([
       ['Student Name', 'Branch', 'Personal Email', 'Favorite Color'],
@@ -242,13 +242,58 @@ describe('4. ID Generation (4-char suffix), Date Countdown & Strict Excel Roster
       new Set(['existing student|cse|2025 – 29'])
     );
     expect(result.summary.totalRows).toBe(4);
-    expect(result.summary.validRows).toBe(1);
-    expect(result.summary.duplicatesSkipped).toBe(2);
-    expect(result.summary.invalidRows).toBe(3); // 2 duplicates + 1 invalid blank-name row
+    expect(result.summary.validRows).toBe(3);
+    expect(result.summary.duplicatesSkipped).toBe(0);
+    expect(result.summary.invalidRows).toBe(1); // Only blank-name row is invalid
+    expect(result.rows[0].isValid).toBe(true);
+    expect(result.rows[0].isDuplicate).toBe(false);
     expect(result.rows[0].loginId).toMatch(/^riyasharma[a-z0-9]{4}@sistec\.com$/);
-    expect(result.rows[1].isDuplicate).toBe(true);
-    expect(result.rows[2].isDuplicate).toBe(true);
+    expect(result.rows[1].isValid).toBe(true);
+    expect(result.rows[1].isDuplicate).toBe(false);
+    expect(result.rows[1].loginId).toMatch(/^riyasharma[a-z0-9]{4}@sistec\.com$/);
+    expect(result.rows[1].loginId).not.toBe(result.rows[0].loginId);
+    expect(result.rows[2].isValid).toBe(true);
+    expect(result.rows[2].isDuplicate).toBe(false);
+    expect(result.rows[2].loginId).toMatch(/^existingstud[a-z0-9]{4}@sistec\.com$/);
     expect(result.rows[3].isValid).toBe(false);
+    expect(
+      changePasswordSchema.safeParse({
+        newPassword: result.rows[0].temporaryPassword,
+        confirmPassword: result.rows[0].temporaryPassword,
+      }).success
+    ).toBe(true);
+    expect(
+      changePasswordSchema.safeParse({
+        newPassword: result.rows[1].temporaryPassword,
+        confirmPassword: result.rows[1].temporaryPassword,
+      }).success
+    ).toBe(true);
+  });
+
+  it('generates distinct login IDs across 50 identically named students without collisions', async () => {
+    const wb = XLSX.utils.book_new();
+    const aoa: string[][] = [['Student Name', 'Branch']];
+    for (let i = 0; i < 50; i++) {
+      aoa.push(['Aarav Patel', 'CSE']);
+    }
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    XLSX.utils.book_append_sheet(wb, ws, 'SameNames');
+    const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+    const existing = new Set(['aaravpatel0000@sistec.com']);
+    const result = await excelService.parseStudentExcel(buf, '2025-29', existing);
+
+    expect(result.summary.totalRows).toBe(50);
+    expect(result.summary.validRows).toBe(50);
+    expect(result.summary.invalidRows).toBe(0);
+    expect(result.summary.duplicatesSkipped).toBe(0);
+
+    const uniqueIds = new Set(result.rows.map((r) => r.loginId));
+    expect(uniqueIds.size).toBe(50);
+    expect(uniqueIds.has('aaravpatel0000@sistec.com')).toBe(false);
+    for (const row of result.rows) {
+      expect(row.loginId).toMatch(/^aaravpatel[a-z0-9]{4,6}@sistec\.com$/);
+    }
   });
 
   it('parses TG Excel with TG Name, ignores extra columns, and detects existing TG duplicates', async () => {
@@ -1135,3 +1180,54 @@ describe('13. Null-Resource Get Guards & Sanitized User Error Formatting', () =>
     expect(errorUtilText).not.toContain('Brevo');
   });
 });
+
+describe('14. HOD One-Go Delete All Teacher Guardians (TGs) Permanent Purge Contract', () => {
+  it('syncs ALL_TGS_PURGED audit action and TG_BULK_PURGE scope across rules, types, blueprint, and server', () => {
+    const typesText = fs.readFileSync(path.join(rootDir, 'src/types/index.ts'), 'utf8');
+    const adminFirebaseText = fs.readFileSync(
+      path.join(rootDir, 'server/adminFirebase.ts'),
+      'utf8'
+    );
+
+    expect(rulesText).toContain("'ALL_TGS_PURGED'");
+    expect(typesText).toContain("'ALL_TGS_PURGED'");
+    expect(blueprint.entities.AuditEvent.properties.action.enum).toContain('ALL_TGS_PURGED');
+    expect(blueprint.entities.RecoveryRateLimit.properties.scope.enum).toContain('TG_BULK_PURGE');
+    expect(adminFirebaseText).toContain("'TG_BULK_PURGE'");
+  });
+
+  it('wires purgeAllTGsByHOD, backend bulk TG purge endpoint, and Delete All TGs confirmation modal', () => {
+    const authServiceText = fs.readFileSync(
+      path.join(rootDir, 'src/services/authService.ts'),
+      'utf8'
+    );
+    const serverRecoveryText = fs.readFileSync(
+      path.join(rootDir, 'server/recoveryService.ts'),
+      'utf8'
+    );
+    const tgsViewText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/TGsManagementView.tsx'),
+      'utf8'
+    );
+    const hodShellText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/HodDashboardShell.tsx'),
+      'utf8'
+    );
+
+    expect(authServiceText).toContain('async purgeAllTGsByHOD(');
+    expect(authServiceText).toContain('/api/recovery/purge-all-tgs-auth-users');
+    expect(authServiceText).toContain("action: 'ALL_TGS_PURGED'");
+
+    expect(serverRecoveryText).toContain("router.post('/purge-all-tgs-auth-users'");
+    expect(serverRecoveryText).toContain("role === 'TG'");
+    expect(serverRecoveryText).toContain('/@tg\\.com$/i');
+    expect(serverRecoveryText).toContain("action: 'ALL_TGS_PURGED'");
+
+    expect(tgsViewText).toContain('authService.purgeAllTGsByHOD()');
+    expect(tgsViewText).toContain('Delete All TGs');
+    expect(tgsViewText).toContain('Confirm Permanent All-TG Deletion');
+    expect(tgsViewText).toContain('DELETE ALL TGS');
+    expect(hodShellText).toContain('allRequests={allRequests}');
+  });
+});
+

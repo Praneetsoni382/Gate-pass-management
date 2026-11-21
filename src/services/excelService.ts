@@ -5,6 +5,7 @@
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import {
+  generateAlphanumericSuffix,
   generateStudentLoginId,
   generateTGLoginId,
   generateTemporaryPassword,
@@ -103,7 +104,7 @@ export const excelService = {
     fileBuffer: ArrayBuffer,
     selectedBatchName: string,
     existingLoginIds: Set<string>,
-    existingStudentKeys: Set<string> = new Set()
+    _existingStudentKeys: Set<string> = new Set()
   ): Promise<{ rows: ImportedStudentRow[]; summary: ParseSummary }> {
     const aoa = readWorksheet(fileBuffer);
 
@@ -131,11 +132,11 @@ export const excelService = {
       );
     }
 
-    const usedIds = new Set<string>(existingLoginIds);
-    const seenStudents = new Set<string>(existingStudentKeys);
+    const usedIds = new Set<string>(
+      Array.from(existingLoginIds, (id) => id.trim().toLowerCase()).filter(Boolean)
+    );
     const rows: ImportedStudentRow[] = [];
     let totalRows = 0;
-    let duplicatesSkipped = 0;
 
     for (let i = 1; i < aoa.length; i++) {
       const row = aoa[i];
@@ -148,7 +149,6 @@ export const excelService = {
       const fullName = rawName.trim();
       const branch = rawBranch.trim();
       const errors: string[] = [];
-      let isDuplicate = false;
 
       if (!fullName || fullName.length < 2) {
         errors.push('Student name is required (minimum 2 characters).');
@@ -161,24 +161,17 @@ export const excelService = {
         errors.push('Branch cannot exceed 100 characters.');
       }
 
-      const identityKey = normalizeIdentityKey(fullName, `${branch}|${selectedBatchName}`);
-      if (fullName.length >= 2 && branch.length >= 2) {
-        if (seenStudents.has(identityKey)) {
-          isDuplicate = true;
-          duplicatesSkipped++;
-          errors.push('Duplicate student record (already in sheet or already provisioned in this batch).');
-        } else {
-          seenStudents.add(identityKey);
-        }
-      }
-
       let loginId = '';
       if (fullName.length >= 2 && errors.length === 0) {
         let attempts = 0;
         do {
-          loginId = generateStudentLoginId(fullName);
+          loginId = (
+            attempts < 200
+              ? generateStudentLoginId(fullName)
+              : generateStudentLoginId(fullName, generateAlphanumericSuffix(6))
+          ).toLowerCase();
           attempts++;
-        } while (usedIds.has(loginId) && attempts < 200);
+        } while (usedIds.has(loginId) && attempts < 400);
 
         if (usedIds.has(loginId)) {
           errors.push('Could not generate a unique institutional login ID.');
@@ -197,7 +190,7 @@ export const excelService = {
         loginId,
         temporaryPassword,
         isValid: errors.length === 0,
-        isDuplicate,
+        isDuplicate: false,
         errors,
       });
     }
@@ -211,7 +204,7 @@ export const excelService = {
         totalRows,
         validRows,
         invalidRows,
-        duplicatesSkipped,
+        duplicatesSkipped: 0,
         detectedNameCol: headerRow[nameColIdx],
         detectedBranchCol: headerRow[branchColIdx],
       },

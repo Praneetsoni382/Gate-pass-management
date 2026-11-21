@@ -145,6 +145,7 @@ export interface AuditEvent {
     | 'TG_DELETED'
     | 'STUDENT_PURGED'
     | 'TG_PURGED'
+    | 'ALL_TGS_PURGED'
     | 'PROFILE_COMPLETED'
     | 'RECOVERY_EMAIL_LINKED'
     | 'RECOVERY_EMAIL_VERIFIED'
