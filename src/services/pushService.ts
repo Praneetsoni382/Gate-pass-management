@@ -452,6 +452,7 @@ export const pushService = {
         method: 'POST',
         headers,
         body: JSON.stringify({ requestId, eventType }),
+        keepalive: true,
       });
 
       if (!resp.ok) {

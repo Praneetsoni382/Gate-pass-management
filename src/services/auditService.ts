@@ -4,6 +4,8 @@ import {
   setDoc,
   query,
   where,
+  orderBy,
+  limit,
   onSnapshot,
   serverTimestamp,
   Unsubscribe,
@@ -77,7 +79,10 @@ export const auditService = {
     callback: (logs: AuditEvent[]) => void
   ): Unsubscribe {
     const colRef = collection(db, AUDIT_COLLECTION);
-    const q = role === 'HOD' ? colRef : query(colRef, where('actorUid', '==', uid));
+    const q =
+      role === 'HOD'
+        ? query(colRef, orderBy('timestamp', 'desc'), limit(200))
+        : query(colRef, where('actorUid', '==', uid), orderBy('timestamp', 'desc'), limit(100));
 
     return onSnapshot(
       q,
@@ -98,7 +103,7 @@ export const auditService = {
           };
         });
         events.sort((a, b) => b.timestamp - a.timestamp);
-        callback(events.slice(0, 300));
+        callback(events);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, AUDIT_COLLECTION);

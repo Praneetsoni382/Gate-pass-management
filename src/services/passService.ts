@@ -4,7 +4,9 @@ import {
   getDoc,
   query,
   where,
-  writeBatch,
+  orderBy,
+  limit,
+  runTransaction,
   serverTimestamp,
   onSnapshot,
   Unsubscribe,
@@ -21,8 +23,39 @@ import { pushService } from './pushService';
 
 const REQUESTS_COL = 'gatePassRequests';
 const LOCKS_COL = 'studentRequestLocks';
+const PROFILES_COL = 'studentProfiles';
+const TG_DIR_COL = 'tgDirectory';
 const AUDIT_COL = 'gatePassAuditEvents';
 const PASS_VALIDITY_MS = 30 * 60 * 1000;
+
+export function generateUniqueGatePassNo(year = new Date().getFullYear()): string {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase();
+  return `GP${year}-${hex}`;
+}
+
+function dispatchNotificationReliably(
+  requestId: string,
+  eventType: 'GATE_PASS_CREATED' | 'TG_APPROVED' | 'HOD_APPROVED'
+): void {
+  void (async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await pushService.dispatchGatePassEventNotification(requestId, eventType);
+        if (res.ok) return;
+      } catch {
+        // Retry once on transient network/server failures
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
+  })();
+}
 
 function mapRequestDoc(data: Record<string, unknown>, id: string): GatePassRequest {
   const passActivatedAt = data.passActivatedAt
@@ -59,6 +92,13 @@ function mapRequestDoc(data: Record<string, unknown>, id: string): GatePassReque
   };
 }
 
+class RequestRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RequestRejectedError';
+  }
+}
+
 export const passService = {
   subscribeRequests(
     uid: string,
@@ -66,12 +106,66 @@ export const passService = {
     callback: (requests: GatePassRequest[]) => void
   ): Unsubscribe {
     const colRef = collection(db, REQUESTS_COL);
+
+    if (role === 'HOD') {
+      const activeMap = new Map<string, GatePassRequest>();
+      const recentMap = new Map<string, GatePassRequest>();
+
+      const emitMerged = () => {
+        const merged = new Map<string, GatePassRequest>(recentMap);
+        for (const [k, v] of activeMap.entries()) {
+          merged.set(k, v);
+        }
+        const list = Array.from(merged.values());
+        list.sort((a, b) => b.createdAt - a.createdAt);
+        callback(list);
+      };
+
+      const activeQ = query(
+        colRef,
+        where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE']),
+        limit(250)
+      );
+      const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(300));
+
+      const unsubActive = onSnapshot(
+        activeQ,
+        (snapshot) => {
+          activeMap.clear();
+          snapshot.docs.forEach((d) => {
+            activeMap.set(d.id, mapRequestDoc(d.data(), d.id));
+          });
+          emitMerged();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+        }
+      );
+
+      const unsubRecent = onSnapshot(
+        recentQ,
+        (snapshot) => {
+          recentMap.clear();
+          snapshot.docs.forEach((d) => {
+            recentMap.set(d.id, mapRequestDoc(d.data(), d.id));
+          });
+          emitMerged();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+        }
+      );
+
+      return () => {
+        unsubActive();
+        unsubRecent();
+      };
+    }
+
     const q =
-      role === 'HOD'
-        ? colRef
-        : role === 'TG'
-        ? query(colRef, where('tgUid', '==', uid))
-        : query(colRef, where('studentUid', '==', uid));
+      role === 'TG'
+        ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(200))
+        : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(50));
 
     return onSnapshot(
       q,
@@ -98,16 +192,24 @@ export const passService = {
     tgUid: string;
     tgName: string;
   }): Promise<{ success: boolean; request?: GatePassRequest; error?: string }> {
+    const cleanReason = data.reason.trim().slice(0, 250);
+    if (cleanReason.length < 5) {
+      return {
+        success: false,
+        error: 'Please provide a specific reason for leaving (at least 5 characters).',
+      };
+    }
+
     const lockRef = doc(db, LOCKS_COL, data.studentUid);
-    let lockSnap;
+    let initialLockSnap;
     try {
-      lockSnap = await getDoc(lockRef);
+      initialLockSnap = await getDoc(lockRef);
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, `${LOCKS_COL}/${data.studentUid}`);
     }
 
-    if (lockSnap.exists()) {
-      const lock = lockSnap.data();
+    if (initialLockSnap.exists()) {
+      const lock = initialLockSnap.data();
       const lockStatus = lock.status as string;
       const activatedMs = lock.passActivatedAt ? timestampToMillis(lock.passActivatedAt) : 0;
 
@@ -116,7 +218,6 @@ export const passService = {
         activatedMs > 0 &&
         Date.now() >= activatedMs + PASS_VALIDITY_MS + 4000
       ) {
-        // Expire the completed pass and release lock first
         await this.expirePass(
           lock.activeRequestId,
           data.studentUid,
@@ -143,70 +244,121 @@ export const passService = {
       }
     }
 
-    const year = new Date().getFullYear();
-    const randomBytes = new Uint32Array(1);
-    crypto.getRandomValues(randomBytes);
-    const randomSuffix = 10000 + (randomBytes[0] % 90000);
-    const gatePassNo = `GP${year}-${randomSuffix}`;
-
-    const reqRef = doc(db, REQUESTS_COL, gatePassNo);
-    const batch = writeBatch(db);
-
-    const reqPayload = {
-      id: gatePassNo,
-      gatePassNo,
-      studentUid: data.studentUid,
-      studentName: data.studentName.trim().slice(0, 100),
-      studentLoginId: data.studentLoginId.trim().slice(0, 128),
-      branch: data.branch.trim().slice(0, 100),
-      academicBatch: data.academicBatch.trim().slice(0, 60),
-      parentContact: data.parentContact.trim().slice(0, 15),
-      photoUrl: data.photoUrl,
-      reason: data.reason.trim().slice(0, 250),
-      status: 'PENDING_TG' as const,
-      tgUid: data.tgUid,
-      tgName: data.tgName.trim().slice(0, 100),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    batch.set(reqRef, reqPayload);
-    batch.set(lockRef, {
-      studentUid: data.studentUid,
-      activeRequestId: gatePassNo,
-      status: 'PENDING_TG',
-      tgUid: data.tgUid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    const audit = buildAuditEventDoc({
-      requestId: gatePassNo,
-      actorUid: data.studentUid,
-      actorRole: 'STUDENT',
-      actorName: data.studentName,
-      action: 'REQUEST_CREATED',
-      toStatus: 'PENDING_TG',
-      metadata: { reason: reqPayload.reason, assignedTg: reqPayload.tgName },
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+    let createdPassNo = '';
+    let createdRequestPayload: GatePassRequest | undefined;
 
     try {
-      await batch.commit();
+      await runTransaction(db, async (tx) => {
+        const profileRef = doc(db, PROFILES_COL, data.studentUid);
+        const [lockSnap, profileSnap] = await Promise.all([
+          tx.get(lockRef),
+          tx.get(profileRef),
+        ]);
+
+        if (!profileSnap.exists()) {
+          throw new RequestRejectedError(
+            'Your student profile must be completed before submitting a gate pass request.'
+          );
+        }
+
+        const stuProfile = profileSnap.data() as Record<string, unknown>;
+        const assignedTgUid = String(stuProfile.assignedTgUid || '').trim();
+        if (!assignedTgUid) {
+          throw new RequestRejectedError('No assigned Teacher Guardian found on your profile.');
+        }
+
+        const tgDirRef = doc(db, TG_DIR_COL, assignedTgUid);
+        const tgDirSnap = await tx.get(tgDirRef);
+        if (!tgDirSnap.exists() || tgDirSnap.data()?.active !== true) {
+          throw new RequestRejectedError(
+            'Your assigned Teacher Guardian is currently unavailable. Contact HOD.'
+          );
+        }
+
+        if (lockSnap.exists()) {
+          throw new RequestRejectedError(
+            'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.'
+          );
+        }
+
+        const year = new Date().getFullYear();
+        let candidateNo = generateUniqueGatePassNo(year);
+        let reqRef = doc(db, REQUESTS_COL, candidateNo);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const existingReqSnap = await tx.get(reqRef);
+          if (!existingReqSnap.exists()) break;
+          candidateNo = generateUniqueGatePassNo(year);
+          reqRef = doc(db, REQUESTS_COL, candidateNo);
+        }
+
+        const tgDirData = tgDirSnap.data() as Record<string, unknown>;
+        const authoritativeStudentName = String(stuProfile.fullName || '').slice(0, 100);
+        const authoritativeTgName = String(tgDirData.fullName || stuProfile.assignedTgName || '').slice(0, 100);
+
+        const reqPayload = {
+          id: candidateNo,
+          gatePassNo: candidateNo,
+          studentUid: data.studentUid,
+          studentName: authoritativeStudentName,
+          studentLoginId: String(stuProfile.loginId || '').slice(0, 128),
+          branch: String(stuProfile.branch || '').slice(0, 100),
+          academicBatch: String(stuProfile.batchName || '').slice(0, 60),
+          parentContact: String(stuProfile.parentContact || '').slice(0, 15),
+          photoUrl: String(stuProfile.photoUrl || ''),
+          reason: cleanReason,
+          status: 'PENDING_TG' as const,
+          tgUid: assignedTgUid,
+          tgName: authoritativeTgName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+
+        tx.set(reqRef, reqPayload);
+        tx.set(lockRef, {
+          studentUid: data.studentUid,
+          activeRequestId: candidateNo,
+          status: 'PENDING_TG',
+          tgUid: assignedTgUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        const audit = buildAuditEventDoc({
+          requestId: candidateNo,
+          actorUid: data.studentUid,
+          actorRole: 'STUDENT',
+          actorName: authoritativeStudentName,
+          action: 'REQUEST_CREATED',
+          toStatus: 'PENDING_TG',
+          metadata: { reason: reqPayload.reason, assignedTg: reqPayload.tgName },
+        });
+        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+
+        createdPassNo = candidateNo;
+        createdRequestPayload = {
+          ...reqPayload,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      });
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `${REQUESTS_COL}/${gatePassNo}`);
+      if (error instanceof RequestRejectedError) {
+        return { success: false, error: error.message };
+      }
+      handleFirestoreError(
+        error,
+        OperationType.CREATE,
+        `${REQUESTS_COL}/${createdPassNo || 'new'}`
+      );
     }
 
-    // Event 1: Notify ONLY the concerned TG asynchronously (never blocks gate pass creation)
-    void pushService.dispatchGatePassEventNotification(gatePassNo, 'GATE_PASS_CREATED');
+    if (createdPassNo) {
+      dispatchNotificationReliably(createdPassNo, 'GATE_PASS_CREATED');
+    }
 
     return {
       success: true,
-      request: {
-        ...reqPayload,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
+      request: createdRequestPayload,
     };
   },
 
@@ -219,52 +371,57 @@ export const passService = {
   ): Promise<void> {
     const reqRef = doc(db, REQUESTS_COL, requestId);
     const lockRef = doc(db, LOCKS_COL, studentUid);
-    const [reqSnap, lockSnap] = await Promise.all([getDoc(reqRef), getDoc(lockRef)]);
-
-    if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_TG') {
-      throw new Error('This gate pass request is no longer pending TG review.');
-    }
-
-    const batch = writeBatch(db);
-
-    batch.update(reqRef, {
-      status: 'PENDING_HOD',
-      tgDecision: 'APPROVED',
-      tgDecidedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    if (
-      lockSnap.exists() &&
-      lockSnap.data()?.activeRequestId === requestId &&
-      lockSnap.data()?.status === 'PENDING_TG'
-    ) {
-      batch.update(lockRef, {
-        status: 'PENDING_HOD',
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const audit = buildAuditEventDoc({
-      requestId,
-      actorUid: tgUid,
-      actorRole: 'TG',
-      actorName: tgName,
-      action: 'TG_APPROVED',
-      fromStatus: 'PENDING_TG',
-      toStatus: 'PENDING_HOD',
-      metadata: { studentName },
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
     try {
-      await batch.commit();
+      await runTransaction(db, async (tx) => {
+        const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
+
+        if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_TG') {
+          throw new RequestRejectedError('This gate pass request is no longer pending TG review.');
+        }
+
+        if (reqSnap.data()?.tgUid !== tgUid) {
+          throw new RequestRejectedError('You are not the assigned TG for this request.');
+        }
+
+        tx.update(reqRef, {
+          status: 'PENDING_HOD',
+          tgDecision: 'APPROVED',
+          tgDecidedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (
+          lockSnap.exists() &&
+          lockSnap.data()?.activeRequestId === requestId &&
+          lockSnap.data()?.status === 'PENDING_TG'
+        ) {
+          tx.update(lockRef, {
+            status: 'PENDING_HOD',
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const audit = buildAuditEventDoc({
+          requestId,
+          actorUid: tgUid,
+          actorRole: 'TG',
+          actorName: tgName,
+          action: 'TG_APPROVED',
+          fromStatus: 'PENDING_TG',
+          toStatus: 'PENDING_HOD',
+          metadata: { studentName },
+        });
+        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+      });
     } catch (error) {
+      if (error instanceof RequestRejectedError) {
+        throw error;
+      }
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
 
-    // Event 2: Notify ONLY the authorized HOD asynchronously (never notifies Student or other TGs)
-    void pushService.dispatchGatePassEventNotification(requestId, 'TG_APPROVED');
+    dispatchNotificationReliably(requestId, 'TG_APPROVED');
   },
 
   async hodApprove(
@@ -276,56 +433,57 @@ export const passService = {
   ): Promise<void> {
     const reqRef = doc(db, REQUESTS_COL, requestId);
     const lockRef = doc(db, LOCKS_COL, studentUid);
-    const [reqSnap, lockSnap] = await Promise.all([getDoc(reqRef), getDoc(lockRef)]);
-
-    if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_HOD') {
-      throw new Error('This gate pass request is no longer awaiting HOD approval.');
-    }
-
-    const batch = writeBatch(db);
-
-    batch.update(reqRef, {
-      status: 'APPROVED_ACTIVE',
-      hodUid,
-      hodName: hodName.trim().slice(0, 100),
-      hodDecision: 'APPROVED',
-      hodDecidedAt: serverTimestamp(),
-      passActivatedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    if (
-      lockSnap.exists() &&
-      lockSnap.data()?.activeRequestId === requestId &&
-      lockSnap.data()?.status === 'PENDING_HOD'
-    ) {
-      batch.update(lockRef, {
-        status: 'APPROVED_ACTIVE',
-        passActivatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const audit = buildAuditEventDoc({
-      requestId,
-      actorUid: hodUid,
-      actorRole: 'HOD',
-      actorName: hodName,
-      action: 'HOD_APPROVED',
-      fromStatus: 'PENDING_HOD',
-      toStatus: 'APPROVED_ACTIVE',
-      metadata: { studentName, validityMinutes: 30 },
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
     try {
-      await batch.commit();
+      await runTransaction(db, async (tx) => {
+        const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
+
+        if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_HOD') {
+          throw new RequestRejectedError('This gate pass request is no longer awaiting HOD approval.');
+        }
+
+        tx.update(reqRef, {
+          status: 'APPROVED_ACTIVE',
+          hodUid,
+          hodName: hodName.trim().slice(0, 100),
+          hodDecision: 'APPROVED',
+          hodDecidedAt: serverTimestamp(),
+          passActivatedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (
+          lockSnap.exists() &&
+          lockSnap.data()?.activeRequestId === requestId &&
+          lockSnap.data()?.status === 'PENDING_HOD'
+        ) {
+          tx.update(lockRef, {
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const audit = buildAuditEventDoc({
+          requestId,
+          actorUid: hodUid,
+          actorRole: 'HOD',
+          actorName: hodName,
+          action: 'HOD_APPROVED',
+          fromStatus: 'PENDING_HOD',
+          toStatus: 'APPROVED_ACTIVE',
+          metadata: { studentName, validityMinutes: 30 },
+        });
+        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+      });
     } catch (error) {
+      if (error instanceof RequestRejectedError) {
+        throw error;
+      }
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
 
-    // Event 3: Notify ONLY the concerned Student asynchronously
-    void pushService.dispatchGatePassEventNotification(requestId, 'HOD_APPROVED');
+    dispatchNotificationReliably(requestId, 'HOD_APPROVED');
   },
 
   async expirePass(
@@ -337,50 +495,49 @@ export const passService = {
   ): Promise<void> {
     const reqRef = doc(db, REQUESTS_COL, requestId);
     const lockRef = doc(db, LOCKS_COL, studentUid);
-    const [reqSnap, lockSnap] = await Promise.all([getDoc(reqRef), getDoc(lockRef)]);
-
-    if (!reqSnap.exists() || reqSnap.data()?.status !== 'APPROVED_ACTIVE') {
-      return;
-    }
-
-    const activatedTs = reqSnap.data()?.passActivatedAt;
-    if (!activatedTs) {
-      return;
-    }
-
-    const activatedMs = timestampToMillis(activatedTs);
-    if (Date.now() < activatedMs + PASS_VALIDITY_MS + 4000) {
-      return;
-    }
-
-    const batch = writeBatch(db);
-
-    batch.update(reqRef, {
-      status: 'EXPIRED',
-      updatedAt: serverTimestamp(),
-    });
-
-    if (
-      lockSnap.exists() &&
-      lockSnap.data()?.activeRequestId === requestId &&
-      lockSnap.data()?.status === 'APPROVED_ACTIVE'
-    ) {
-      batch.delete(lockRef);
-    }
-
-    const audit = buildAuditEventDoc({
-      requestId,
-      actorUid,
-      actorRole,
-      actorName,
-      action: 'PASS_EXPIRED',
-      fromStatus: 'APPROVED_ACTIVE',
-      toStatus: 'EXPIRED',
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
     try {
-      await batch.commit();
+      await runTransaction(db, async (tx) => {
+        const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
+
+        if (!reqSnap.exists() || reqSnap.data()?.status !== 'APPROVED_ACTIVE') {
+          return;
+        }
+
+        const activatedTs = reqSnap.data()?.passActivatedAt;
+        if (!activatedTs) {
+          return;
+        }
+
+        const activatedMs = timestampToMillis(activatedTs);
+        if (Date.now() < activatedMs + PASS_VALIDITY_MS + 4000) {
+          return;
+        }
+
+        tx.update(reqRef, {
+          status: 'EXPIRED',
+          updatedAt: serverTimestamp(),
+        });
+
+        if (
+          lockSnap.exists() &&
+          lockSnap.data()?.activeRequestId === requestId &&
+          lockSnap.data()?.status === 'APPROVED_ACTIVE'
+        ) {
+          tx.delete(lockRef);
+        }
+
+        const audit = buildAuditEventDoc({
+          requestId,
+          actorUid,
+          actorRole,
+          actorName,
+          action: 'PASS_EXPIRED',
+          fromStatus: 'APPROVED_ACTIVE',
+          toStatus: 'EXPIRED',
+        });
+        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }

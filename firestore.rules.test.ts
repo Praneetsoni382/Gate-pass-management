@@ -947,4 +947,48 @@ describe('10. Onboarding Draft Persistence, Privacy Cleanups, HOD/TG History & T
   });
 });
 
+describe('11. Hardened Authorization Contracts, Storage Privacy & Atomic Transition Invariants', () => {
+  it('enforces active-account checks, student identity binding, and role-scoped audit integrity in firestore.rules', () => {
+    expect(rulesText).toContain('function isActiveUser()');
+    expect(rulesText).toContain('(!hasUserDoc() || getUserData().accountStatus == \'ACTIVE\')');
+    expect(rulesText).toContain('function requestMatchesStudentProfile(reqData, stuProfile, tgDir)');
+    expect(rulesText).toContain('incoming().loginId == getUserData().loginId');
+    expect(rulesText).toContain("getBatchData(incoming().batchId).status == 'ACTIVE'");
+    expect(rulesText).toContain('incoming().batchName == getBatchData(incoming().batchId).name');
+    expect(rulesText).toContain('incoming().assignedTgName == getTgDirectory(incoming().assignedTgUid).fullName');
+    expect(rulesText).toContain('^GP[0-9]{4}-([0-9]{5}|[A-Z0-9]{8,12})$');
+    expect(rulesText).toContain('function isValidAuditActionForRole(data)');
+    expect(rulesText).toContain('data.actorRole == getUserData().role');
+  });
+
+  it('locks down Storage profile photographs to owner/HOD with strict MIME type, size, and delete denial', () => {
+    const storageRulesText = fs.readFileSync(path.join(rootDir, 'storage.rules'), 'utf8');
+    expect(storageRulesText).toContain('allow read: if isValidProfilePhotoName(fileName) && (isOwner(uid) || isHodUser());');
+    expect(storageRulesText).not.toContain('allow read: if isAuthenticated()');
+    expect(storageRulesText).toContain("contentType.matches('image/(jpeg|jpg|png|webp)')");
+    expect(storageRulesText).toContain('request.resource.size < 1 * 1024 * 1024');
+    expect(storageRulesText).toContain('allow delete: if false;');
+  });
+
+  it('ships HTTP security headers and camera-preserving Permissions-Policy in vercel.json without dangerous client sinks', () => {
+    const vercelConfig = JSON.parse(fs.readFileSync(path.join(rootDir, 'vercel.json'), 'utf8'));
+    const globalHeadersRule = (vercelConfig.headers as Array<{ source: string; headers: Array<{ key: string; value: string }> }>).find(
+      (h) => h.source === '/(.*)'
+    );
+    expect(globalHeadersRule).toBeDefined();
+    const headerMap = new Map(globalHeadersRule!.headers.map((h) => [h.key, h.value]));
+    expect(headerMap.get('X-Frame-Options')).toBe('DENY');
+    expect(headerMap.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(headerMap.get('Permissions-Policy')).toContain('camera=(self)');
+    expect(headerMap.get('Strict-Transport-Security')).toContain('max-age=31536000');
+
+    const srcFiles = walkFiles(path.join(rootDir, 'src'), /\.(ts|tsx)$/);
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content).not.toContain('dangerouslySetInnerHTML');
+      expect(content).not.toMatch(/\beval\s*\(/);
+      expect(content).not.toMatch(/\.innerHTML\s*=/);
+    }
+  });
+});
 

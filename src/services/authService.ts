@@ -22,6 +22,7 @@ import {
   getDocs,
   query,
   where,
+  limit,
   writeBatch,
   serverTimestamp,
   onSnapshot,
@@ -699,9 +700,13 @@ export const authService = {
     // 1. Check for Brevo / external server-signed verification link first
     const brevoParsed = this.extractBrevoVerificationToken(cleanUrl);
     if (brevoParsed) {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
       const resp = await fetch('/api/recovery/verify-profile-token', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           token: brevoParsed.token,
           recoveryEmail: cleanEmail,
@@ -1123,7 +1128,7 @@ export const authService = {
   subscribeTGDirectory(
     callback: (tgs: TGProfile[]) => void
   ): Unsubscribe {
-    const q = query(collection(db, TG_DIR_COL), where('active', '==', true));
+    const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(300));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -1150,7 +1155,11 @@ export const authService = {
   subscribeAllUsersForHOD(
     callback: (users: UserAccount[]) => void
   ): Unsubscribe {
-    const q = query(collection(db, USERS_COL), where('role', 'in', ['HOD', 'TG', 'STUDENT']));
+    const q = query(
+      collection(db, USERS_COL),
+      where('role', 'in', ['HOD', 'TG', 'STUDENT']),
+      limit(1500)
+    );
     return onSnapshot(
       q,
       (snapshot) => {
@@ -1167,7 +1176,7 @@ export const authService = {
     callback: (invites: AccountInvite[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      collection(db, INVITES_COL),
+      query(collection(db, INVITES_COL), limit(1500)),
       (snapshot) => {
         const list: AccountInvite[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1200,7 +1209,7 @@ export const authService = {
     callback: (profiles: StudentProfile[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      collection(db, STUDENT_PROFILES_COL),
+      query(collection(db, STUDENT_PROFILES_COL), limit(1500)),
       (snapshot) => {
         const list: StudentProfile[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1236,7 +1245,7 @@ export const authService = {
     callback: (profiles: TGProfile[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      collection(db, TG_PROFILES_COL),
+      query(collection(db, TG_PROFILES_COL), limit(300)),
       (snapshot) => {
         const list: TGProfile[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1267,7 +1276,8 @@ export const authService = {
     try {
       const q = query(
         collection(db, INVITES_COL),
-        where('loginId', '==', loginId.trim().toLowerCase())
+        where('loginId', '==', loginId.trim().toLowerCase()),
+        limit(1)
       );
       const snap = await getDocs(q);
       if (snap.empty) return null;
@@ -1287,7 +1297,8 @@ export const authService = {
   ): Unsubscribe {
     const q = query(
       collection(db, STUDENT_PROFILES_COL),
-      where('assignedTgUid', '==', tgUid)
+      where('assignedTgUid', '==', tgUid),
+      limit(500)
     );
     return onSnapshot(
       q,

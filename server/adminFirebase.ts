@@ -243,3 +243,69 @@ export function getAdminServices(): AdminResolution {
     };
   }
 }
+
+export type SharedRateLimitScope =
+  | 'FORGOT_PASSWORD'
+  | 'FORGOT_PASSWORD_IP'
+  | 'PROFILE_VERIFY'
+  | 'PROFILE_VERIFY_IP'
+  | 'CONFIRM_RESET'
+  | 'CONFIRM_LINK_RESET'
+  | 'PURGE_USER'
+  | 'PUSH_REGISTER'
+  | 'PUSH_TEST'
+  | 'PUSH_DISPATCH';
+
+export const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+
+export async function enforceSharedRateLimit(
+  db: AdminFirestore,
+  limitId: string,
+  scope: SharedRateLimitScope,
+  maxCount: number,
+  windowMs = DEFAULT_RATE_LIMIT_WINDOW_MS
+): Promise<boolean> {
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const safeId = limitId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  const ref = db.collection('recoveryRateLimits').doc(safeId);
+  const now = Date.now();
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      tx.set(ref, {
+        id: safeId,
+        scope,
+        count: 1,
+        windowStartedAt: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return true;
+    }
+
+    const data = snap.data()!;
+    const windowStartedAt = Number(data.windowStartedAt || 0);
+    const count = Number(data.count || 0);
+
+    if (now - windowStartedAt >= windowMs) {
+      tx.set(ref, {
+        id: safeId,
+        scope,
+        count: 1,
+        windowStartedAt: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return true;
+    }
+
+    if (count >= maxCount) {
+      return false;
+    }
+
+    tx.update(ref, {
+      count: count + 1,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return true;
+  });
+}

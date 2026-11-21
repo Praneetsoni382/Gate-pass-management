@@ -7,6 +7,7 @@ import type { BatchResponse } from 'firebase-admin/messaging';
 import { z } from 'zod';
 import {
   FIXED_HOD_EMAIL,
+  enforceSharedRateLimit,
   getAdminServices,
   loadAppletConfig,
 } from './adminFirebase.js';
@@ -452,25 +453,31 @@ export async function purgeUserNotificationRecords(
   return count;
 }
 
-const registerDeviceSchema = z.object({
-  deviceId: z.string().trim().min(4).max(96).regex(/^[a-zA-Z0-9_-]+$/),
-  fcmToken: z.string().trim().min(20).max(4096),
-  platform: z.string().trim().min(1).max(64).default('web'),
-  browserName: z.string().trim().min(1).max(64).default('Browser'),
-  userAgent: z.string().trim().min(1).max(512).default('Unknown'),
-  permissionState: z.enum(['default', 'granted', 'denied', 'unsupported']).default('granted'),
-});
+const registerDeviceSchema = z
+  .object({
+    deviceId: z.string().trim().min(4).max(96).regex(/^[a-zA-Z0-9_-]+$/),
+    fcmToken: z.string().trim().min(20).max(4096),
+    platform: z.string().trim().min(1).max(64).default('web'),
+    browserName: z.string().trim().min(1).max(64).default('Browser'),
+    userAgent: z.string().trim().min(1).max(512).default('Unknown'),
+    permissionState: z.enum(['default', 'granted', 'denied', 'unsupported']).default('granted'),
+  })
+  .strict();
 
-const patchDeviceSchema = z.object({
-  isActive: z.boolean().optional(),
-  permissionState: z.enum(['default', 'granted', 'denied', 'unsupported']).optional(),
-  browserName: z.string().trim().min(1).max(64).optional(),
-});
+const patchDeviceSchema = z
+  .object({
+    isActive: z.boolean().optional(),
+    permissionState: z.enum(['default', 'granted', 'denied', 'unsupported']).optional(),
+    browserName: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
 
-const preferencesSchema = z.object({
-  inAppEnabled: z.boolean().optional(),
-  pushEnabled: z.boolean().optional(),
-});
+const preferencesSchema = z
+  .object({
+    inAppEnabled: z.boolean().optional(),
+    pushEnabled: z.boolean().optional(),
+  })
+  .strict();
 
 const dispatchEventSchema = z
   .object({
@@ -562,6 +569,19 @@ export function createPushRouter(): Router {
     const targetRef = db.collection(DEVICES_COL).doc(docId);
 
     try {
+      const regAllowed = await enforceSharedRateLimit(
+        db,
+        makeSafePushDocId('push_reg', caller.uid),
+        'PUSH_REGISTER',
+        20
+      );
+      if (!regAllowed) {
+        res.status(429).json({
+          error: 'Too many device push registration updates. Please try again in a few minutes.',
+        });
+        return;
+      }
+
       // Deactivate any active bindings for this same FCM token or browser deviceId belonging to another user
       const [byTokenSnap, byDeviceSnap] = await Promise.all([
         db.collection(DEVICES_COL).where('fcmToken', '==', fcmToken).get(),
@@ -1011,6 +1031,19 @@ export function createPushRouter(): Router {
     const { db, messaging } = caller.adminRes;
 
     try {
+      const dispatchAllowed = await enforceSharedRateLimit(
+        db,
+        makeSafePushDocId('push_disp', caller.uid),
+        'PUSH_DISPATCH',
+        40
+      );
+      if (!dispatchAllowed) {
+        res.status(429).json({
+          error: 'Notification dispatch rate limit exceeded. Please wait before retrying.',
+        });
+        return;
+      }
+
       const reqSnap = await db.collection('gatePassRequests').doc(requestId).get();
       if (!reqSnap.exists) {
         res.status(404).json({ error: 'Authoritative gate pass request record not found.' });
@@ -1097,11 +1130,30 @@ export function createPushRouter(): Router {
       const pushPrefEnabled = !prefSnap.exists || prefSnap.data()?.pushEnabled !== false;
       const inAppPrefEnabled = !prefSnap.exists || prefSnap.data()?.inAppEnabled !== false;
 
-      // Atomic idempotency claim + notification inbox creation inside Firestore transaction
+      // Atomic idempotency claim + retry-safe delivery tracking inside Firestore transaction
+      const claimNowMs = Date.now();
       const txResult = await db.runTransaction(async (tx) => {
         const lockSnap = await tx.get(lockRef);
         if (lockSnap.exists) {
-          return { deduplicated: true };
+          const lockData = lockSnap.data()!;
+          const deliveryState = String(lockData.deliveryState || 'COMPLETED');
+          const claimUpdatedAt = Number(lockData.claimUpdatedAt || 0);
+          const alreadyDelivered = Array.isArray(lockData.deliveredDeviceIds)
+            ? (lockData.deliveredDeviceIds as string[])
+            : [];
+
+          if (deliveryState === 'COMPLETED' || deliveryState === 'SKIPPED') {
+            return { deduplicated: true, deliveredDeviceIds: alreadyDelivered };
+          }
+          if (deliveryState === 'PROCESSING' && claimNowMs - claimUpdatedAt < 25_000) {
+            return { deduplicated: true, deliveredDeviceIds: alreadyDelivered };
+          }
+
+          tx.update(lockRef, {
+            deliveryState: pushPrefEnabled ? 'PROCESSING' : 'SKIPPED',
+            claimUpdatedAt: claimNowMs,
+          });
+          return { deduplicated: false, deliveredDeviceIds: alreadyDelivered };
         }
 
         tx.set(lockRef, {
@@ -1111,6 +1163,9 @@ export function createPushRouter(): Router {
           recipientUserId,
           recipientRole: copy.recipientRole,
           notificationId,
+          deliveryState: pushPrefEnabled ? 'PROCESSING' : 'SKIPPED',
+          deliveredDeviceIds: [],
+          claimUpdatedAt: claimNowMs,
           createdAt: FieldValue.serverTimestamp(),
         });
 
@@ -1138,7 +1193,7 @@ export function createPushRouter(): Router {
           });
         }
 
-        return { deduplicated: false };
+        return { deduplicated: false, deliveredDeviceIds: [] as string[] };
       });
 
       if (txResult.deduplicated) {
@@ -1166,7 +1221,9 @@ export function createPushRouter(): Router {
         return;
       }
 
-      // Fetch ONLY the single resolved recipient's active device tokens
+      const deliveredSet = new Set<string>(txResult.deliveredDeviceIds);
+
+      // Fetch ONLY the single resolved recipient's active device tokens not already delivered
       const devicesSnap = await db
         .collection(DEVICES_COL)
         .where('userId', '==', recipientUserId)
@@ -1175,6 +1232,7 @@ export function createPushRouter(): Router {
 
       const uniqueTokenMap = new Map<string, FirebaseFirestore.DocumentReference>();
       for (const docSnap of devicesSnap.docs) {
+        if (deliveredSet.has(docSnap.id)) continue;
         const d = docSnap.data();
         if (d.userId !== recipientUserId || d.role !== copy.recipientRole) continue;
         const token = typeof d.fcmToken === 'string' ? d.fcmToken.trim() : '';
@@ -1189,7 +1247,8 @@ export function createPushRouter(): Router {
       }));
 
       if (targetEntries.length === 0) {
-        if (inAppPrefEnabled) {
+        await lockRef.update({ deliveryState: 'COMPLETED', claimUpdatedAt: Date.now() }).catch(() => {});
+        if (inAppPrefEnabled && deliveredSet.size === 0) {
           await notifRef.update({
             fcmStatus: 'NO_ACTIVE_DEVICES',
             updatedAt: FieldValue.serverTimestamp(),
@@ -1201,7 +1260,7 @@ export function createPushRouter(): Router {
           notificationId,
           recipientUserId,
           recipientRole: copy.recipientRole,
-          fcmStatus: 'NO_ACTIVE_DEVICES',
+          fcmStatus: deliveredSet.size > 0 ? 'SENT' : 'NO_ACTIVE_DEVICES',
           sentCount: 0,
           failureCount: 0,
         });
@@ -1210,57 +1269,73 @@ export function createPushRouter(): Router {
 
       let sentCount = 0;
       let failureCount = 0;
+      let retryableFailureCount = 0;
       const errorCodes = new Set<string>();
 
-      for (const chunk of chunkArray(targetEntries, 500)) {
-        const batchResp: BatchResponse = await messaging.sendEachForMulticast({
-          tokens: chunk.map((c) => c.token),
-          data: {
-            notificationId,
-            eventType,
-            requestId: reqData.id,
-            gatePassNo: reqData.gatePassNo,
-            title: copy.title,
-            body: copy.body,
-            safeInternalUrl: copy.safeInternalUrl,
-            recipientRole: copy.recipientRole,
-            dedupeKey: copy.dedupeKey,
-            sentAt: String(Date.now()),
-          },
-          webpush: {
-            headers: {
-              Urgency: 'high',
-              TTL: '1800',
+      try {
+        for (const chunk of chunkArray(targetEntries, 500)) {
+          const batchResp: BatchResponse = await messaging.sendEachForMulticast({
+            tokens: chunk.map((c) => c.token),
+            data: {
+              notificationId,
+              eventType,
+              requestId: reqData.id,
+              gatePassNo: reqData.gatePassNo,
+              title: copy.title,
+              body: copy.body,
+              safeInternalUrl: copy.safeInternalUrl,
+              recipientRole: copy.recipientRole,
+              dedupeKey: copy.dedupeKey,
+              sentAt: String(Date.now()),
             },
-          },
-        });
+            webpush: {
+              headers: {
+                Urgency: 'high',
+                TTL: '1800',
+              },
+            },
+          });
 
-        sentCount += batchResp.successCount;
-        failureCount += batchResp.failureCount;
+          sentCount += batchResp.successCount;
+          failureCount += batchResp.failureCount;
 
-        const devBatch = db.batch();
-        batchResp.responses.forEach((r, idx) => {
-          const entry = chunk[idx];
-          if (r.success) {
-            devBatch.update(entry.ref, {
-              lastSuccessfulSendAt: FieldValue.serverTimestamp(),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          } else {
-            const errCode = r.error?.code || 'unknown';
-            errorCodes.add(errCode);
-            const deactivate = isPermanentInvalidTokenError(errCode);
-            devBatch.update(entry.ref, {
-              ...(deactivate
-                ? { isActive: false, deactivatedReason: errCode }
-                : {}),
-              lastErrorAt: FieldValue.serverTimestamp(),
-              lastErrorCode: errCode,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-        });
-        await devBatch.commit();
+          const devBatch = db.batch();
+          batchResp.responses.forEach((r, idx) => {
+            const entry = chunk[idx];
+            if (r.success) {
+              deliveredSet.add(entry.ref.id);
+              devBatch.update(entry.ref, {
+                lastSuccessfulSendAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            } else {
+              const errCode = r.error?.code || 'unknown';
+              errorCodes.add(errCode);
+              const deactivate = isPermanentInvalidTokenError(errCode);
+              if (!deactivate) {
+                retryableFailureCount += 1;
+              }
+              devBatch.update(entry.ref, {
+                ...(deactivate
+                  ? { isActive: false, deactivatedReason: errCode }
+                  : {}),
+                lastErrorAt: FieldValue.serverTimestamp(),
+                lastErrorCode: errCode,
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            }
+          });
+          await devBatch.commit();
+        }
+      } catch (sendErr) {
+        await lockRef
+          .update({
+            deliveryState: 'RETRYABLE',
+            deliveredDeviceIds: Array.from(deliveredSet),
+            claimUpdatedAt: Date.now(),
+          })
+          .catch(() => {});
+        throw sendErr;
       }
 
       const finalStatus =
@@ -1269,6 +1344,14 @@ export function createPushRouter(): Router {
           : sentCount > 0 && failureCount > 0
           ? 'PARTIAL_FAILURE'
           : 'FAILED';
+
+      await lockRef
+        .update({
+          deliveryState: retryableFailureCount > 0 ? 'RETRYABLE' : 'COMPLETED',
+          deliveredDeviceIds: Array.from(deliveredSet),
+          claimUpdatedAt: Date.now(),
+        })
+        .catch(() => {});
 
       if (inAppPrefEnabled) {
         await notifRef.update({

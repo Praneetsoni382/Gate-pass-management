@@ -432,9 +432,15 @@ export default function App() {
     setJustCompletedProfile(false);
   };
 
-  // ── Auto-expire active passes after 30 minutes (server-validated) ─────────
+  // ── Auto-expire active passes after 30 minutes (server-validated, role-staggered) ──
   useEffect(() => {
     if (!currentUser || requests.length === 0) return;
+
+    const roleOffsetMs =
+      currentUser.role === 'STUDENT' ? 5000 : currentUser.role === 'TG' ? 8500 : 12000;
+    const jitterBytes = new Uint16Array(1);
+    crypto.getRandomValues(jitterBytes);
+    const jitterMs = jitterBytes[0] % 2500;
 
     const checkExpiry = async () => {
       const now = Date.now();
@@ -446,7 +452,7 @@ export default function App() {
         if (
           req.status === 'APPROVED_ACTIVE' &&
           req.expiresAt &&
-          now >= req.expiresAt + 5000 &&
+          now >= req.expiresAt + roleOffsetMs + jitterMs &&
           !expiringIdsRef.current.has(req.id)
         ) {
           expiringIdsRef.current.add(req.id);
@@ -472,7 +478,7 @@ export default function App() {
       }
     };
 
-    const interval = setInterval(checkExpiry, 3000);
+    const interval = setInterval(checkExpiry, 4000);
     return () => clearInterval(interval);
   }, [requests, currentUser]);
 

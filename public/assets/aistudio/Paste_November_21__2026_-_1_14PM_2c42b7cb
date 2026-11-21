@@ -1,0 +1,1192 @@
+# MASTER SECURITY HARDENING, VULNERABILITY REMEDIATION & PERFORMANCE OPTIMIZATION
+## SISTec Digital Gate Pass Management System
+
+You are acting as a senior application security engineer, Firebase security architect, backend engineer, penetration-testing specialist, and performance/reliability engineer.
+
+Your responsibility is to perform a comprehensive security audit and then implement verified fixes in my **existing SISTec Digital Gate Pass Management System**.
+
+This is an existing, functioning institutional application. I do NOT want a rebuild, redesign, replacement architecture, or superficial security patch.
+
+I want you to strengthen the actual application against unauthorized access, malicious browser-console manipulation, forged Firebase requests, role escalation, data tampering, approval manipulation, account abuse, API attacks, concurrent-request failures, and service unavailability.
+
+Your work must be based on the actual source code in this project workspace.
+
+---
+
+# PART 1 — NON-NEGOTIABLE PROJECT PRESERVATION RULES
+
+Before making any modification, understand and preserve the following.
+
+### Existing technology stack
+
+- Frontend: React + TypeScript.
+- Build system: Vite.
+- Backend: Node.js + Express.
+- Hosting/deployment: Vercel.
+- Authentication: Firebase Authentication.
+- Database: Cloud Firestore.
+- Firestore region: asia-south1.
+- Firestore database: existing named database configured in `firebase.json`.
+- Push notifications: Firebase Cloud Messaging.
+- Server-side Firebase access: Firebase Admin SDK.
+- Validation: Zod and existing TypeScript validation.
+- Storage: Existing Firebase Storage configuration and rules.
+
+### Existing institutional roles
+
+1. STUDENT
+2. TG (Teacher Guardian)
+3. HOD
+
+### Existing approval workflow
+
+Preserve this exact workflow:
+
+1. Student submits a gate-pass request.
+2. Only the student's assigned TG receives the request and notification.
+3. TG reviews and approves or rejects.
+4. If TG approves, the request moves to HOD approval.
+5. Only the authorized institutional HOD can perform final approval or rejection.
+6. The concerned student receives the final decision notification.
+7. Approved passes have the existing 30-minute validity/expiration behavior.
+8. Request locks, expiration, history, and audit information must remain consistent.
+
+Never introduce an alternative approval workflow.
+
+### Existing authentication rules
+
+- Student institutional login IDs use `@sistec.com`.
+- TG institutional login IDs use `@tg.com`.
+- Personal recovery email is separate from the institutional login ID.
+- Personal recovery email is used for verification and account recovery, not as the login identity.
+- HOD identity is institutionally controlled.
+- Student and TG finalized profiles must retain their existing immutability requirements.
+- Preserve the existing password-change and onboarding requirements.
+- Never store plaintext passwords in Firestore.
+- Never expose Firebase Admin credentials to the frontend.
+
+### Preservation requirements
+
+1. Do not replace Firebase with Supabase, PostgreSQL, MongoDB, or another database.
+2. Do not replace Firebase Authentication.
+3. Do not migrate the application to another frontend framework.
+4. Do not replace Vercel deployment without explicit authorization.
+5. Do not remove existing application features.
+6. Do not change the visual design, branding, colors, layouts, or responsive behavior unless a change is strictly required for security.
+7. Do not change the institutional approval workflow.
+8. Do not delete or reset production data.
+9. Do not change existing database collection names or document structures without a demonstrated necessity and a backward-compatible migration plan.
+10. Do not introduce a second source of truth.
+11. Do not silently change user-facing functionality.
+12. Do not claim that something is secure merely because a button is hidden or a React component prevents access.
+
+Preserve existing behavior wherever possible.
+
+---
+
+# PART 2 — FIRST PERFORM A COMPLETE SOURCE-CODE AUDIT
+
+Do not start by editing files.
+
+First, inspect the complete project directory and establish an accurate dependency and architecture map.
+
+Inspect every relevant source file, not just the files mentioned in this prompt.
+
+At minimum, examine the following.
+
+## A. Firebase and database security
+
+- `firestore.rules`
+- `storage.rules`
+- `firestore.indexes.json`
+- `firebase.json`
+- `.firebaserc`
+- `firebase-applet-config.json`
+- `firebase-blueprint.json`
+- `docs/FIREBASE_ARCHITECTURE.md`
+- `docs/DATABASE_SCHEMA.md`
+- `Digital_Gate_Pass_Project_Blueprint/03_DATABASE_SCHEMA.md`
+- `Digital_Gate_Pass_Project_Blueprint/05_SECURITY_RULES_PLAN.md`
+
+Inspect every collection and document path.
+
+Understand:
+- Who can read each collection.
+- Who can create documents.
+- Who can update documents.
+- Who can delete documents.
+- Whether queries are properly constrained.
+- Whether disabled accounts retain access.
+- Whether profile immutability is actually enforced.
+- Whether all security-sensitive fields are protected.
+- Whether a client can modify fields it should never control.
+
+Do not assume that a collection is secure because it has a Firestore rule.
+
+Verify the exact conditions.
+
+## B. Backend security
+
+Inspect:
+
+- `server.ts`
+- `api/index.ts`
+- `server/adminFirebase.ts`
+- `server/pushService.ts`
+- `server/recoveryService.ts`
+- All other files under `server/`
+- All API handlers and route registration.
+- All middleware.
+- All authentication and authorization helpers.
+- All environment-variable access.
+- All error-handling logic.
+
+Check the complete request lifecycle:
+
+Browser → API route → Authentication → Authorization → Validation → Database operation → Response.
+
+Ensure that each sensitive operation has authorization on the server, not just in the frontend.
+
+## C. Frontend security
+
+Inspect:
+
+- `src/App.tsx`
+- `src/main.tsx`
+- `src/firebase.ts`
+- `src/types/index.ts`
+- All files under `src/services/`
+- All files under `src/components/auth/`
+- All files under `src/components/student/`
+- All files under `src/components/hod/`
+- All files under `src/components/pass/`
+- All files under `src/components/notifications/`
+- `src/pages/LoginPage.tsx`
+- All utility files under `src/utils/`
+
+Search the entire project for:
+
+- Direct Firestore writes.
+- Direct Firestore reads.
+- Direct Firebase Authentication operations.
+- Sensitive fields being accepted from React state.
+- Role information derived from untrusted client values.
+- Insecure URL handling.
+- Unsafe HTML rendering.
+- Unvalidated user input.
+- Unbounded queries.
+- Repeated event listeners.
+- Memory leaks.
+- Unhandled promises.
+- Race conditions.
+- Sensitive information in console logs.
+- Secrets accidentally included in frontend bundles.
+
+## D. Build, dependency and deployment security
+
+Inspect:
+
+- `package.json`
+- Lockfiles (`bun.lock`, package-lock files, or whichever lockfile is authoritative).
+- `vercel.json`
+- `.env.example`
+- `.gitignore`
+- TypeScript configuration.
+- ESLint configuration.
+- All installed dependencies.
+- Existing test files.
+- Existing security documentation.
+
+Identify:
+- Outdated or vulnerable dependencies.
+- Dependency confusion or unnecessary packages.
+- Incompatible module systems.
+- Exposed secrets.
+- Incorrect runtime configuration.
+- Missing HTTP security headers.
+- Deployment configuration weaknesses.
+- Serverless execution assumptions.
+- Excessive API response sizes.
+
+Do not update all dependencies blindly. Check compatibility before changing package versions.
+
+---
+
+# PART 3 — REMEDIATE ALL SECURITY VULNERABILITIES
+
+The following are specific findings from the repository inspection. Reopen the current implementation and independently verify each finding before fixing it.
+
+Do not blindly assume that a previous finding still exists if the workspace has changed.
+
+## 3.1 Student identity manipulation
+
+Relevant file:
+
+`src/services/passService.ts`
+
+The existing request-creation implementation supplies fields such as:
+
+- studentUid
+- studentName
+- studentLoginId
+- branch
+- academicBatch
+- parentContact
+- tgUid
+- tgName
+
+Potential weakness: these values originate from client-provided data.
+
+A malicious student must not be able to modify their request payload through browser developer tools, JavaScript console commands, custom REST calls, or direct Firebase SDK operations to impersonate another student.
+
+### Required fix
+
+- Treat the finalized student profile as the authoritative source of student identity.
+- Verify the authenticated UID against the profile UID.
+- Verify the institutional login ID against the authenticated account.
+- Verify student name, branch, batch and parent contact against authoritative profile values.
+- Verify the submitted TG UID against `studentProfiles/{studentUid}.assignedTgUid`.
+- Derive the TG name from the authoritative TG profile/directory.
+- Reject any mismatch.
+- Prevent client-controlled changes to authoritative identity fields.
+- Implement matching validation in Firestore rules or a trusted backend transaction, as appropriate.
+
+Do not rely exclusively on React form values.
+
+If the current architecture requires direct Firestore writes, enforce the necessary invariants in Firestore Security Rules.
+
+If the workflow is moved to the trusted backend, maintain backward compatibility and ensure that the browser cannot bypass the backend to perform the same operation.
+
+## 3.2 Assigned TG manipulation
+
+Relevant files:
+
+- `firestore.rules`
+- `src/services/passService.ts`
+- Student profile services.
+- TG directory/profile services.
+
+A student must only submit a gate-pass request to their officially assigned TG.
+
+### Required fix
+
+Enforce:
+
+`gatePassRequests.tgUid == studentProfiles/{authenticatedUid}.assignedTgUid`
+
+Use the actual schema and collection fields.
+
+Do not permit a student to choose another valid TG simply because that TG exists in `tgDirectory`.
+
+Test:
+- Correct TG assignment.
+- Modified TG UID.
+- Nonexistent TG UID.
+- Disabled TG.
+- Unassigned student.
+- Student attempting to impersonate another student.
+
+All unauthorized cases must be rejected by the database/backend security layer.
+
+## 3.3 Audit-log forgery
+
+Relevant files:
+
+- `firestore.rules`
+- `src/services/auditService.ts`
+- `src/services/passService.ts`
+- Backend approval handlers.
+
+The audit log must be trustworthy.
+
+A student must not be able to create a fake event claiming:
+
+- TG approved.
+- HOD approved.
+- Account disabled.
+- Password reset completed.
+- Another user performed an action.
+
+### Required fix
+
+- Verify the actual authenticated user's role.
+- Restrict permitted actions by role.
+- Tie audit events to genuine database state transitions.
+- Prevent clients from claiming arbitrary actor names or actor roles.
+- Generate security-critical audit events from trusted server-side operations.
+- Keep existing legitimate audit-history functionality.
+- Preserve immutable audit events after creation.
+- Prevent audit event modification and deletion.
+- Use unique event IDs and server timestamps.
+- Ensure failed operations do not produce misleading successful audit events.
+
+If you move audit creation to the backend, ensure that the actual approval and audit event are committed consistently.
+
+Do not introduce fake audit records just to satisfy tests.
+
+## 3.4 Disabled-account access
+
+Relevant files:
+
+- `firestore.rules`
+- Account management services.
+- Authentication services.
+- TG and student dashboard services.
+
+Verify that a disabled user cannot continue reading or modifying institutional data through an existing Firebase session.
+
+Apply consistent account-status checks to:
+
+- Individual document reads.
+- Collection queries.
+- Creates.
+- Updates.
+- Deletes.
+- Sensitive backend API routes.
+
+A disabled account must not retain access merely because its Firebase ID token has not yet expired.
+
+Use server-side revocation or account-status checks where appropriate.
+
+Do not assume that hiding the dashboard automatically revokes database access.
+
+Test:
+1. Active student.
+2. Disabled student with an existing session.
+3. Active TG.
+4. Disabled TG with an existing session.
+5. HOD.
+6. Account attempting to use an old token after being disabled.
+
+Ensure the HOD's authorized administrative capabilities continue working.
+
+## 3.5 Firebase Storage privacy
+
+Relevant file:
+
+`storage.rules`
+
+Previous inspection identified an overly broad authenticated read condition under:
+
+`/students/{uid}/{fileName}`
+
+### Required fix
+
+Restrict photograph access to:
+
+- The student who owns the photograph.
+- The student's assigned and authorized TG.
+- The authorized HOD.
+
+Also enforce:
+- Correct file path.
+- Permitted image content types.
+- Maximum image size.
+- Correct ownership.
+- No arbitrary uploads into another student's directory.
+- No unauthorized deletion or replacement.
+- Appropriate onboarding-state checks.
+
+Do not permit all authenticated users to read all student photographs.
+
+Preserve existing profile photo functionality.
+
+If the project does not currently use Firebase Storage for some images, do not invent new storage dependencies or migrate photographs without a documented plan.
+
+## 3.6 Firestore request and lock consistency
+
+Relevant files:
+
+- `firestore.rules`
+- `src/services/passService.ts`
+- `studentRequestLocks`
+- `gatePassRequests`
+
+The gate-pass request and associated student lock must never enter inconsistent states.
+
+Inspect every operation:
+
+1. Student request creation.
+2. TG approval.
+3. TG rejection.
+4. HOD approval.
+5. HOD rejection.
+6. Expiration.
+7. Lock release.
+8. Request recovery or cleanup.
+
+### Required fix
+
+Use Firestore transactions or atomic batches as appropriate.
+
+Where direct client transactions remain, enforce cross-document consistency through Firestore Security Rules using `getAfter()` where possible.
+
+Ensure:
+- Request creation and lock creation succeed together.
+- TG approval and lock transition succeed together.
+- HOD approval and lock transition succeed together.
+- Rejection releases or updates the lock consistently.
+- Expiration releases the correct lock.
+- Duplicate requests cannot bypass an existing lock.
+- A student cannot modify another student's lock.
+- An expired pass cannot remain indefinitely active.
+- A request cannot be approved twice through racing operations.
+
+Never rely on a preliminary `getDoc()` check as the only duplicate-request protection.
+
+Use a trusted transaction for critical transitions if necessary.
+
+## 3.7 Gate-pass identifier collision
+
+Relevant file:
+
+`src/services/passService.ts`
+
+Previous inspection identified a five-digit random suffix for gate-pass numbers.
+
+Replace collision-prone identifier generation with a robust unique-ID strategy.
+
+Requirements:
+- Unique request document ID.
+- No accidental overwrite.
+- Safe behavior during concurrent submissions.
+- Existing human-readable gate-pass number format may be preserved if possible.
+- Uniqueness must be enforced by the database, not assumed from randomness.
+
+If a human-readable sequence is required, design a safe transaction-based counter or another collision-resistant solution.
+
+Do not create a heavily contended global counter unnecessarily.
+
+## 3.8 Notification delivery reliability
+
+Relevant files:
+
+- `src/services/passService.ts`
+- `src/services/pushService.ts`
+- `server/pushService.ts`
+- `src/components/notifications/`
+- `public/firebase-messaging-sw.js`
+
+Previous inspection found notification dispatch initiated without awaiting completion after some gate-pass operations.
+
+A successful gate-pass submission must not silently lose its notification because the student closes their browser immediately afterward.
+
+### Required fix
+
+Implement a reliable notification event mechanism.
+
+Possible architecture:
+- Persist an event associated with the successful workflow transition.
+- Process the event from a trusted backend.
+- Use an idempotency key.
+- Track pending, processing, delivered and failed states.
+- Retry transient failures safely.
+- Prevent duplicate notifications.
+- Record permanent failures for investigation.
+- Avoid relying on an in-memory queue in a serverless environment.
+
+Preserve the existing strict recipient-routing rules:
+
+- Student submission → only assigned TG.
+- TG approval → only authorized HOD.
+- HOD final decision → only concerned student.
+
+Never trust a recipient UID supplied directly by the browser.
+
+Do not send duplicate notifications when a request is retried.
+
+Do not expose FCM service credentials to the client.
+
+---
+
+# PART 4 — DEFEND AGAINST BROWSER CONSOLE AND DIRECT API MANIPULATION
+
+This is one of the most important requirements.
+
+Assume a student knows how to use:
+- Chrome/Edge Developer Tools.
+- Browser JavaScript console.
+- Network tab.
+- Firebase client SDK.
+- Direct HTTP requests.
+- Modified request payloads.
+- Replayed requests.
+- JavaScript overrides.
+- React state manipulation.
+- Modified local application files.
+- Custom scripts and browser extensions.
+
+Your application must remain secure even if the attacker completely bypasses the React UI.
+
+### Required attack-resistance checks
+
+Attempt to verify that the following operations are rejected:
+
+1. Student changes their role to HOD.
+2. Student changes their role to TG.
+3. Student changes their institutional login ID.
+4. Student modifies their UID.
+5. Student submits a pass for another student.
+6. Student modifies their branch.
+7. Student changes their assigned TG.
+8. Student changes request status to `APPROVED_ACTIVE`.
+9. Student claims TG approval.
+10. Student claims HOD approval.
+11. TG attempts final HOD approval.
+12. TG accesses another TG's students.
+13. TG accesses another TG's requests.
+14. Student reads another student's private profile.
+15. Student accesses another student's photograph.
+16. Student modifies a finalized profile.
+17. Student changes another user's account status.
+18. Student creates a forged audit record.
+19. Student deletes a gate-pass record.
+20. User replays an old approval request.
+21. User sends duplicate requests concurrently.
+22. User reuses an expired or revoked authentication token.
+23. User attempts to access protected API endpoints without authentication.
+24. User supplies another user's UID to a backend API.
+25. User changes an FCM notification recipient.
+26. User registers another user's device token.
+27. User attempts to send a fake notification.
+28. User tries to abuse recovery endpoints.
+29. User attempts oversized or malformed JSON payloads.
+30. User attempts to exploit arbitrary URL redirects.
+
+For every case, document:
+
+- The attack attempt.
+- The relevant security layer.
+- Whether the attempt was accepted or rejected.
+- The actual evidence.
+- The test file.
+- The correction if the test fails.
+
+Do not claim that JavaScript manipulation is impossible.
+
+The objective is to ensure that client-side manipulation cannot bypass server-side authorization and database security.
+
+---
+
+# PART 5 — BACKEND AND API SECURITY HARDENING
+
+Inspect all Express endpoints and implement appropriate protection.
+
+### Authentication
+
+- Verify Firebase ID tokens server-side.
+- Verify the token's project/audience.
+- Use revocation checks for sensitive operations where appropriate.
+- Reject missing, malformed and expired tokens.
+- Never trust a UID sent in the request body as proof of identity.
+- Resolve the authenticated UID from the verified token.
+- Load the authoritative account and role from trusted server-side data.
+- Reject disabled accounts.
+
+### Authorization
+
+Use explicit authorization for:
+- STUDENT.
+- TG.
+- HOD.
+
+Each endpoint must independently verify permissions.
+
+Do not rely on frontend route protection.
+
+Do not allow a student to call an administrative endpoint by changing a JSON role field.
+
+### Input validation
+
+Use Zod or an equivalent existing validation layer.
+
+Validate:
+- Request body.
+- Query parameters.
+- Path parameters.
+- IDs.
+- String lengths.
+- Enum values.
+- Email addresses.
+- File metadata.
+- JSON payload sizes.
+
+Reject unexpected properties where appropriate.
+
+Use strict allowlists for sensitive updates.
+
+### Rate limiting and abuse prevention
+
+Implement endpoint-specific rate limiting for:
+- Login-related server APIs.
+- Recovery requests.
+- Password-reset confirmation.
+- Push registration.
+- Push testing.
+- Notification dispatch.
+- Administrative operations.
+- Gate-pass creation, where routed through the backend.
+
+Important: Vercel serverless instances may not share in-memory state.
+
+Do not implement production rate limiting using only a JavaScript Map or in-memory counter.
+
+Use a shared, atomic mechanism appropriate to the existing architecture.
+
+If Firestore is used for a rate limiter, design it to avoid excessive reads/writes and transaction contention.
+
+Ensure the rate limiter cannot be bypassed simply by changing device IDs or user-supplied identifiers.
+
+### HTTP security
+
+Evaluate and configure appropriate:
+- Content Security Policy.
+- Strict Transport Security.
+- X-Content-Type-Options.
+- Referrer Policy.
+- Frame protection.
+- CORS restrictions.
+- Request body limits.
+- Safe error responses.
+
+Do not break Firebase Authentication, the Firebase messaging service worker, Vercel rewrites, or the application's existing frontend assets.
+
+Avoid an unnecessarily restrictive CSP that breaks the application.
+
+Never expose stack traces, internal file paths, service credentials, database configuration secrets, or detailed internal errors to ordinary users.
+
+Keep detailed diagnostics in protected server logs.
+
+---
+
+# PART 6 — FIREBASE APP CHECK AND CLIENT ABUSE PROTECTION
+
+Inspect:
+
+- `src/firebase.ts`
+- Firebase App Check configuration.
+- Environment variables.
+- Firebase Console prerequisites.
+- Backend App Check verification, if applicable.
+
+Previous inspection indicated that the reCAPTCHA site key may be empty.
+
+Verify the current configuration.
+
+If App Check is not initialized:
+- Document the exact reason.
+- Implement the correct initialization when the required site key is configured.
+- Do not invent a key.
+- Do not place secret credentials in the frontend.
+- Do not enable production enforcement blindly.
+
+Plan a safe rollout:
+1. Configure App Check.
+2. Verify valid tokens are received.
+3. Test every legitimate application flow.
+4. Test emulator and development behavior.
+5. Enable enforcement only after validation.
+6. Verify no legitimate student, TG or HOD workflow is broken.
+
+Important: App Check is an additional abuse-resistance layer, not a replacement for authentication, authorization or Firestore rules.
+
+---
+
+# PART 7 — DATABASE SECURITY RULES TESTING
+
+This is mandatory.
+
+The existing file `firestore.rules.test.ts` contains tests, but static source-code assertions alone are insufficient.
+
+Implement actual Firestore Security Rules Emulator tests using the Firebase Rules Testing SDK or the project's compatible tooling.
+
+If Java is unavailable in the current environment:
+- Report the limitation.
+- Do not pretend that emulator tests passed.
+- Provide the exact setup instructions.
+- Continue running tests that do not require the emulator.
+
+Test all important collections, including:
+
+- users
+- admins
+- invites
+- batches
+- tgDirectory
+- tgProfiles
+- studentProfiles
+- studentRequestLocks
+- gatePassRequests
+- gatePassAuditEvents
+- notifications
+- notificationDevices
+- notificationPreferences
+- push-related collections
+- recovery-related collections
+- Any other collection actually present in the database blueprint.
+
+Use the actual collection names and document structures.
+
+### Required negative tests
+
+For every sensitive collection, test:
+- Unauthenticated access.
+- Student unauthorized read.
+- Student unauthorized create.
+- Student unauthorized update.
+- Student unauthorized delete.
+- TG unauthorized read.
+- TG unauthorized update.
+- HOD-only operation attempted by TG.
+- Disabled account access.
+- Wrong owner UID.
+- Unexpected document fields.
+- Invalid status transition.
+- Wrong assigned TG.
+- Forged actor role.
+- Invalid timestamp.
+- Invalid account status.
+
+### Required positive tests
+
+Ensure legitimate workflows still work:
+- Student creates their own request.
+- Assigned TG reads the request.
+- Assigned TG approves or rejects.
+- HOD receives TG-approved requests.
+- HOD approves or rejects.
+- Student receives final status.
+- Authorized users read their permitted history.
+- Profile setup works.
+- Password change works.
+- Recovery verification works.
+- Notification registration works.
+- Legitimate account administration works.
+
+Never make tests pass by weakening the actual security rules.
+
+---
+
+# PART 8 — PERFORMANCE AND 100-USER CONCURRENCY HARDENING
+
+The system must be prepared for:
+- Approximately 700 registered students.
+- TG accounts.
+- HOD account.
+- 100 simultaneous application users.
+- Sudden bursts of gate-pass requests around 1:30 PM.
+- Increasing historical gate-pass records.
+
+Inspect every Firestore query and listener.
+
+### Required optimizations
+
+1. Remove unbounded real-time listeners where not necessary.
+2. Add appropriate query limits.
+3. Add pagination for historical records.
+4. Use server-side ordering rather than downloading everything and sorting in the browser.
+5. Verify Firestore composite indexes.
+6. Avoid loading all students or all gate passes into memory.
+7. Avoid unnecessary repeated reads.
+8. Avoid duplicate listeners after component re-renders.
+9. Properly unsubscribe from `onSnapshot`.
+10. Avoid unnecessary document writes.
+11. Avoid large documents.
+12. Avoid storing large Base64 images inside Firestore documents.
+13. Compress images appropriately.
+14. Ensure all API handlers are safe for serverless execution.
+15. Avoid relying on global in-memory state.
+16. Avoid unbounded Promise.all operations.
+17. Use bounded concurrency for bulk operations.
+18. Ensure all database operations have appropriate error handling.
+
+### Gate-pass ID generation
+
+Replace collision-prone identifiers with robust unique IDs.
+
+Test concurrent document creation.
+
+### Lock and approval race conditions
+
+Simulate two or more requests from the same student at the same time.
+
+Only one legitimate active request may be created.
+
+Simulate two TG/HOD actions against the same request.
+
+The workflow must not enter an invalid state.
+
+### Real-time dashboards
+
+Test:
+- Student dashboard.
+- TG dashboard.
+- HOD dashboard.
+- Gate-pass history.
+- Notification inbox.
+- Audit history.
+
+Ensure that performance does not deteriorate as records accumulate.
+
+---
+
+# PART 9 — LOAD-TESTING PREPARATION
+
+Prepare the application for a controlled load test.
+
+Use Grafana k6 for backend/API testing and Playwright for browser-based user-flow testing where appropriate.
+
+Do not assume that 100 HTTP requests are equivalent to 100 real application users.
+
+Design separate scenarios:
+
+### Scenario A: 5 virtual users
+Baseline performance.
+
+### Scenario B: 25 virtual users
+Moderate load.
+
+### Scenario C: 50 virtual users
+Higher load.
+
+### Scenario D: 100 virtual users
+Target concurrency.
+
+### Scenario E: 150–200 virtual users
+Controlled stress testing.
+
+### Scenario F: Spike test
+100 users arrive within a short period.
+
+### Scenario G: Duplicate request race test
+Multiple requests from the same student.
+
+### Scenario H: Approval concurrency test
+Multiple TG/HOD actions occurring simultaneously.
+
+Measure:
+- Request success rate.
+- HTTP 4xx and 5xx errors.
+- Average response time.
+- p95 response time.
+- p99 response time.
+- Timeouts.
+- Firestore reads.
+- Firestore writes.
+- Function execution duration.
+- Duplicate records.
+- Duplicate notifications.
+- Missing notifications.
+- Dashboard update delay.
+- Resource exhaustion.
+
+Create a k6 test suite with realistic test accounts and unique test records.
+
+Never use real student credentials in load tests.
+
+Never send test notifications to real students, TGs or the HOD.
+
+Never execute destructive load tests against the live production database.
+
+If the current architecture cannot safely support a particular test, explain why and provide a safe staging alternative.
+
+Do not claim that the system supports 100 concurrent users until a real test has passed.
+
+---
+
+# PART 10 — JAVASCRIPT, FRONTEND AND INJECTION SECURITY
+
+Inspect the application for:
+
+- `dangerouslySetInnerHTML`.
+- `innerHTML`.
+- `eval`.
+- Dynamic script injection.
+- Unsafe URL handling.
+- Open redirects.
+- DOM-based XSS.
+- Untrusted HTML.
+- Unsafe Markdown rendering.
+- User-controlled CSS or style injection.
+- Prototype pollution.
+- Insecure dependency usage.
+- Sensitive data stored in browser storage.
+- Authentication data exposed to unnecessary components.
+- Insecure error messages.
+- Exposed internal information.
+
+Check:
+- React rendering.
+- Input sanitization.
+- URL validation.
+- File upload handling.
+- Excel import and parsing.
+- Notification click destinations.
+- Service worker message handling.
+- Profile image URLs.
+- External links.
+
+Do not treat frontend validation as a security boundary.
+
+All critical data validation must be repeated at the trusted backend or Firestore security boundary.
+
+---
+
+# PART 11 — FIREBASE CLOUD AND VERCEL RELIABILITY
+
+The current application uses Firebase Spark and Vercel hosting.
+
+Do not upgrade plans or introduce paid services without my approval.
+
+Inspect the actual application behavior under:
+- Cold starts.
+- API timeouts.
+- Temporary Firestore unavailability.
+- Authentication failures.
+- FCM failures.
+- Browser disconnection.
+- Reconnection.
+- Service worker update.
+- Serverless function retries.
+- Duplicate API calls.
+- Partial workflow failure.
+
+Ensure:
+- API endpoints are stateless.
+- Important data is not stored only in server memory.
+- Notification delivery can recover from failures.
+- Approval operations are idempotent.
+- Errors do not leave requests half-approved.
+- The UI does not falsely display successful approval when the database operation failed.
+- The UI can recover after reconnection.
+- Retry behavior cannot duplicate requests or approvals.
+
+Document any hard limits imposed by the current hosting and Firebase plans.
+
+Do not promise performance that has not been measured.
+
+---
+
+# PART 12 — SECURITY TESTS AND REGRESSION PROTECTION
+
+Create or update tests for every vulnerability fixed.
+
+At minimum:
+
+1. Student cannot modify their role.
+2. Student cannot impersonate another student.
+3. Student cannot modify authoritative profile identity.
+4. Student cannot change their assigned TG.
+5. Student cannot approve their own request.
+6. TG cannot perform HOD final approval.
+7. TG cannot access another TG's records.
+8. Disabled users cannot access protected data.
+9. Audit events cannot be forged.
+10. Audit events cannot be edited or deleted.
+11. Profile photographs cannot be accessed by unauthorized users.
+12. Request locks cannot be bypassed.
+13. Duplicate requests cannot be created concurrently.
+14. Expired passes cannot remain active.
+15. Notifications cannot be routed to arbitrary recipients.
+16. Unauthorized APIs reject requests.
+17. Recovery endpoints resist enumeration and abuse.
+18. Malformed payloads are rejected.
+19. Large payloads are rejected safely.
+20. Pagination and query limits work.
+21. Legitimate registration and onboarding continue working.
+22. Existing login and password recovery continue working.
+23. Existing student/TG/HOD dashboard functionality continues working.
+24. Existing approval and rejection flows continue working.
+25. Existing push notifications continue working.
+
+Use both positive and negative tests.
+
+A security fix is not complete until its regression test demonstrates that the attack is rejected and the legitimate workflow remains functional.
+
+---
+
+# PART 13 — IMPLEMENTATION PROCEDURE
+
+Follow this exact order.
+
+## Stage 1: Baseline and backup
+
+1. Inspect the current workspace.
+2. Identify all source files.
+3. Identify the current architecture.
+4. Record existing functionality.
+5. Check current build status.
+6. Check existing tests.
+7. Create a clear list of files that will need modification.
+8. Preserve the existing code before changes.
+9. Do not modify production data.
+
+## Stage 2: Vulnerability verification
+
+For every reported vulnerability:
+1. Find the exact source location.
+2. Read the surrounding code.
+3. Determine whether it is exploitable.
+4. Determine the actual impact.
+5. Identify the correct security boundary.
+6. Design a backward-compatible correction.
+
+If a previously reported vulnerability is not present, mark it as not reproduced. Do not introduce unnecessary code changes just to match the earlier audit.
+
+## Stage 3: Security implementation
+
+Implement fixes in a controlled order:
+
+1. Firestore authorization.
+2. Student identity integrity.
+3. Assigned TG enforcement.
+4. Audit integrity.
+5. Disabled-account access.
+6. Storage privacy.
+7. Atomic request and lock workflow.
+8. Unique request identifiers.
+9. API authentication and authorization.
+10. Rate limiting.
+11. Notification reliability.
+12. App Check.
+13. Security headers.
+14. Input validation and frontend hardening.
+
+## Stage 4: Performance implementation
+
+1. Query limits.
+2. Pagination.
+3. Listener optimization.
+4. Firestore indexes.
+5. Image optimization.
+6. Serverless compatibility.
+7. Bounded concurrency.
+8. Error recovery.
+
+## Stage 5: Testing
+
+Run:
+
+- TypeScript compilation.
+- Production build.
+- ESLint.
+- Existing unit tests.
+- New security tests.
+- Firestore Emulator tests.
+- Storage rules tests if supported.
+- API authorization tests.
+- Concurrency/race tests.
+- Regression tests.
+
+Do not report tests as passed if they were not actually executed.
+
+## Stage 6: Final review
+
+Review every changed file.
+
+Check for:
+- Broken imports.
+- Incorrect security rule syntax.
+- Unintended permission expansion.
+- Missing Firestore indexes.
+- Exposed secrets.
+- Broken notification routing.
+- Broken login.
+- Broken onboarding.
+- Broken recovery.
+- Broken approval workflow.
+- Broken history.
+- Broken service worker.
+- New performance regressions.
+
+Do not deploy automatically.
+
+Wait for my explicit approval before production deployment or Firebase rules publication.
+
+---
+
+# PART 14 — REQUIRED FILE-BY-FILE CHANGE REPORT
+
+When implementation is complete, provide a detailed report.
+
+For every modified file, explain:
+
+| Required field | Description |
+|---|---|
+| File path | Exact file modified |
+| Original weakness | What was wrong |
+| Correction | What you changed |
+| Security impact | Which attack is now prevented |
+| Compatibility | What existing behavior is preserved |
+| Tests | Which tests verify the change |
+
+Also list:
+- Newly created files.
+- Deleted files, if any (avoid deletions).
+- Dependency changes.
+- Firebase Console actions still required.
+- Environment variables required.
+- Firestore indexes required.
+- Deployment actions required.
+- Manual tests still outstanding.
+
+Provide a separate list of vulnerabilities that could not be fixed or verified.
+
+---
+
+# PART 15 — FINAL ACCEPTANCE CRITERIA
+
+The work is complete only when all of the following are satisfied:
+
+- [ ] Existing application architecture preserved.
+- [ ] Existing UI and branding preserved.
+- [ ] No unauthorized role escalation.
+- [ ] No student identity impersonation.
+- [ ] No unauthorized TG reassignment.
+- [ ] No forged approval or audit records.
+- [ ] No unauthorized profile/photo access.
+- [ ] Disabled accounts cannot continue protected access.
+- [ ] Approval transitions are secure.
+- [ ] Request and lock states remain consistent.
+- [ ] Duplicate requests are prevented under concurrency.
+- [ ] Unique gate-pass IDs are reliable.
+- [ ] Notification routing is enforced server-side.
+- [ ] Notification retries are safe and idempotent.
+- [ ] API endpoints enforce authentication and authorization.
+- [ ] Rate limiting is suitable for serverless deployment.
+- [ ] Frontend validation is not treated as the security boundary.
+- [ ] Firestore rules have real emulator test coverage.
+- [ ] Storage rules have appropriate access controls.
+- [ ] Queries and listeners are bounded.
+- [ ] Existing onboarding and password recovery work.
+- [ ] Existing student/TG/HOD workflows work.
+- [ ] Production build succeeds.
+- [ ] Security tests pass.
+- [ ] No production data has been deleted or reset.
+- [ ] No deployment has occurred without authorization.
+
+If any acceptance criterion remains incomplete, clearly report it.
+
+---
+
+# FINAL INSTRUCTION
+
+Do not merely explain what should be done. I am authorizing you to inspect, implement, test, and improve the existing project code within the constraints above.
+
+Work carefully and systematically.
+
+**Security must be enforced at the actual trust boundary, not just in React.**
+
+Assume that a malicious student can modify every frontend JavaScript variable, inspect every network request, bypass every hidden button, and call Firebase or API endpoints directly.
+
+The only acceptable result is an application where unauthorized actions are rejected by trusted server-side authorization and database security rules.
+
+Do not sacrifice legitimate functionality to make tests pass.
+
+Do not weaken any security rule to avoid an error.
+
+Do not claim that the system is penetration-tested, production-secure, or capable of 100 concurrent users without actual supporting test evidence.
+
+Start by inspecting the entire current project and preparing the verified vulnerability-to-file mapping. Then implement the fixes in controlled stages, test them, and provide the complete file-by-file report.
+
+**Preserve the current SISTec Digital Gate Pass application. Strengthen it; do not rebuild it.**

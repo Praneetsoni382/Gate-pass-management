@@ -495,7 +495,7 @@
           "type": "string",
           "minLength": 6,
           "maxLength": 30,
-          "pattern": "^GP[0-9]{4}-[0-9]{5}$"
+          "pattern": "^GP[0-9]{4}-([0-9]{5}|[A-Z0-9]{8,12})$"
         },
         "studentUid": {
           "type": "string",
@@ -712,7 +712,18 @@
         },
         "scope": {
           "type": "string",
-          "enum": ["FORGOT_PASSWORD"]
+          "enum": [
+            "FORGOT_PASSWORD",
+            "FORGOT_PASSWORD_IP",
+            "PROFILE_VERIFY",
+            "PROFILE_VERIFY_IP",
+            "CONFIRM_RESET",
+            "CONFIRM_LINK_RESET",
+            "PURGE_USER",
+            "PUSH_REGISTER",
+            "PUSH_TEST",
+            "PUSH_DISPATCH"
+          ]
         },
         "count": {
           "type": "integer"

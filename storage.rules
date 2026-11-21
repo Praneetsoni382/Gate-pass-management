@@ -2,19 +2,33 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'password';
     }
-    
+
     function isOwner(uid) {
       return isAuthenticated() && request.auth.uid == uid;
     }
-    
-    function isImage() {
-      return request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+
+    function isHodUser() {
+      return isAuthenticated()
+        && request.auth.token.email == 'praneetsoni20480@gmail.com'
+        && request.auth.token.email_verified == true;
     }
-    
+
+    function isValidProfilePhotoName(fileName) {
+      return fileName.matches('^profile_photo\\.(jpg|jpeg|png|webp)$')
+        || fileName.matches('^[a-zA-Z0-9_-]{1,64}\\.(jpg|jpeg|png|webp)$');
+    }
+
+    function isImage() {
+      return request.resource != null
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
     function isReasonableSize() {
-      return request.resource.size < 5 * 1024 * 1024; // 5MB maximum
+      return request.resource != null && request.resource.size < 1 * 1024 * 1024; // 1MB maximum
     }
 
     // Default deny
@@ -22,13 +36,14 @@ service firebase.storage {
       allow read, write: if false;
     }
 
-    // Student profile photographs: students/{uid}/profile_photo.jpg
+    // Student profile photographs: students/{uid}/{fileName}
     match /students/{uid}/{fileName} {
-      // Direct authenticated read for owner, or authorized staff
-      allow read: if isAuthenticated();
-      // Allow upload only by owner during onboarding, verified image type & size
-      allow write: if isOwner(uid) && isImage() && isReasonableSize();
+      allow read: if isValidProfilePhotoName(fileName) && (isOwner(uid) || isHodUser());
+      allow create, update: if isOwner(uid)
+        && isValidProfilePhotoName(fileName)
+        && isImage()
+        && isReasonableSize();
+      allow delete: if false;
     }
   }
 }
-

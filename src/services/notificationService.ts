@@ -3,6 +3,8 @@ import {
   doc,
   onSnapshot,
   query,
+  orderBy,
+  limit,
   serverTimestamp,
   Unsubscribe,
   updateDoc,
@@ -56,7 +58,9 @@ export const notificationService = {
   ): Unsubscribe {
     const q = query(
       collection(db, NOTIFICATIONS_COL),
-      where('recipientUserId', '==', uid)
+      where('recipientUserId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(50)
     );
 
     return onSnapshot(
@@ -64,7 +68,7 @@ export const notificationService = {
       (snapshot) => {
         const list = snapshot.docs.map((d) => mapNotificationDoc(d.data(), d.id));
         list.sort((a, b) => b.createdAt - a.createdAt);
-        callback(list.slice(0, 50));
+        callback(list);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, NOTIFICATIONS_COL);

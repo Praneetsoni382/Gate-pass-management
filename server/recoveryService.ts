@@ -11,13 +11,54 @@ import nodemailer from 'nodemailer';
 import { z } from 'zod';
 import {
   FIXED_HOD_EMAIL,
+  enforceSharedRateLimit,
   getAdminServices,
   loadAppletConfig,
 } from './adminFirebase.js';
+import type { SharedRateLimitScope } from './adminFirebase.js';
 import { createPushRouter, purgeUserNotificationRecords } from './pushService.js';
 
 export { FIXED_HOD_EMAIL, loadAppletConfig };
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const EPHEMERAL_PROFILE_VERIFY_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSafeClientIp(req: Request): string {
+  const raw = String(req.headers['x-forwarded-for'] || req.ip || 'unknown')
+    .split(',')[0]
+    .trim();
+  return raw.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 64) || 'unknown';
+}
+
+function sendSafeRecoveryError(
+  res: Response,
+  status: number,
+  code: string,
+  message: string,
+  route: string,
+  internalErr?: unknown
+): void {
+  const requestId = crypto.randomUUID();
+  if (internalErr) {
+    const raw = internalErr instanceof Error ? internalErr.message : String(internalErr);
+    const sanitized = raw
+      .replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/g, '[REDACTED_KEY]')
+      .slice(0, 260);
+    console.error(
+      '[RecoveryAPI]',
+      JSON.stringify({ requestId, route, status, code, detail: sanitized })
+    );
+  }
+  if (!res.headersSent) {
+    res.status(status).json({
+      success: false,
+      ok: false,
+      code,
+      error: message,
+      message,
+      requestId,
+    });
+  }
+}
 
 export function validatePersonalRecoveryEmail(rawEmail: string): {
   valid: boolean;
@@ -100,10 +141,36 @@ const strongPasswordSchema = z
       .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character'),
     confirmPassword: z.string(),
   })
+  .strict()
   .refine((data) => data.newPassword === data.confirmPassword, {
     message: 'Passwords do not match',
     path: ['confirmPassword'],
   });
+
+const sendProfileVerifySchema = z
+  .object({
+    recoveryEmail: z.string().trim().min(5).max(128),
+    uid: z.string().trim().min(1).max(128).optional(),
+    displayName: z.string().trim().min(1).max(100).optional(),
+    loginId: z.string().trim().min(3).max(128).optional(),
+    origin: z.string().trim().max(256).optional(),
+  })
+  .strict();
+
+const verifyProfileTokenSchema = z
+  .object({
+    token: z.string().trim().min(10).max(2048),
+    recoveryEmail: z.string().trim().max(128).optional(),
+    uid: z.string().trim().max(128).optional(),
+  })
+  .strict();
+
+const forgotPasswordSchema = z
+  .object({
+    loginId: z.string().trim().min(3).max(128),
+    confirmRecoveryEmail: z.string().trim().max(128).optional(),
+  })
+  .strict();
 
 
 
@@ -263,10 +330,11 @@ const usedProfileVerifyNonces = new Set<string>();
 
 function getProfileVerifyHmacSecret(): string {
   return (
+    (process.env.PROFILE_VERIFY_SECRET || '').trim() ||
     (process.env.BREVO_API_KEY || '').trim() ||
     (process.env.RESEND_API_KEY || '').trim() ||
     (process.env.SMTP_PASS || '').trim() ||
-    'sistec-gatepass-profile-verify-fallback'
+    EPHEMERAL_PROFILE_VERIFY_SECRET
   );
 }
 
@@ -341,51 +409,10 @@ function verifyProfileVerificationToken(token: string): {
 async function enforceFirestoreRateLimit(
   db: AdminFirestore,
   limitId: string,
-  scope: 'FORGOT_PASSWORD',
+  scope: SharedRateLimitScope,
   maxCount: number
 ): Promise<boolean> {
-  const safeId = limitId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-  const ref = db.collection('recoveryRateLimits').doc(safeId);
-  const now = Date.now();
-
-  return db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    if (!snap.exists) {
-      tx.set(ref, {
-        id: safeId,
-        scope,
-        count: 1,
-        windowStartedAt: now,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      return true;
-    }
-
-    const data = snap.data()!;
-    const windowStartedAt = Number(data.windowStartedAt || 0);
-    const count = Number(data.count || 0);
-
-    if (now - windowStartedAt >= RATE_LIMIT_WINDOW_MS) {
-      tx.set(ref, {
-        id: safeId,
-        scope,
-        count: 1,
-        windowStartedAt: now,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      return true;
-    }
-
-    if (count >= maxCount) {
-      return false;
-    }
-
-    tx.update(ref, {
-      count: count + 1,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    return true;
-  });
+  return enforceSharedRateLimit(db, limitId, scope, maxCount, RATE_LIMIT_WINDOW_MS);
 }
 
 function buildAuditDoc(params: {
@@ -508,7 +535,13 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
-    const rawEmail = String(req.body?.recoveryEmail || '').trim().toLowerCase();
+    const bodyParsed = sendProfileVerifySchema.safeParse(req.body);
+    if (!bodyParsed.success) {
+      res.status(400).json({ error: 'Invalid email verification request payload.' });
+      return;
+    }
+
+    const rawEmail = bodyParsed.data.recoveryEmail.trim().toLowerCase();
     const emailCheck = validatePersonalRecoveryEmail(rawEmail);
     if (!emailCheck.valid || !emailCheck.normalized) {
       res.status(400).json({ error: emailCheck.error || 'Enter a valid personal recovery email.' });
@@ -517,9 +550,10 @@ function escapeEmailHtml(value: string): string {
 
     const authHeader = String(req.headers.authorization || '');
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    let verifiedUid = String(req.body?.uid || '').trim();
-    let displayName = String(req.body?.displayName || 'SISTec User').trim().slice(0, 100);
-    let loginId = String(req.body?.loginId || '').trim().toLowerCase();
+    let verifiedUid = String(bodyParsed.data.uid || '').trim();
+    let displayName = String(bodyParsed.data.displayName || 'SISTec User').trim().slice(0, 100);
+    let loginId = String(bodyParsed.data.loginId || '').trim().toLowerCase();
+    const clientIp = getSafeClientIp(req);
 
     const adminRes = getAdminServices();
     if (adminRes.ok) {
@@ -529,15 +563,34 @@ function escapeEmailHtml(value: string): string {
       }
       try {
         const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+        const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)
+          ?.sign_in_provider;
+        if (signInProvider !== 'password') {
+          res.status(403).json({ error: 'Institutional email/password authentication is required.' });
+          return;
+        }
         verifiedUid = decoded.uid;
         loginId = String(decoded.email || loginId).trim().toLowerCase();
         const userSnap = await adminRes.db.collection('users').doc(decoded.uid).get();
-        if (userSnap.exists) {
-          displayName = String(userSnap.data()?.displayName || displayName);
+        if (!userSnap.exists || userSnap.data()?.accountStatus !== 'ACTIVE') {
+          res.status(403).json({ error: 'Your institutional account is not active.' });
+          return;
         }
-      } catch (err) {
+        displayName = String(userSnap.data()?.displayName || displayName);
+
+        const [uidAllowed, ipAllowed] = await Promise.all([
+          enforceFirestoreRateLimit(adminRes.db, `pv_uid_${verifiedUid}`, 'PROFILE_VERIFY', 6),
+          enforceFirestoreRateLimit(adminRes.db, `pv_ip_${clientIp}`, 'PROFILE_VERIFY_IP', 12),
+        ]);
+        if (!uidAllowed || !ipAllowed) {
+          res.status(429).json({
+            error: 'Too many verification emails requested. Please wait 15 minutes and try again.',
+          });
+          return;
+        }
+      } catch {
         res.status(401).json({
-          error: err instanceof Error ? err.message : 'Invalid or expired session token.',
+          error: 'Invalid or expired session token.',
         });
         return;
       }
@@ -563,7 +616,7 @@ function escapeEmailHtml(value: string): string {
       nonce,
     });
 
-    const appBaseUrl = resolveSafeClientOrigin(req, String(req.body?.origin || ''));
+    const appBaseUrl = resolveSafeClientOrigin(req, String(bodyParsed.data.origin || ''));
 
     const verifyUrl = `${appBaseUrl}/?recoveryVerify=1&provider=brevo&token=${encodeURIComponent(
       token
@@ -632,25 +685,28 @@ function escapeEmailHtml(value: string): string {
         sentTo: emailCheck.normalized,
       });
     } catch (err) {
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to send verification email via external provider.',
-      });
+      sendSafeRecoveryError(
+        res,
+        500,
+        'PROFILE_VERIFICATION_EMAIL_FAILED',
+        'Failed to send verification email via external provider.',
+        'POST /api/recovery/send-profile-verification',
+        err
+      );
     }
   });
 
   // 1C. Verify Profile Completion Recovery Email Token sent via Brevo
   router.post('/verify-profile-token', async (req: Request, res: Response) => {
-    const token = String(req.body?.token || '').trim();
-    const expectedEmail = String(req.body?.recoveryEmail || '').trim().toLowerCase();
-    const expectedUid = String(req.body?.uid || '').trim();
-
-    if (!token) {
-      res.status(400).json({ error: 'Missing verification token.' });
+    const bodyParsed = verifyProfileTokenSchema.safeParse(req.body);
+    if (!bodyParsed.success) {
+      res.status(400).json({ error: 'Invalid verification token payload.' });
       return;
     }
+
+    const token = bodyParsed.data.token;
+    const expectedEmail = String(bodyParsed.data.recoveryEmail || '').trim().toLowerCase();
+    const expectedUid = String(bodyParsed.data.uid || '').trim();
 
     const check = verifyProfileVerificationToken(token);
     if (!check.valid || !check.payload) {
@@ -672,33 +728,91 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
+    const adminRes = getAdminServices();
+    if (adminRes.ok) {
+      const authHeader = String(req.headers.authorization || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Missing Authorization Bearer ID token.' });
+        return;
+      }
+
+      try {
+        const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+        const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)
+          ?.sign_in_provider;
+        if (signInProvider !== 'password') {
+          res.status(403).json({ error: 'Institutional email/password authentication is required.' });
+          return;
+        }
+        if (decoded.uid !== uid) {
+          res.status(403).json({ error: 'This verification link belongs to a different institutional account.' });
+          return;
+        }
+
+        const userSnap = await adminRes.db.collection('users').doc(decoded.uid).get();
+        if (!userSnap.exists || userSnap.data()?.accountStatus !== 'ACTIVE') {
+          res.status(403).json({ error: 'Your institutional account is not active.' });
+          return;
+        }
+
+        const challengeRef = adminRes.db.collection('recoveryChallenges').doc(`pv_${nonce}`);
+        const txOutcome = await adminRes.db.runTransaction(async (tx) => {
+          const snap = await tx.get(challengeRef);
+          if (!snap.exists) {
+            return { ok: false as const, status: 400, error: 'Verification challenge record not found or expired.' };
+          }
+          const challenge = snap.data()!;
+          if (challenge.used === true) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: 'This verification link has already been used. Request a fresh verification link.',
+            };
+          }
+          if (Number(challenge.expiresAt || 0) <= Date.now()) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: 'This verification link has expired. Please request a fresh verification link.',
+            };
+          }
+          if (
+            String(challenge.uid || '') !== decoded.uid ||
+            String(challenge.recoveryEmail || '').toLowerCase() !== email
+          ) {
+            return {
+              ok: false as const,
+              status: 403,
+              error: 'Verification link ownership or email mismatch.',
+            };
+          }
+
+          tx.update(challengeRef, {
+            used: true,
+            usedAt: FieldValue.serverTimestamp(),
+          });
+          return { ok: true as const };
+        });
+
+        if (!txOutcome.ok) {
+          res.status(txOutcome.status).json({ error: txOutcome.error });
+          return;
+        }
+
+        res.json({ ok: true, verifiedEmail: email, uid });
+        return;
+      } catch {
+        res.status(401).json({ error: 'Invalid or expired session token.' });
+        return;
+      }
+    }
+
     if (usedProfileVerifyNonces.has(nonce)) {
       res.status(400).json({
         error: 'This verification link has already been used. Request a fresh verification link.',
       });
       return;
-    }
-
-    const adminRes = getAdminServices();
-    if (adminRes.ok) {
-      try {
-        const ref = adminRes.db.collection('recoveryChallenges').doc(`pv_${nonce}`);
-        const snap = await ref.get();
-        if (snap.exists && snap.data()?.used === true) {
-          res.status(400).json({
-            error: 'This verification link has already been used. Request a fresh verification link.',
-          });
-          return;
-        }
-        if (snap.exists) {
-          await ref.update({
-            used: true,
-            usedAt: FieldValue.serverTimestamp(),
-          });
-        }
-      } catch {
-        // Non-fatal if Firestore check fails; HMAC signature & expiry already validated
-      }
     }
 
     usedProfileVerifyNonces.add(nonce);
@@ -719,7 +833,13 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
-    const rawLoginId = String(req.body?.loginId || '').trim().toLowerCase();
+    const bodyParsed = forgotPasswordSchema.safeParse(req.body);
+    if (!bodyParsed.success) {
+      res.status(400).json({ error: 'Invalid password recovery request payload.' });
+      return;
+    }
+
+    const rawLoginId = bodyParsed.data.loginId.trim().toLowerCase();
     if (!rawLoginId || !z.string().email().max(128).safeParse(rawLoginId).success) {
       res.status(400).json({ error: 'Enter your institutional login ID (e.g. name1234@sistec.com).' });
       return;
@@ -741,7 +861,7 @@ function escapeEmailHtml(value: string): string {
     }
 
     const emailStatus = getEmailProviderStatus();
-    const confirmRecoveryEmailRaw = String(req.body?.confirmRecoveryEmail || '').trim().toLowerCase();
+    const confirmRecoveryEmailRaw = String(bodyParsed.data.confirmRecoveryEmail || '').trim().toLowerCase();
 
     if (!emailStatus.configured && !confirmRecoveryEmailRaw) {
       res.json({
@@ -762,9 +882,7 @@ function escapeEmailHtml(value: string): string {
       }
     }
 
-    const clientIp = String(req.headers['x-forwarded-for'] || req.ip || 'unknown')
-      .split(',')[0]
-      .trim();
+    const clientIp = getSafeClientIp(req);
 
     const memIdAllowed = checkSlidingWindowMemoryLimit(`forgot_id:${rawLoginId}`, 5);
     const memIpAllowed = checkSlidingWindowMemoryLimit(`forgot_ip:${clientIp}`, 15);
@@ -779,15 +897,13 @@ function escapeEmailHtml(value: string): string {
       'If the institutional account is eligible for password recovery, reset instructions have been sent to its registered recovery email.';
 
     try {
-      const dbIdAllowed = await enforceFirestoreRateLimit(
-        adminRes.db,
-        `forgot_${rawLoginId}`,
-        'FORGOT_PASSWORD',
-        5
-      );
-      if (!dbIdAllowed) {
+      const [dbIdAllowed, dbIpAllowed] = await Promise.all([
+        enforceFirestoreRateLimit(adminRes.db, `forgot_${rawLoginId}`, 'FORGOT_PASSWORD', 5),
+        enforceFirestoreRateLimit(adminRes.db, `forgot_ip_${clientIp}`, 'FORGOT_PASSWORD_IP', 15),
+      ]);
+      if (!dbIdAllowed || !dbIpAllowed) {
         res.status(429).json({
-          error: 'Too many password reset requests for this login ID. Wait 15 minutes and try again.',
+          error: 'Too many password reset requests. Wait 15 minutes and try again.',
         });
         return;
       }
@@ -974,9 +1090,14 @@ function escapeEmailHtml(value: string): string {
         message: genericSuccessMessage,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not process password recovery request.',
-      });
+      sendSafeRecoveryError(
+        res,
+        500,
+        'FORGOT_PASSWORD_FAILED',
+        'Could not process password recovery request.',
+        'POST /api/recovery/forgot-password',
+        err
+      );
     }
   });
 
@@ -994,8 +1115,8 @@ function escapeEmailHtml(value: string): string {
 
     const linkResetSchema = z
       .object({
-        challengeId: z.string().trim().min(8).max(128),
-        recoveryIdToken: z.string().trim().min(20),
+        challengeId: z.string().trim().min(8).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+        recoveryIdToken: z.string().trim().min(20).max(4096),
         newPassword: z
           .string()
           .min(8, 'Password must be at least 8 characters')
@@ -1005,6 +1126,7 @@ function escapeEmailHtml(value: string): string {
           .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character'),
         confirmPassword: z.string(),
       })
+      .strict()
       .refine((data) => data.newPassword === data.confirmPassword, {
         message: 'Passwords do not match',
         path: ['confirmPassword'],
@@ -1019,8 +1141,22 @@ function escapeEmailHtml(value: string): string {
     }
 
     const { challengeId, recoveryIdToken, newPassword } = parsed.data;
+    const clientIp = getSafeClientIp(req);
 
     try {
+      const ipAllowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `confirm_link_ip_${clientIp}`,
+        'CONFIRM_LINK_RESET',
+        10
+      );
+      if (!ipAllowed) {
+        res.status(429).json({
+          error: 'Too many password reset confirmation attempts. Please wait 15 minutes and try again.',
+        });
+        return;
+      }
+
       const decoded = await adminRes.adminAuth.verifyIdToken(recoveryIdToken);
       const tokenEmail = String(decoded.email || '').trim().toLowerCase();
       if (!tokenEmail || !decoded.email_verified) {
@@ -1029,82 +1165,112 @@ function escapeEmailHtml(value: string): string {
       }
 
       const challengeRef = adminRes.db.collection('recoveryChallenges').doc(challengeId);
-      const challengeSnap = await challengeRef.get();
-      if (!challengeSnap.exists) {
-        res.status(400).json({
-          error: 'Recovery challenge was not found. Request a new password recovery link.',
+      const txResult = await adminRes.db.runTransaction(async (tx) => {
+        const challengeSnap = await tx.get(challengeRef);
+        if (!challengeSnap.exists) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: 'Recovery challenge was not found. Request a new password recovery link.',
+          };
+        }
+
+        const challenge = challengeSnap.data()!;
+        if (challenge.used === true || Number(challenge.expiresAt || 0) <= Date.now()) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: 'This password recovery session has expired or was already used.',
+          };
+        }
+
+        if (String(challenge.recoveryEmail || '').toLowerCase() !== tokenEmail) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: 'Verified email does not match the registered personal recovery email.',
+          };
+        }
+
+        const uid = String(challenge.uid || '');
+        const loginId = String(challenge.loginId || '').toLowerCase();
+        const userRef = adminRes.db.collection('users').doc(uid);
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: 'User account record not found.',
+          };
+        }
+
+        const userData = userSnap.data()!;
+        if (
+          (userData.role !== 'STUDENT' && userData.role !== 'TG') ||
+          userData.accountStatus !== 'ACTIVE' ||
+          userData.profileCompleted !== true ||
+          userData.recoveryEmailVerified !== true ||
+          String(userData.recoveryEmail || '').toLowerCase() !== tokenEmail
+        ) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: 'Account is not eligible for password recovery.',
+          };
+        }
+
+        tx.update(challengeRef, {
+          used: true,
+          usedAt: FieldValue.serverTimestamp(),
         });
+
+        return {
+          ok: true as const,
+          uid,
+          loginId,
+          role: userData.role as 'STUDENT' | 'TG',
+          displayName: String(userData.displayName || 'User'),
+        };
+      });
+
+      if (!txResult.ok) {
+        res.status(txResult.status).json({ error: txResult.error });
         return;
       }
 
-      const challenge = challengeSnap.data()!;
-      if (challenge.used === true || Number(challenge.expiresAt || 0) <= Date.now()) {
-        res.status(400).json({
-          error: 'This password recovery session has expired or was already used.',
-        });
-        return;
-      }
-
-      if (String(challenge.recoveryEmail || '').toLowerCase() !== tokenEmail) {
-        res.status(403).json({
-          error: 'Verified email does not match the registered personal recovery email.',
-        });
-        return;
-      }
-
-      const uid = String(challenge.uid);
-      const loginId = String(challenge.loginId || '').toLowerCase();
-      const userRef = adminRes.db.collection('users').doc(uid);
-      const userSnap = await userRef.get();
-      if (!userSnap.exists) {
-        res.status(403).json({ error: 'User account record not found.' });
-        return;
-      }
-
-      const userData = userSnap.data()!;
-      if (
-        (userData.role !== 'STUDENT' && userData.role !== 'TG') ||
-        userData.accountStatus !== 'ACTIVE' ||
-        userData.profileCompleted !== true ||
-        userData.recoveryEmailVerified !== true ||
-        String(userData.recoveryEmail || '').toLowerCase() !== tokenEmail
-      ) {
-        res.status(403).json({ error: 'Account is not eligible for password recovery.' });
-        return;
-      }
-
-      await adminRes.adminAuth.updateUser(uid, { password: newPassword });
-      await adminRes.adminAuth.revokeRefreshTokens(uid);
+      await adminRes.adminAuth.updateUser(txResult.uid, { password: newPassword });
+      await adminRes.adminAuth.revokeRefreshTokens(txResult.uid);
 
       const audit = buildAuditDoc({
-        actorUid: uid,
-        actorRole: userData.role as 'STUDENT' | 'TG',
-        actorName: String(userData.displayName || 'User'),
+        actorUid: txResult.uid,
+        actorRole: txResult.role,
+        actorName: txResult.displayName,
         action: 'PASSWORD_RESET_COMPLETED',
         metadata: {
-          loginId,
+          loginId: txResult.loginId,
           method: 'FIREBASE_EMAIL_LINK',
           tokensRevoked: true,
         },
       });
 
       const batch = adminRes.db.batch();
-      batch.update(challengeRef, {
-        used: true,
-        usedAt: FieldValue.serverTimestamp(),
-      });
-      batch.update(userRef, {
+      batch.update(adminRes.db.collection('users').doc(txResult.uid), {
         mustChangePassword: false,
         updatedAt: FieldValue.serverTimestamp(),
       });
       batch.set(adminRes.db.collection('gatePassAuditEvents').doc(audit.id), audit.payload);
       await batch.commit();
 
-      res.json({ success: true, loginId });
+      res.json({ success: true, loginId: txResult.loginId });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to update institutional password.',
-      });
+      sendSafeRecoveryError(
+        res,
+        500,
+        'CONFIRM_LINK_RESET_FAILED',
+        'Failed to update institutional password.',
+        'POST /api/recovery/confirm-link-reset',
+        err
+      );
     }
   });
 
@@ -1127,11 +1293,25 @@ function escapeEmailHtml(value: string): string {
     }
 
     const { oobCode, newPassword } = parsed.data;
+    const clientIp = getSafeClientIp(req);
     const identityToolkitUrl = `https://identitytoolkit.googleapis.com/v1/accounts:resetPassword?key=${encodeURIComponent(
       adminRes.appletConfig.apiKey
     )}`;
 
     try {
+      const ipAllowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `confirm_reset_ip_${clientIp}`,
+        'CONFIRM_RESET',
+        10
+      );
+      if (!ipAllowed) {
+        res.status(429).json({
+          error: 'Too many password reset confirmation attempts. Please wait 15 minutes and try again.',
+        });
+        return;
+      }
+
       const checkResp = await fetch(identityToolkitUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1179,10 +1359,10 @@ function escapeEmailHtml(value: string): string {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ oobCode, newPassword }),
       });
-      const confirmJson = (await confirmResp.json()) as { email?: string; error?: { message?: string } };
       if (!confirmResp.ok) {
+        await confirmResp.body?.cancel().catch(() => {});
         res.status(400).json({
-          error: confirmJson.error?.message || 'Could not apply the new password. Please request a fresh link.',
+          error: 'Could not apply the new password. Please request a fresh reset link.',
         });
         return;
       }
@@ -1213,9 +1393,14 @@ function escapeEmailHtml(value: string): string {
         loginId: targetEmail,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to complete password reset.',
-      });
+      sendSafeRecoveryError(
+        res,
+        500,
+        'CONFIRM_RESET_FAILED',
+        'Failed to complete password reset.',
+        'POST /api/recovery/confirm-reset',
+        err
+      );
     }
   });
 
@@ -1228,10 +1413,12 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
-    const purgeSchema = z.object({
-      targetUid: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
-      expectedRole: z.enum(['STUDENT', 'TG']),
-    });
+    const purgeSchema = z
+      .object({
+        targetUid: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+        expectedRole: z.enum(['STUDENT', 'TG']),
+      })
+      .strict();
     const parsed = purgeSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid target UID or role.' });
@@ -1270,8 +1457,26 @@ function escapeEmailHtml(value: string): string {
         adminRes.db.collection('admins').doc(decoded.uid).get(),
         adminRes.db.collection('users').doc(decoded.uid).get(),
       ]);
-      if (!adminDoc.exists || !callerUserDoc.exists || callerUserDoc.data()?.role !== 'HOD') {
+      if (
+        !adminDoc.exists ||
+        !callerUserDoc.exists ||
+        callerUserDoc.data()?.role !== 'HOD' ||
+        callerUserDoc.data()?.accountStatus !== 'ACTIVE'
+      ) {
         res.status(403).json({ error: 'Authoritative HOD admin verification failed.' });
+        return;
+      }
+
+      const purgeAllowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `purge_${decoded.uid}`,
+        'PURGE_USER',
+        30
+      );
+      if (!purgeAllowed) {
+        res.status(429).json({
+          error: 'Too many purge operations in a short window. Wait 15 minutes and try again.',
+        });
         return;
       }
 
@@ -1310,9 +1515,14 @@ function escapeEmailHtml(value: string): string {
         authDeleted,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to purge Firebase Authentication user.',
-      });
+      sendSafeRecoveryError(
+        res,
+        500,
+        'PURGE_AUTH_USER_FAILED',
+        'Failed to purge Firebase Authentication user.',
+        'POST /api/recovery/purge-auth-user',
+        err
+      );
     }
   });
 
@@ -1321,15 +1531,57 @@ function escapeEmailHtml(value: string): string {
 
 export function createApiApp(): express.Express {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  const jsonParser = express.json({ limit: '512kb' });
+  // Baseline security headers for API responses & local Express serving
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    if (isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if ((req.path || '').startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
+  const jsonParser = express.json({ limit: '64kb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
       next();
       return;
     }
-    jsonParser(req, res, next);
+    jsonParser(req, res, (parseErr: unknown) => {
+      if (!parseErr) {
+        next();
+        return;
+      }
+      const errObj = parseErr as { status?: number; statusCode?: number; type?: string };
+      if (errObj.type === 'entity.too.large' || errObj.status === 413 || errObj.statusCode === 413) {
+        res.status(413).json({
+          success: false,
+          ok: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: 'Request payload exceeds the 64KB limit.',
+        });
+        return;
+      }
+      if (parseErr instanceof SyntaxError || errObj.type === 'entity.parse.failed' || errObj.status === 400) {
+        res.status(400).json({
+          success: false,
+          ok: false,
+          code: 'MALFORMED_JSON',
+          error: 'Malformed JSON request body.',
+        });
+        return;
+      }
+      next(parseErr);
+    });
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

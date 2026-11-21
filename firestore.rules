@@ -25,21 +25,23 @@ service cloud.firestore {
       return request.auth != null && request.auth.token.firebase.sign_in_provider == 'password';
     }
 
-    function isBootstrappedAdmin() {
-      return isSignedIn()
-        && request.auth.token.email == 'praneetsoni20480@gmail.com';
-    }
-
-    function isAdmin() {
-      return isBootstrappedAdmin();
-    }
-
     function hasUserDoc() {
       return exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
     function getUserData() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'praneetsoni20480@gmail.com'
+        && request.auth.token.email_verified == true
+        && (!hasUserDoc() || getUserData().accountStatus == 'ACTIVE');
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin();
     }
 
     function isActiveUser() {
@@ -65,6 +67,46 @@ service cloud.firestore {
         && getUserData().role == 'STUDENT'
         && getUserData().mustChangePassword == false
         && getUserData().profileCompleted == true;
+    }
+
+    function hasStudentProfile(uid) {
+      return exists(/databases/$(database)/documents/studentProfiles/$(uid));
+    }
+
+    function getStudentProfile(uid) {
+      return get(/databases/$(database)/documents/studentProfiles/$(uid)).data;
+    }
+
+    function getTgDirectory(uid) {
+      return get(/databases/$(database)/documents/tgDirectory/$(uid)).data;
+    }
+
+    function getBatchData(batchId) {
+      return get(/databases/$(database)/documents/batches/$(batchId)).data;
+    }
+
+    function requestMatchesStudentProfile(reqData, stuProfile, tgDir) {
+      return reqData.studentName == stuProfile.fullName
+        && reqData.studentLoginId == stuProfile.loginId
+        && reqData.branch == stuProfile.branch
+        && reqData.academicBatch == stuProfile.batchName
+        && reqData.parentContact == stuProfile.parentContact
+        && reqData.photoUrl == stuProfile.photoUrl
+        && reqData.tgUid == stuProfile.assignedTgUid
+        && reqData.tgName == tgDir.fullName
+        && tgDir.active == true;
+    }
+
+    function lockAfterMatches(lockData, expectedStatus, requestId, tgUid) {
+      return lockData.activeRequestId == requestId
+        && lockData.status == expectedStatus
+        && lockData.tgUid == tgUid;
+    }
+
+    function reqAfterMatches(reqData, expectedStatus, uid, tgUid) {
+      return reqData.status == expectedStatus
+        && reqData.studentUid == uid
+        && reqData.tgUid == tgUid;
     }
 
     function isOptionalString(data, key, minLen, maxLen) {
@@ -264,7 +306,7 @@ service cloud.firestore {
           'passActivatedAt'
         ])
         && isValidId(data.id)
-        && data.gatePassNo is string && data.gatePassNo.size() >= 6 && data.gatePassNo.size() <= 30 && data.gatePassNo.matches('^GP[0-9]{4}-[0-9]{5}$')
+        && data.gatePassNo is string && data.gatePassNo.size() >= 6 && data.gatePassNo.size() <= 30 && data.gatePassNo.matches('^GP[0-9]{4}-([0-9]{5}|[A-Z0-9]{8,12})$')
         && isValidId(data.studentUid)
         && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 100
         && data.studentLoginId is string && data.studentLoginId.size() >= 3 && data.studentLoginId.size() <= 128
@@ -317,7 +359,72 @@ service cloud.firestore {
         && isOptionalString(data, 'fromStatus', 0, 40)
         && isOptionalString(data, 'toStatus', 0, 40)
         && data.timestamp is timestamp
-        && (!( 'metadata' in data ) || data.metadata is map);
+        && (!( 'metadata' in data ) || (data.metadata is map && data.metadata.size() <= 20));
+    }
+
+    function isValidAuditActionForRole(data) {
+      return (
+        isHOD() && data.actorRole == 'HOD'
+      ) || (
+        isActiveUser()
+        && data.actorRole == getUserData().role
+        && (
+          (
+            data.actorRole == 'STUDENT'
+            && data.action in [
+              'PASSWORD_CHANGED', 'RECOVERY_EMAIL_VERIFIED',
+              'PROFILE_COMPLETED', 'REQUEST_CREATED', 'PASS_EXPIRED'
+            ]
+            && (
+              data.action != 'REQUEST_CREATED' || (
+                isCompletedStudent()
+                && ('requestId' in data)
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.studentUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'PENDING_TG'
+              )
+            )
+            && (
+              data.action != 'PASS_EXPIRED' || (
+                isCompletedStudent()
+                && ('requestId' in data)
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.studentUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'EXPIRED'
+              )
+            )
+          ) ||
+          (
+            data.actorRole == 'TG'
+            && data.action in [
+              'PASSWORD_CHANGED', 'RECOVERY_EMAIL_VERIFIED',
+              'PROFILE_COMPLETED', 'TG_APPROVED', 'PASS_EXPIRED'
+            ]
+            && (
+              data.action != 'TG_APPROVED' || (
+                isCompletedTG()
+                && ('requestId' in data)
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.tgUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'PENDING_HOD'
+              )
+            )
+            && (
+              data.action != 'PASS_EXPIRED' || (
+                isCompletedTG()
+                && ('requestId' in data)
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.tgUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'EXPIRED'
+              )
+            )
+          )
+        )
+        && (
+          data.action != 'PASSWORD_CHANGED' ||
+          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.mustChangePassword == false
+        )
+        && (
+          !(data.action in ['PROFILE_COMPLETED', 'RECOVERY_EMAIL_VERIFIED']) ||
+          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.profileCompleted == true
+        )
+      );
     }
 
     function isValidAppNotification(data) {
@@ -369,8 +476,8 @@ service cloud.firestore {
     // ─── Collection Rules ──────────────────────────────────────────────────
 
     match /admins/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow get: if isSignedIn() && isValidId(uid) && ((request.auth.uid == uid && isActiveUser()) || isAdmin());
+      allow list: if isSignedIn() && isBootstrappedAdmin();
       allow create: if isSignedIn()
         && isValidId(uid)
         && isValidAdminUser(incoming())
@@ -383,6 +490,7 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
+      // Owner may inspect own status doc (for disabled/session checks); HOD may inspect any user doc
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD());
       allow list: if isHOD() && existing().role in ['HOD', 'TG', 'STUDENT'];
 
@@ -427,7 +535,8 @@ service cloud.firestore {
           ) ||
           // Gate 1: Mandatory first-login password change (`mustChangePassword: true -> false`)
           (
-            request.auth.uid == uid
+            isActiveUser()
+            && request.auth.uid == uid
             && incoming().role == existing().role
             && incoming().accountStatus == existing().accountStatus
             && existing().mustChangePassword == true
@@ -439,7 +548,8 @@ service cloud.firestore {
           // Gate 2: One-time atomic profile finalization with verified personal recovery email;
           // permanently immutable once profileCompleted == true.
           (
-            request.auth.uid == uid
+            isActiveUser()
+            && request.auth.uid == uid
             && incoming().role == existing().role
             && incoming().role in ['TG', 'STUDENT']
             && incoming().accountStatus == 'ACTIVE'
@@ -464,11 +574,11 @@ service cloud.firestore {
     }
 
     match /invites/{inviteId} {
-      allow get: if isSignedIn() && isValidId(inviteId) && (
+      allow get: if isActiveUser() && isValidId(inviteId) && (
         isHOD() ||
         existing().loginId == request.auth.token.email
       );
-      allow list: if isSignedIn() && (
+      allow list: if isActiveUser() && (
         isHOD() ||
         existing().loginId == request.auth.token.email
       );
@@ -483,7 +593,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isSignedIn()
+      allow update: if isActiveUser()
         && isValidId(inviteId)
         && isValidAccountInvite(incoming())
         && incoming().id == existing().id
@@ -507,8 +617,8 @@ service cloud.firestore {
     }
 
     match /batches/{batchId} {
-      allow get: if isSignedIn() && isValidId(batchId);
-      allow list: if isSignedIn() && existing().status in ['ACTIVE', 'ARCHIVED'];
+      allow get: if isActiveUser() && isValidId(batchId);
+      allow list: if isActiveUser() && existing().status in ['ACTIVE', 'ARCHIVED'];
 
       allow create: if isHOD()
         && isValidId(batchId)
@@ -532,8 +642,8 @@ service cloud.firestore {
     }
 
     match /tgDirectory/{uid} {
-      allow get: if isSignedIn() && isValidId(uid);
-      allow list: if isSignedIn() && (existing().active == true || isHOD());
+      allow get: if isActiveUser() && isValidId(uid);
+      allow list: if isActiveUser() && (existing().active == true || isHOD());
 
       allow create: if isHOD()
         && isValidId(uid)
@@ -542,7 +652,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isSignedIn()
+      allow update: if isActiveUser()
         && isValidId(uid)
         && isValidTGDirectory(incoming())
         && incoming().uid == existing().uid
@@ -563,8 +673,8 @@ service cloud.firestore {
     }
 
     match /tgProfiles/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD());
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isHOD());
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD()) && isActiveUser();
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isHOD()) && isActiveUser();
 
       // Only HOD provisioning may create the initial unfinalized TG profile record;
       // one-time finalization requires verified personal recovery email and locks permanently once profileCompletedAt is set.
@@ -603,19 +713,19 @@ service cloud.firestore {
     }
 
     match /studentProfiles/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (
+      allow get: if isSignedIn() && isActiveUser() && isValidId(uid) && (
         request.auth.uid == uid ||
         (isCompletedTG() && existing().assignedTgUid == request.auth.uid) ||
         isHOD()
       );
-      allow list: if isSignedIn() && (
+      allow list: if isActiveUser() && (
         existing().uid == request.auth.uid ||
-        existing().assignedTgUid == request.auth.uid ||
+        (isCompletedTG() && existing().assignedTgUid == request.auth.uid) ||
         isHOD()
       );
 
-      // One-time atomic student profile creation after Firebase verification of personal recovery email.
-      // Updates and deletes are permanently denied so finalized profiles are 100% immutable.
+      // One-time atomic student profile creation after verification of personal recovery email.
+      // Updates are permanently denied so finalized profiles are 100% immutable.
       allow create: if isSignedIn()
         && isValidId(uid)
         && request.auth.uid == uid
@@ -623,6 +733,7 @@ service cloud.firestore {
         && incoming().uid == uid
         && isActiveUser()
         && getUserData().role == 'STUDENT'
+        && incoming().loginId == getUserData().loginId
         && getUserData().mustChangePassword == false
         && getUserData().profileCompleted == false
         && !exists(/databases/$(database)/documents/studentProfiles/$(uid))
@@ -635,15 +746,19 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/batches/$(incoming().batchId))
-        && exists(/databases/$(database)/documents/tgDirectory/$(incoming().assignedTgUid));
+        && getBatchData(incoming().batchId).status == 'ACTIVE'
+        && incoming().batchName == getBatchData(incoming().batchId).name
+        && exists(/databases/$(database)/documents/tgDirectory/$(incoming().assignedTgUid))
+        && getTgDirectory(incoming().assignedTgUid).active == true
+        && incoming().assignedTgName == getTgDirectory(incoming().assignedTgUid).fullName;
 
       allow update: if false;
       allow delete: if isHOD() && isValidId(uid);
     }
 
     match /studentRequestLocks/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (
-        request.auth.uid == uid ||
+      allow get: if isActiveUser() && isValidId(uid) && (
+        (isCompletedStudent() && request.auth.uid == uid) ||
         (isCompletedTG() && existing().tgUid == request.auth.uid) ||
         isHOD()
       );
@@ -657,9 +772,19 @@ service cloud.firestore {
         && incoming().status == 'PENDING_TG'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && existsAfter(/databases/$(database)/documents/gatePassRequests/$(incoming().activeRequestId));
+        && !('passActivatedAt' in incoming())
+        && hasStudentProfile(uid)
+        && incoming().tgUid == getStudentProfile(uid).assignedTgUid
+        && getTgDirectory(incoming().tgUid).active == true
+        && existsAfter(/databases/$(database)/documents/gatePassRequests/$(incoming().activeRequestId))
+        && reqAfterMatches(
+          getAfter(/databases/$(database)/documents/gatePassRequests/$(incoming().activeRequestId)).data,
+          'PENDING_TG',
+          uid,
+          incoming().tgUid
+        );
 
-      allow update: if isSignedIn()
+      allow update: if isActiveUser()
         && isValidId(uid)
         && isValidStudentRequestLock(incoming())
         && incoming().studentUid == existing().studentUid
@@ -673,6 +798,12 @@ service cloud.firestore {
             && existing().status == 'PENDING_TG'
             && incoming().status == 'PENDING_HOD'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && reqAfterMatches(
+              getAfter(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data,
+              'PENDING_HOD',
+              existing().studentUid,
+              existing().tgUid
+            )
           ) ||
           (
             isHOD()
@@ -680,30 +811,45 @@ service cloud.firestore {
             && incoming().status == 'APPROVED_ACTIVE'
             && incoming().passActivatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'passActivatedAt', 'updatedAt'])
+            && reqAfterMatches(
+              getAfter(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data,
+              'APPROVED_ACTIVE',
+              existing().studentUid,
+              existing().tgUid
+            )
           )
         );
 
-      allow delete: if isSignedIn() && isValidId(uid) && (
+      allow delete: if isActiveUser() && isValidId(uid) && (
         isHOD() ||
         (
           existing().status == 'APPROVED_ACTIVE'
           && ('passActivatedAt' in existing())
           && request.time >= existing().passActivatedAt + duration.value(30, 'm')
-          && (request.auth.uid == uid || (isCompletedTG() && existing().tgUid == request.auth.uid))
+          && (
+            (isCompletedStudent() && request.auth.uid == uid) ||
+            (isCompletedTG() && existing().tgUid == request.auth.uid)
+          )
+          && reqAfterMatches(
+            getAfter(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data,
+            'EXPIRED',
+            existing().studentUid,
+            existing().tgUid
+          )
         )
       );
     }
 
     match /gatePassRequests/{requestId} {
-      allow get: if isSignedIn() && isValidId(requestId) && (
-        existing().studentUid == request.auth.uid ||
+      allow get: if isActiveUser() && isValidId(requestId) && (
+        (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
         (isCompletedTG() && existing().tgUid == request.auth.uid) ||
         isHOD()
       );
 
-      allow list: if isSignedIn() && (
-        existing().studentUid == request.auth.uid ||
-        existing().tgUid == request.auth.uid ||
+      allow list: if isActiveUser() && (
+        (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
+        (isCompletedTG() && existing().tgUid == request.auth.uid) ||
         isHOD()
       );
 
@@ -715,11 +861,29 @@ service cloud.firestore {
         && incoming().status == 'PENDING_TG'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/studentProfiles/$(request.auth.uid))
+        && !('tgDecision' in incoming())
+        && !('tgDecidedAt' in incoming())
+        && !('hodUid' in incoming())
+        && !('hodName' in incoming())
+        && !('hodDecision' in incoming())
+        && !('hodDecidedAt' in incoming())
+        && !('passActivatedAt' in incoming())
+        && hasStudentProfile(request.auth.uid)
         && exists(/databases/$(database)/documents/tgDirectory/$(incoming().tgUid))
-        && existsAfter(/databases/$(database)/documents/studentRequestLocks/$(request.auth.uid));
+        && requestMatchesStudentProfile(
+          incoming(),
+          getStudentProfile(request.auth.uid),
+          getTgDirectory(incoming().tgUid)
+        )
+        && existsAfter(/databases/$(database)/documents/studentRequestLocks/$(request.auth.uid))
+        && lockAfterMatches(
+          getAfter(/databases/$(database)/documents/studentRequestLocks/$(request.auth.uid)).data,
+          'PENDING_TG',
+          requestId,
+          incoming().tgUid
+        );
 
-      allow update: if isSignedIn()
+      allow update: if isActiveUser()
         && isValidId(requestId)
         && isValidGatePassRequest(incoming())
         && incoming().id == existing().id
@@ -741,6 +905,15 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'tgDecision', 'tgDecidedAt', 'updatedAt'
             ])
+            && (
+              !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              lockAfterMatches(
+                getAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data,
+                'PENDING_HOD',
+                requestId,
+                existing().tgUid
+              )
+            )
           ) ||
           // Action: HOD Final Approve (Server-Authoritative passActivatedAt == request.time)
           (
@@ -755,6 +928,15 @@ service cloud.firestore {
               'status', 'hodUid', 'hodName', 'hodDecision',
               'hodDecidedAt', 'passActivatedAt', 'updatedAt'
             ])
+            && (
+              !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              lockAfterMatches(
+                getAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data,
+                'APPROVED_ACTIVE',
+                requestId,
+                existing().tgUid
+              )
+            )
           ) ||
           // Action: Expire Pass (Server-enforced 30m check: request.time >= passActivatedAt + 30m)
           (
@@ -763,11 +945,15 @@ service cloud.firestore {
             && ('passActivatedAt' in existing())
             && request.time >= existing().passActivatedAt + duration.value(30, 'm')
             && (
-              existing().studentUid == request.auth.uid ||
+              (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
               (isCompletedTG() && existing().tgUid == request.auth.uid) ||
               isHOD()
             )
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && (
+              !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              !existsAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid))
+            )
           )
         );
 
@@ -775,10 +961,10 @@ service cloud.firestore {
     }
 
     match /gatePassAuditEvents/{eventId} {
-      allow get: if isSignedIn() && isValidId(eventId) && (
+      allow get: if isActiveUser() && isValidId(eventId) && (
         existing().actorUid == request.auth.uid || isHOD()
       );
-      allow list: if isSignedIn() && (
+      allow list: if isActiveUser() && (
         existing().actorUid == request.auth.uid || isHOD()
       );
 
@@ -787,7 +973,8 @@ service cloud.firestore {
         && isValidAuditEvent(incoming())
         && incoming().id == eventId
         && incoming().actorUid == request.auth.uid
-        && incoming().timestamp == request.time;
+        && incoming().timestamp == request.time
+        && isValidAuditActionForRole(incoming());
 
       allow update, delete: if false;
     }
@@ -801,26 +988,26 @@ service cloud.firestore {
     }
 
     match /notificationDevices/{deviceDocId} {
-      allow get: if isSignedIn() && isValidId(deviceDocId) && (
+      allow get: if isActiveUser() && isValidId(deviceDocId) && (
         existing().userId == request.auth.uid || isHOD()
       );
-      allow list: if isSignedIn() && (
+      allow list: if isActiveUser() && (
         existing().userId == request.auth.uid || isHOD()
       );
       allow create, update, delete: if false;
     }
 
     match /notifications/{notificationId} {
-      allow get: if isSignedIn()
+      allow get: if isActiveUser()
         && isValidId(notificationId)
         && existing().recipientUserId == request.auth.uid;
-      allow list: if isSignedIn()
+      allow list: if isActiveUser()
         && existing().recipientUserId == request.auth.uid;
 
       // Server-only creation guarantees strict role-based routing without client recipient spoofing
       allow create: if false;
 
-      allow update: if isSignedIn()
+      allow update: if isActiveUser()
         && isValidId(notificationId)
         && existing().recipientUserId == request.auth.uid
         && isValidAppNotification(incoming())
@@ -833,19 +1020,19 @@ service cloud.firestore {
     }
 
     match /notificationPreferences/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (
+      allow get: if isActiveUser() && isValidId(uid) && (
         request.auth.uid == uid || isHOD()
       );
-      allow list: if isSignedIn() && (
+      allow list: if isActiveUser() && (
         existing().uid == request.auth.uid || isHOD()
       );
-      allow create: if isSignedIn()
+      allow create: if isActiveUser()
         && isValidId(uid)
         && request.auth.uid == uid
         && isValidNotificationPreference(incoming())
         && incoming().uid == uid
         && incoming().updatedAt == request.time;
-      allow update: if isSignedIn()
+      allow update: if isActiveUser()
         && isValidId(uid)
         && request.auth.uid == uid
         && isValidNotificationPreference(incoming())
