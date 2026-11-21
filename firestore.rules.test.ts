@@ -1084,4 +1084,54 @@ describe('12. HOD One-Go Academic Batch + All Students Permanent Purge Contract'
   });
 });
 
+describe('13. Null-Resource Get Guards & Sanitized User Error Formatting', () => {
+  it('guards resource == null on all allow get rules that inspect existing()', () => {
+    const guardedMatches = [
+      /match \/invites\/\{inviteId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.loginId == request\.auth\.token\.email\)/,
+      /match \/studentProfiles\/\{uid\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.assignedTgUid == request\.auth\.uid\)/,
+      /match \/studentRequestLocks\/\{uid\}[\s\S]*allow get:[\s\S]*isHOD\(\)[\s\S]*\(resource == null \|\| existing\(\)\.tgUid == request\.auth\.uid\)/,
+      /match \/gatePassRequests\/\{requestId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.studentUid == request\.auth\.uid\)[\s\S]*\(resource == null \|\| existing\(\)\.tgUid == request\.auth\.uid\)/,
+      /match \/gatePassAuditEvents\/\{eventId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.actorUid == request\.auth\.uid\)/,
+      /match \/notificationDevices\/\{deviceDocId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.userId == request\.auth\.uid\)/,
+      /match \/notifications\/\{notificationId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.recipientUserId == request\.auth\.uid\)/,
+    ];
+    for (const pattern of guardedMatches) {
+      expect(rulesText).toMatch(pattern);
+    }
+  });
 
+  it('sanitizes raw JSON diagnostic errors and Auth codes into clean user messages without banned technical terms', async () => {
+    const { formatUserErrorMessage } = await import('./src/utils/errorMessage');
+
+    const rawGatePassJson = JSON.stringify({
+      error: 'Missing or insufficient permissions.',
+      operationType: 'create',
+      path: 'gatePassRequests/new',
+    });
+    const gatePassMsg = formatUserErrorMessage(new Error(rawGatePassJson));
+    expect(gatePassMsg).not.toContain('{');
+    expect(gatePassMsg).not.toContain('operationType');
+    expect(gatePassMsg).toContain('gate pass request');
+
+    const rawAuthErr = Object.assign(new Error('Firebase: Error (auth/wrong-password).'), {
+      code: 'auth/wrong-password',
+    });
+    const authMsg = formatUserErrorMessage(rawAuthErr);
+    expect(authMsg).not.toContain('Firebase:');
+    expect(authMsg).not.toContain('auth/wrong-password');
+
+    expect(formatUserErrorMessage(new Error('REAUTH_REQUIRED'))).toBe('REAUTH_REQUIRED');
+    expect(formatUserErrorMessage(new Error('The client is offline.'))).toContain('internet connection');
+    expect(formatUserErrorMessage(new Error('{"unexpected":"json"}'), 'Safe fallback')).toBe('Safe fallback');
+
+    const errorUtilText = fs.readFileSync(
+      path.join(rootDir, 'src/utils/errorMessage.ts'),
+      'utf8'
+    );
+    expect(errorUtilText).not.toMatch(/\bFirestore\b/);
+    expect(errorUtilText).not.toContain('Admin SDK');
+    expect(errorUtilText).not.toContain('Legacy Record');
+    expect(errorUtilText).not.toContain('VAPID');
+    expect(errorUtilText).not.toContain('Brevo');
+  });
+});

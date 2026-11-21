@@ -38,6 +38,7 @@ import {
   clearProvisioningJob,
   ProvisioningBufferJob,
 } from '../../utils/provisioningBufferStorage';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface CreateBatchModalProps {
   isOpen: boolean;
@@ -94,6 +95,14 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
       wasOpenRef.current = true;
+      setSelectedChoice(null);
+      setStudentRows([]);
+      setStudentSummary(null);
+      setTgRows([]);
+      setTgSummary(null);
+      setParseError(null);
+      setProvisionedCredentials(null);
+      setFailedRecords([]);
       setSavedBufferJob(null);
       setProvisionProgress(null);
     } else if (!isOpen) {
@@ -156,7 +165,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
         setTgSummary(summary);
       }
     } catch (err: unknown) {
-      setParseError(err instanceof Error ? err.message : 'Unknown error while reading Excel file.');
+      setParseError(formatUserErrorMessage(err, 'Unknown error while reading Excel file.'));
     } finally {
       setIsProcessing(false);
     }
@@ -268,7 +277,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
       setFailedRecords(res.failed);
     } catch (err: unknown) {
       setParseError(
-        err instanceof Error ? err.message : 'Failed to provision institutional accounts.'
+        formatUserErrorMessage(err, 'Failed to provision institutional accounts.')
       );
       await refreshBufferBanner(activeRole);
     } finally {
@@ -279,36 +288,54 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
 
   const handleDownloadCredentials = async () => {
     if (provisionedCredentials && provisionedCredentials.length > 0) {
-      await excelService.exportCredentialsExcel(provisionedCredentials, provisionedRole);
-      const remaining =
-        savedBufferJob &&
-        ((savedBufferJob.role === 'STUDENT' && savedBufferJob.remainingStudentRows.length > 0) ||
-          (savedBufferJob.role === 'TG' && savedBufferJob.remainingTgRows.length > 0));
-      if (!remaining) {
-        await clearProvisioningJob(hodUid, provisionedRole);
-        setSavedBufferJob(null);
+      try {
+        await excelService.exportCredentialsExcel(provisionedCredentials, provisionedRole);
+        const remaining =
+          savedBufferJob &&
+          ((savedBufferJob.role === 'STUDENT' && savedBufferJob.remainingStudentRows.length > 0) ||
+            (savedBufferJob.role === 'TG' && savedBufferJob.remainingTgRows.length > 0));
+        if (!remaining) {
+          await clearProvisioningJob(hodUid, provisionedRole);
+          setSavedBufferJob(null);
+        }
+      } catch (err: unknown) {
+        setParseError(
+          formatUserErrorMessage(err, 'Unable to download credential spreadsheet right now.')
+        );
       }
     }
   };
 
   const handleDownloadBufferedCredentials = async () => {
     if (!savedBufferJob || savedBufferJob.credentials.length === 0) return;
-    await excelService.exportCredentialsExcel(savedBufferJob.credentials, savedBufferJob.role);
-    const hasRemaining =
-      savedBufferJob.role === 'STUDENT'
-        ? savedBufferJob.remainingStudentRows.length > 0
-        : savedBufferJob.remainingTgRows.length > 0;
-    if (!hasRemaining) {
-      await clearProvisioningJob(hodUid, savedBufferJob.role);
-      setSavedBufferJob(null);
+    try {
+      await excelService.exportCredentialsExcel(savedBufferJob.credentials, savedBufferJob.role);
+      const hasRemaining =
+        savedBufferJob.role === 'STUDENT'
+          ? savedBufferJob.remainingStudentRows.length > 0
+          : savedBufferJob.remainingTgRows.length > 0;
+      if (!hasRemaining) {
+        await clearProvisioningJob(hodUid, savedBufferJob.role);
+        setSavedBufferJob(null);
+      }
+    } catch (err: unknown) {
+      setParseError(
+        formatUserErrorMessage(err, 'Unable to download saved credentials right now.')
+      );
     }
   };
 
   const handleDiscardBuffer = async () => {
     const roleToClear = savedBufferJob?.role || selectedChoice;
     if (!roleToClear) return;
-    await clearProvisioningJob(hodUid, roleToClear);
-    setSavedBufferJob(null);
+    try {
+      await clearProvisioningJob(hodUid, roleToClear);
+      setSavedBufferJob(null);
+    } catch (err: unknown) {
+      setParseError(
+        formatUserErrorMessage(err, 'Unable to clear saved provisioning buffer.')
+      );
+    }
   };
 
   const currentRows = selectedChoice === 'STUDENT' ? studentRows : tgRows;

@@ -25,6 +25,7 @@ import {
   saveStudentDraft,
   clearStudentDraft,
 } from '../../utils/onboardingDraftStorage';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface ProfileSetupModalProps {
   isOpen: boolean;
@@ -264,9 +265,10 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       })
       .catch((err: unknown) => {
         setError(
-          err instanceof Error
-            ? err.message
-            : 'Verification link could not be confirmed. Click "Resend Verification Link" to send a fresh verification email.'
+          formatUserErrorMessage(
+            err,
+            'Verification link could not be confirmed. Click "Resend Verification Link" to send a fresh verification email.'
+          )
         );
       })
       .finally(() => {
@@ -316,18 +318,23 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         `Verification link sent to ${parsedEmail.data}. Open your email and click "Verify Recovery Email" — your entered details and photo are saved automatically.`
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to send verification link.');
+      setError(formatUserErrorMessage(err, 'Failed to send verification link.'));
     } finally {
       setSendingLink(false);
     }
   };
 
   const handleSignOutClick = async () => {
-    if (currentUser.uid) {
-      await clearStudentDraft(currentUser.uid);
-    }
-    if (onLogout) {
-      await onLogout();
+    try {
+      if (currentUser.uid) {
+        await clearStudentDraft(currentUser.uid);
+      }
+    } catch {
+      // Ignore draft cleanup failure on sign out
+    } finally {
+      if (onLogout) {
+        await onLogout().catch(() => {});
+      }
     }
   };
 
@@ -399,7 +406,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       onComplete();
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : 'Failed to finalize your student profile.'
+        formatUserErrorMessage(err, 'Failed to finalize your student profile.')
       );
     } finally {
       setSaving(false);

@@ -576,7 +576,7 @@ service cloud.firestore {
     match /invites/{inviteId} {
       allow get: if isValidId(inviteId) && (
         isHOD() ||
-        (isActiveUser() && existing().loginId == request.auth.token.email)
+        (isActiveUser() && (resource == null || existing().loginId == request.auth.token.email))
       );
       allow list: if isHOD() || (
         isActiveUser() && existing().loginId == request.auth.token.email
@@ -716,7 +716,7 @@ service cloud.firestore {
         isHOD() ||
         (isActiveUser() && (
           request.auth.uid == uid ||
-          (isCompletedTG() && existing().assignedTgUid == request.auth.uid)
+          (isCompletedTG() && (resource == null || existing().assignedTgUid == request.auth.uid))
         ))
       );
       allow list: if isSignedIn() && (
@@ -760,10 +760,12 @@ service cloud.firestore {
     }
 
     match /studentRequestLocks/{uid} {
-      allow get: if isActiveUser() && isValidId(uid) && (
-        (isCompletedStudent() && request.auth.uid == uid) ||
-        (isCompletedTG() && existing().tgUid == request.auth.uid) ||
-        isHOD()
+      allow get: if isValidId(uid) && (
+        isHOD() ||
+        (isActiveUser() && (
+          (isCompletedStudent() && request.auth.uid == uid) ||
+          (isCompletedTG() && (resource == null || existing().tgUid == request.auth.uid))
+        ))
       );
       allow list: if false;
 
@@ -847,8 +849,8 @@ service cloud.firestore {
       allow get: if isValidId(requestId) && (
         isHOD() ||
         (isActiveUser() && (
-          (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
-          (isCompletedTG() && existing().tgUid == request.auth.uid)
+          (isCompletedStudent() && (resource == null || existing().studentUid == request.auth.uid)) ||
+          (isCompletedTG() && (resource == null || existing().tgUid == request.auth.uid))
         ))
       );
 
@@ -969,7 +971,7 @@ service cloud.firestore {
     match /gatePassAuditEvents/{eventId} {
       allow get: if isValidId(eventId) && (
         isHOD() ||
-        (isActiveUser() && existing().actorUid == request.auth.uid)
+        (isActiveUser() && (resource == null || existing().actorUid == request.auth.uid))
       );
       allow list: if isHOD() || (
         isActiveUser() && existing().actorUid == request.auth.uid
@@ -997,7 +999,7 @@ service cloud.firestore {
     match /notificationDevices/{deviceDocId} {
       allow get: if isValidId(deviceDocId) && (
         isHOD() ||
-        (isActiveUser() && existing().userId == request.auth.uid)
+        (isActiveUser() && (resource == null || existing().userId == request.auth.uid))
       );
       allow list: if isHOD() || (
         isActiveUser() && existing().userId == request.auth.uid
@@ -1008,7 +1010,7 @@ service cloud.firestore {
     match /notifications/{notificationId} {
       allow get: if isActiveUser()
         && isValidId(notificationId)
-        && existing().recipientUserId == request.auth.uid;
+        && (resource == null || existing().recipientUserId == request.auth.uid);
       allow list: if isActiveUser()
         && existing().recipientUserId == request.auth.uid;
 

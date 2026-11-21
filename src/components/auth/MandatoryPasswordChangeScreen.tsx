@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Lock, AlertCircle, ShieldAlert, ArrowRight, LogOut } from 'lucide-react';
 import { UserAccount, changePasswordSchema } from '../../types';
 import { authService } from '../../services/authService';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface MandatoryPasswordChangeScreenProps {
   currentUser: UserAccount;
@@ -45,7 +46,7 @@ export const MandatoryPasswordChangeScreen: React.FC<MandatoryPasswordChangeScre
       );
       onPasswordChanged();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update institutional password.';
+      const msg = formatUserErrorMessage(err, 'Failed to update institutional password.');
       if (msg === 'REAUTH_REQUIRED') {
         setNeedsReauth(true);
         setError(
@@ -76,7 +77,7 @@ export const MandatoryPasswordChangeScreen: React.FC<MandatoryPasswordChangeScre
           </div>
           <button
             type="button"
-            onClick={onLogout}
+            onClick={() => void onLogout().catch(() => {})}
             className="text-xs text-slate-300 hover:text-white flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-slate-800"
           >
             <LogOut className="w-3.5 h-3.5" />

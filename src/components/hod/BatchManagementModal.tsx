@@ -18,6 +18,7 @@ import {
 import { batchService } from '../../services/batchService';
 import { authService } from '../../services/authService';
 import { buildStudentVaultRecords, normalizeBatchMatch } from '../../utils/vaultHelpers';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface BatchManagementModalProps {
   isOpen: boolean;
@@ -127,7 +128,7 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
       setShowCreateForm(true);
       onBatchUpdated?.();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to create batch.');
+      setError(formatUserErrorMessage(err, 'Failed to create batch.'));
     } finally {
       setSubmitting(false);
     }
@@ -155,14 +156,7 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
       setPurgeConfirmInput('');
       onBatchUpdated?.();
     } catch (err: unknown) {
-      const raw = err instanceof Error ? err.message : '';
-      if (raw.toLowerCase().includes('missing or insufficient permissions')) {
-        setError(
-          'Missing or insufficient database permissions to delete this batch. Please deploy the updated database security rules to your project and try again.'
-        );
-      } else {
-        setError(raw || 'Failed to permanently purge academic batch.');
-      }
+      setError(formatUserErrorMessage(err, 'Failed to permanently purge academic batch.'));
     } finally {
       setPurgingBatch(false);
     }

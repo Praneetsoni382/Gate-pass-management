@@ -21,6 +21,7 @@ import {
   saveTgDraft,
   clearTgDraft,
 } from '../../utils/onboardingDraftStorage';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface TGOnboardingModalProps {
   isOpen: boolean;
@@ -174,9 +175,10 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
       })
       .catch((err: unknown) => {
         setError(
-          err instanceof Error
-            ? err.message
-            : 'Verification link could not be confirmed. Click "Resend Verification Link" to send a fresh verification email.'
+          formatUserErrorMessage(
+            err,
+            'Verification link could not be confirmed. Click "Resend Verification Link" to send a fresh verification email.'
+          )
         );
       })
       .finally(() => {
@@ -220,17 +222,22 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
         `Verification link sent to ${parsedEmail.data}. Open your email and click "Verify Recovery Email" — your entered details are saved automatically.`
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to send verification link.');
+      setError(formatUserErrorMessage(err, 'Failed to send verification link.'));
     } finally {
       setSendingLink(false);
     }
   };
 
   const handleSignOutClick = async () => {
-    if (currentUser.uid) {
-      await clearTgDraft(currentUser.uid);
+    try {
+      if (currentUser.uid) {
+        await clearTgDraft(currentUser.uid);
+      }
+    } catch {
+      // Ignore draft cleanup failure on sign out
+    } finally {
+      await onLogout().catch(() => {});
     }
-    await onLogout();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -271,7 +278,7 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
       onComplete();
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : 'Failed to finalize TG onboarding.'
+        formatUserErrorMessage(err, 'Failed to finalize TG onboarding.')
       );
     } finally {
       setSaving(false);

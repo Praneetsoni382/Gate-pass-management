@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -18,10 +19,10 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     return {
       hasError: true,
-      errorMessage:
-        error instanceof Error
-          ? error.message
-          : 'An unexpected application error occurred.',
+      errorMessage: formatUserErrorMessage(
+        error,
+        'An unexpected application error occurred.'
+      ),
     };
   }
 

@@ -12,6 +12,7 @@ import {
 import { auth } from '../../firebase';
 import { authService, BackendConfigurationError } from '../../services/authService';
 import { changePasswordSchema } from '../../types';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface ResetPasswordScreenProps {
   oobCode: string;
@@ -93,7 +94,7 @@ export const ResetPasswordScreen: React.FC<ResetPasswordScreenProps> = ({
       if (err instanceof BackendConfigurationError) {
         setSubmitError(err.message);
       } else {
-        setSubmitError(err instanceof Error ? err.message : 'Failed to reset password.');
+        setSubmitError(formatUserErrorMessage(err, 'Failed to reset password.'));
       }
     } finally {
       setSubmitting(false);

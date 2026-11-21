@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { formatIST, getRemainingSeconds } from './utils/date';
 import { getHodRequestDisplayStatus } from './utils/historyFilters';
+import { formatUserErrorMessage } from './utils/errorMessage';
 import {
   GatePassRequest,
   UserAccount,
@@ -472,6 +473,7 @@ export default function App() {
               attempts: prevAttempts + 1,
               nextRetryAt: Date.now() + 60_000,
             });
+          } finally {
             expiringIdsRef.current.delete(req.id);
           }
         }
@@ -492,11 +494,14 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await authService.logout();
-    setCurrentUser(null);
-    setPushActivatedSuccess(false);
-    setJustCompletedProfile(false);
-    setPushBannerDismissed(false);
+    try {
+      await authService.logout();
+    } finally {
+      setCurrentUser(null);
+      setPushActivatedSuccess(false);
+      setJustCompletedProfile(false);
+      setPushBannerDismissed(false);
+    }
   };
 
   // ── TG / HOD actions ─────────────────────────────────────────────────────
@@ -513,7 +518,7 @@ export default function App() {
         req.studentName
       );
     } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to approve request.');
+      setActionError(formatUserErrorMessage(err, 'Failed to approve request.'));
     } finally {
       setBusyId(null);
     }
@@ -532,7 +537,7 @@ export default function App() {
         req.studentName
       );
     } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : 'Failed to finalize gate pass approval.');
+      setActionError(formatUserErrorMessage(err, 'Failed to finalize gate pass approval.'));
     } finally {
       setBusyId(null);
     }

@@ -14,6 +14,7 @@ import { buildTGVaultRecords, TGVaultRecord } from '../../utils/vaultHelpers';
 import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface TGsManagementViewProps {
   allUsers: UserAccount[];
@@ -82,7 +83,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       }
     } catch (err: unknown) {
       setPurgeError(
-        err instanceof Error ? err.message : 'Failed to permanently purge TG account.'
+        formatUserErrorMessage(err, 'Failed to permanently purge TG account.')
       );
     } finally {
       setPurgeSubmitting(false);

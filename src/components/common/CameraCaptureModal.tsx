@@ -30,10 +30,28 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
   };
 
   useEffect(() => {
+    if (!isOpen) {
+      setCapturedImage(null);
+      setCameraError(null);
+      stopCamera();
+      return;
+    }
+
     let cancelled = false;
 
     const start = async () => {
       setCameraError(null);
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+      ) {
+        setCameraError(
+          'Camera API is unavailable in this browser context. You may use the reference portrait for testing.'
+        );
+        return;
+      }
+
       try {
         const mediaStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 640 } },
@@ -57,7 +75,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
       }
     };
 
-    if (isOpen && !capturedImage) {
+    if (!capturedImage) {
       void start();
     }
 
@@ -66,26 +84,6 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
       stopCamera();
     };
   }, [isOpen, capturedImage]);
-
-  const startCamera = async () => {
-    setCameraError(null);
-    try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 640 } },
-        audio: false,
-      });
-      stopCamera();
-      streamRef.current = mediaStream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = mediaStream;
-      }
-    } catch (err: unknown) {
-      console.warn('Camera access error:', err);
-      setCameraError(
-        'Camera access unavailable or denied. You may use the reference portrait for testing.'
-      );
-    }
-  };
 
   const takeSnapshot = () => {
     if (videoRef.current && canvasRef.current) {
@@ -109,7 +107,6 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
 
   const retake = () => {
     setCapturedImage(null);
-    startCamera();
   };
 
   const confirmPhoto = () => {

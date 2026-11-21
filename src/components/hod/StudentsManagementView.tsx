@@ -24,6 +24,7 @@ import {
 import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface StudentsManagementViewProps {
   batches: AcademicBatch[];
@@ -164,7 +165,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       }
     } catch (err: unknown) {
       setPurgeError(
-        err instanceof Error ? err.message : 'Failed to permanently purge student account.'
+        formatUserErrorMessage(err, 'Failed to permanently purge student account.')
       );
     } finally {
       setPurgeSubmitting(false);
@@ -197,14 +198,9 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       setPurgeConfirmTarget(null);
       setSelectedBatchId('ALL');
     } catch (err: unknown) {
-      const raw = err instanceof Error ? err.message : '';
-      if (raw.toLowerCase().includes('missing or insufficient permissions')) {
-        setBatchPurgeError(
-          'Missing or insufficient database permissions to delete this batch. Please deploy the updated database security rules to your project and try again.'
-        );
-      } else {
-        setBatchPurgeError(raw || 'Failed to permanently purge academic batch.');
-      }
+      setBatchPurgeError(
+        formatUserErrorMessage(err, 'Failed to permanently purge academic batch.')
+      );
     } finally {
       setBatchPurgeSubmitting(false);
     }

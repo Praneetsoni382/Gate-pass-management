@@ -100,7 +100,7 @@ export const batchService = {
 
       await batch.commit();
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, BATCHES_COLLECTION);
+      logFirestoreError(error, OperationType.WRITE, BATCHES_COLLECTION);
     }
   },
 
@@ -130,7 +130,7 @@ export const batchService = {
     const audit = buildAuditEventDoc({
       actorUid: hodUid,
       actorRole: 'HOD',
-      actorName: hodName,
+      actorName: (hodName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)',
       action: 'BATCH_CREATED',
       metadata: { batchId: id, batchName: payload.name, academicYear: payload.academicYear },
     });

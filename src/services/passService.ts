@@ -219,13 +219,21 @@ export const passService = {
         activatedMs > 0 &&
         Date.now() >= activatedMs + PASS_VALIDITY_MS + 4000
       ) {
-        await this.expirePass(
-          lock.activeRequestId,
-          data.studentUid,
-          data.studentUid,
-          'STUDENT',
-          data.studentName
-        );
+        try {
+          await this.expirePass(
+            lock.activeRequestId,
+            data.studentUid,
+            data.studentUid,
+            'STUDENT',
+            data.studentName
+          );
+        } catch {
+          return {
+            success: false,
+            error:
+              'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
+          };
+        }
       } else if (
         lockStatus === 'APPROVED_ACTIVE' &&
         activatedMs > 0 &&
@@ -328,7 +336,7 @@ export const passService = {
           requestId: candidateNo,
           actorUid: data.studentUid,
           actorRole: 'STUDENT',
-          actorName: authoritativeStudentName,
+          actorName: authoritativeStudentName || 'Student',
           action: 'REQUEST_CREATED',
           toStatus: 'PENDING_TG',
           metadata: { reason: reqPayload.reason, assignedTg: reqPayload.tgName },
@@ -403,11 +411,13 @@ export const passService = {
           });
         }
 
+        const cleanTgActorName =
+          (tgName || '').trim().slice(0, 100) || 'Teacher Guardian';
         const audit = buildAuditEventDoc({
           requestId,
           actorUid: tgUid,
           actorRole: 'TG',
-          actorName: tgName,
+          actorName: cleanTgActorName,
           action: 'TG_APPROVED',
           fromStatus: 'PENDING_TG',
           toStatus: 'PENDING_HOD',
@@ -443,10 +453,11 @@ export const passService = {
           throw new RequestRejectedError('This gate pass request is no longer awaiting HOD approval.');
         }
 
+        const cleanHodName = (hodName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
         tx.update(reqRef, {
           status: 'APPROVED_ACTIVE',
           hodUid,
-          hodName: hodName.trim().slice(0, 100),
+          hodName: cleanHodName,
           hodDecision: 'APPROVED',
           hodDecidedAt: serverTimestamp(),
           passActivatedAt: serverTimestamp(),
@@ -469,7 +480,7 @@ export const passService = {
           requestId,
           actorUid: hodUid,
           actorRole: 'HOD',
-          actorName: hodName,
+          actorName: cleanHodName,
           action: 'HOD_APPROVED',
           fromStatus: 'PENDING_HOD',
           toStatus: 'APPROVED_ACTIVE',
@@ -528,11 +539,13 @@ export const passService = {
           tx.delete(lockRef);
         }
 
+        const cleanExpireActorName =
+          (actorName || '').trim().slice(0, 100) || 'Portal User';
         const audit = buildAuditEventDoc({
           requestId,
           actorUid,
           actorRole,
-          actorName,
+          actorName: cleanExpireActorName,
           action: 'PASS_EXPIRED',
           fromStatus: 'APPROVED_ACTIVE',
           toStatus: 'EXPIRED',

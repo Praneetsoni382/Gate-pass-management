@@ -24,6 +24,7 @@ import {
   FIXED_HOD_EMAIL,
 } from '../services/authService';
 import { UserAccount, changePasswordSchema, recoveryEmailSchema } from '../types';
+import { formatUserErrorMessage } from '../utils/errorMessage';
 
 export interface InitialPasswordRecoveryRedirect {
   url: string;
@@ -51,7 +52,9 @@ export function LoginPage({
   const [password, setPassword] = useState('');
   const [showPwd, setShowPwd] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(initialError);
+  const [error, setError] = useState<string | null>(
+    initialError ? formatUserErrorMessage(initialError) : null
+  );
   const [needsVerification, setNeedsVerification] = useState(false);
   const [verificationSent, setVerificationSent] = useState(false);
 
@@ -160,9 +163,11 @@ export function LoginPage({
       onLoginSuccess(result.user);
     } else if (result.needsEmailVerification) {
       setNeedsVerification(true);
-      setError(result.error || 'Please verify your email address to continue.');
+      setError(
+        formatUserErrorMessage(result.error, 'Please verify your email address to continue.')
+      );
     } else {
-      setError(result.error || 'Login failed. Please try again.');
+      setError(formatUserErrorMessage(result.error, 'Login failed. Please try again.'));
     }
   };
 
@@ -172,7 +177,7 @@ export function LoginPage({
       setVerificationSent(true);
       setError(null);
     } else if (res.error) {
-      setError(res.error);
+      setError(formatUserErrorMessage(res.error, 'Could not resend verification email.'));
     }
   };
 
@@ -183,7 +188,12 @@ export function LoginPage({
     if (res.user) {
       onLoginSuccess(res.user);
     } else {
-      setError(res.error || 'Email is still not verified. Please check your inbox.');
+      setError(
+        formatUserErrorMessage(
+          res.error,
+          'Email is still not verified. Please check your inbox.'
+        )
+      );
     }
   };
 
@@ -208,7 +218,9 @@ export function LoginPage({
           `Password reset link sent to ${FIXED_HOD_EMAIL}. Click the link in your inbox or paste the reset URL below.`
         );
       } else {
-        setResetError(res.error || 'Could not send HOD reset email.');
+        setResetError(
+          formatUserErrorMessage(res.error, 'Could not send HOD reset email.')
+        );
       }
       return;
     }
@@ -278,7 +290,9 @@ export function LoginPage({
           }`
         );
       } else {
-        setResetError(err instanceof Error ? err.message : 'Could not process recovery request.');
+        setResetError(
+          formatUserErrorMessage(err, 'Could not process recovery request.')
+        );
       }
     } finally {
       setResetLoading(false);
@@ -367,7 +381,7 @@ export function LoginPage({
         setResetError(err.message);
       } else {
         setResetError(
-          err instanceof Error ? err.message : 'Failed to verify link and reset password.'
+          formatUserErrorMessage(err, 'Failed to verify link and reset password.')
         );
       }
     } finally {

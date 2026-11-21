@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, Send, AlertCircle, FileText, CheckCircle2 } from 'lucide-react';
 import { StudentProfile, GatePassRequest } from '../../types';
 import { passService } from '../../services/passService';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface CreateRequestModalProps {
   isOpen: boolean;
@@ -52,7 +53,7 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
       });
 
       if (!result.success || !result.request) {
-        setError(result.error || 'Failed to submit request.');
+        setError(formatUserErrorMessage(result.error, 'Failed to submit request.'));
         return;
       }
 
@@ -61,9 +62,10 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
       onClose();
     } catch (err: unknown) {
       setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not submit your gate pass request. Ensure your profile is complete.'
+        formatUserErrorMessage(
+          err,
+          'Could not submit your gate pass request. Ensure your profile is complete.'
+        )
       );
     } finally {
       setIsSubmitting(false);

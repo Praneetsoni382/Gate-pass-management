@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Bell,
   CheckCheck,
   ChevronRight,
@@ -17,6 +18,7 @@ import {
 } from '../../types';
 import { formatIST } from '../../utils/date';
 import { pushService } from '../../services/pushService';
+import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface NotificationBellInboxProps {
   notifications: AppNotification[];
@@ -48,6 +50,7 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [testPushMsg, setTestPushMsg] = useState<string | null>(null);
   const [sendingTest, setSendingTest] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
@@ -65,6 +68,7 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
 
   const loadSettingsData = async () => {
     setLoadingSettings(true);
+    setSettingsError(null);
     try {
       const [devList, userPrefs] = await Promise.all([
         pushService.getMyDevices(),
@@ -72,6 +76,10 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
       ]);
       setDevices(devList);
       setPrefs(userPrefs);
+    } catch (err: unknown) {
+      setSettingsError(
+        formatUserErrorMessage(err, 'Unable to load notification settings right now.')
+      );
     } finally {
       setLoadingSettings(false);
     }
@@ -87,13 +95,21 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
     key: 'pushEnabled' | 'inAppEnabled',
     nextVal: boolean
   ) => {
-    const updated = await pushService.updateMyPreferences({ [key]: nextVal });
-    if (updated) setPrefs(updated);
+    setSettingsError(null);
+    try {
+      const updated = await pushService.updateMyPreferences({ [key]: nextVal });
+      if (updated) setPrefs(updated);
+    } catch (err: unknown) {
+      setSettingsError(
+        formatUserErrorMessage(err, 'Unable to update notification preferences.')
+      );
+    }
   };
 
   const handleSendTest = async () => {
     setSendingTest(true);
     setTestPushMsg(null);
+    setSettingsError(null);
     try {
       const res = await pushService.sendSelfTestPush();
       if (res.ok && res.sentCount > 0) {
@@ -104,20 +120,31 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
             'No active browser token found yet. Click Enable Notifications first.'
         );
       }
+    } catch (err: unknown) {
+      setSettingsError(
+        formatUserErrorMessage(err, 'Could not send test notification right now.')
+      );
     } finally {
       setSendingTest(false);
     }
   };
 
   const handleRemoveDevice = async (deviceId: string) => {
-    const removed = await pushService.removeDevice(deviceId);
-    if (removed) {
-      setDevices((prev) =>
-        prev.map((d) =>
-          d.deviceId === deviceId
-            ? { ...d, isActive: false, deactivatedReason: 'USER_LOGOUT_OR_REMOVED' }
-            : d
-        )
+    setSettingsError(null);
+    try {
+      const removed = await pushService.removeDevice(deviceId);
+      if (removed) {
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.deviceId === deviceId
+              ? { ...d, isActive: false, deactivatedReason: 'USER_LOGOUT_OR_REMOVED' }
+              : d
+          )
+        );
+      }
+    } catch (err: unknown) {
+      setSettingsError(
+        formatUserErrorMessage(err, 'Unable to deactivate this browser device.')
       );
     }
   };
@@ -265,7 +292,7 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
                     <button
                       type="button"
                       disabled={pushBusy}
-                      onClick={() => void onRequestEnablePush()}
+                      onClick={() => void onRequestEnablePush().catch(() => {})}
                       className="px-3 py-1.5 rounded-lg bg-[#1768eb] hover:bg-[#0b235a] text-white font-bold shrink-0 disabled:opacity-50"
                     >
                       {pushBusy ? 'Enabling…' : 'Enable'}
@@ -288,6 +315,13 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
                   Back to Inbox
                 </button>
               </div>
+
+              {settingsError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-[11px] font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />
+                  <span>{settingsError}</span>
+                </div>
+              )}
 
               {/* Permission status */}
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
@@ -312,9 +346,19 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
                   <button
                     type="button"
                     disabled={pushBusy}
-                    onClick={() =>
-                      void onRequestEnablePush().then(() => loadSettingsData())
-                    }
+                    onClick={() => {
+                      setSettingsError(null);
+                      void onRequestEnablePush()
+                        .then(() => loadSettingsData())
+                        .catch((err: unknown) => {
+                          setSettingsError(
+                            formatUserErrorMessage(
+                              err,
+                              'Unable to enable browser notifications right now.'
+                            )
+                          );
+                        });
+                    }}
                     className="w-full py-2 px-3 rounded-xl bg-[#0b235a] hover:bg-[#1768eb] text-white font-bold transition-colors disabled:opacity-50"
                   >
                     {pushBusy ? 'Enabling Notifications…' : 'Enable Browser Notifications'}

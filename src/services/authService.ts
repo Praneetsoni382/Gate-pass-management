@@ -62,6 +62,7 @@ import {
 } from '../utils/idGenerator';
 import { ImportedStudentRow, ImportedTGRow } from './excelService';
 import { normalizeBatchMatch } from '../utils/vaultHelpers';
+import { formatUserErrorMessage } from '../utils/errorMessage';
 
 export const FIXED_HOD_EMAIL = 'praneetsoni20480@gmail.com';
 
@@ -202,8 +203,10 @@ export const authService = {
         const res = await this.resolveAuthenticatedUser(fbUser);
         callback(res);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Authentication resolution failed.';
-        callback({ user: null, error: msg });
+        callback({
+          user: null,
+          error: formatUserErrorMessage(err, 'Authentication resolution failed. Please try signing in again.'),
+        });
       }
     });
   },
@@ -270,7 +273,8 @@ export const authService = {
         });
       }
 
-      const displayName = fbUser.displayName || 'Dr. Vivek Sharma (HOD)';
+      const displayName =
+        (fbUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
       batch.set(userRef, {
         uid: fbUser.uid,
         loginId: email,
@@ -383,8 +387,10 @@ export const authService = {
           error: 'Too many failed attempts. Please wait a few minutes and try again.',
         };
       }
-      const msg = err instanceof Error ? err.message : 'Sign-in failed.';
-      return { user: null, error: msg };
+      return {
+        user: null,
+        error: formatUserErrorMessage(err, 'Sign-in failed. Please try again.'),
+      };
     }
   },
 
@@ -409,8 +415,10 @@ export const authService = {
             'The registered HOD account could not be located for password reset. Contact your system administrator.',
         };
       }
-      const msg = err instanceof Error ? err.message : 'Failed to send password reset email.';
-      return { sent: false, error: msg };
+      return {
+        sent: false,
+        error: formatUserErrorMessage(err, 'Failed to send password reset email.'),
+      };
     }
   },
 
@@ -422,8 +430,10 @@ export const authService = {
       await sendEmailVerification(auth.currentUser);
       return { sent: true };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Could not send verification email.';
-      return { sent: false, error: msg };
+      return {
+        sent: false,
+        error: formatUserErrorMessage(err, 'Could not send verification email.'),
+      };
     }
   },
 
@@ -434,8 +444,8 @@ export const authService = {
   },
 
   async logout(): Promise<void> {
-    await pushService.unregisterCurrentDeviceOnLogout();
-    await signOut(auth);
+    await pushService.unregisterCurrentDeviceOnLogout().catch(() => {});
+    await signOut(auth).catch(() => {});
   },
 
   async changePassword(
@@ -444,7 +454,7 @@ export const authService = {
     currentPassword?: string
   ): Promise<void> {
     if (!auth.currentUser || auth.currentUser.uid !== uid) {
-      throw new Error('Authentication session mismatch.');
+      throw new Error('Authentication session mismatch. Please sign in again.');
     }
 
     try {
@@ -455,28 +465,50 @@ export const authService = {
         if (!currentPassword || !auth.currentUser.email) {
           throw new Error('REAUTH_REQUIRED');
         }
-        const credential = EmailAuthProvider.credential(
-          auth.currentUser.email,
-          currentPassword
-        );
-        await reauthenticateWithCredential(auth.currentUser, credential);
-        await updatePassword(auth.currentUser, newPassword);
+        try {
+          const credential = EmailAuthProvider.credential(
+            auth.currentUser.email,
+            currentPassword
+          );
+          await reauthenticateWithCredential(auth.currentUser, credential);
+          await updatePassword(auth.currentUser, newPassword);
+        } catch (reauthErr: unknown) {
+          const reauthCode = (reauthErr as { code?: string })?.code || '';
+          if (
+            reauthCode === 'auth/wrong-password' ||
+            reauthCode === 'auth/invalid-credential'
+          ) {
+            throw new Error(
+              'The current/temporary password you entered is incorrect. Please check and try again.'
+            );
+          }
+          throw new Error(
+            formatUserErrorMessage(reauthErr, 'Failed to verify session and update password.')
+          );
+        }
       } else {
-        throw err;
+        throw new Error(
+          formatUserErrorMessage(err, 'Failed to update institutional password.')
+        );
       }
     }
 
     const userSnap = await getDoc(doc(db, USERS_COL, uid));
     const userData = userSnap.data();
     const batch = writeBatch(db);
-    batch.update(doc(db, USERS_COL, uid), {
-      mustChangePassword: false,
-      updatedAt: serverTimestamp(),
-    });
+    if (userSnap.exists() && userData?.mustChangePassword !== false) {
+      batch.update(doc(db, USERS_COL, uid), {
+        mustChangePassword: false,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const actorName =
+      String(userData?.displayName || auth.currentUser.displayName || '').trim().slice(0, 100) ||
+      'User';
     const audit = buildAuditEventDoc({
       actorUid: uid,
       actorRole: (userData?.role as UserAccount['role']) || 'STUDENT',
-      actorName: (userData?.displayName as string) || 'User',
+      actorName,
       action: 'PASSWORD_CHANGED',
     });
     batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
@@ -808,7 +840,7 @@ export const authService = {
     profile: StudentProfile & { recoveryEmail: string }
   ): Promise<void> {
     const cleanRecoveryEmail = profile.recoveryEmail.trim().toLowerCase();
-    const cleanName = profile.fullName.trim().slice(0, 100);
+    const cleanName = profile.fullName.trim().slice(0, 100) || 'Student';
     const profileRef = doc(db, STUDENT_PROFILES_COL, profile.uid);
     const userRef = doc(db, USERS_COL, profile.uid);
 
@@ -820,9 +852,9 @@ export const authService = {
       contactNumber: profile.contactNumber.trim(),
       branch: profile.branch.trim().slice(0, 100),
       batchId: profile.batchId,
-      batchName: profile.batchName.trim().slice(0, 60),
+      batchName: profile.batchName.slice(0, 60),
       assignedTgUid: profile.assignedTgUid,
-      assignedTgName: profile.assignedTgName.trim().slice(0, 100),
+      assignedTgName: profile.assignedTgName.slice(0, 100),
       parentContact: profile.parentContact.trim(),
       photoUrl: profile.photoUrl,
       photoPath: profile.photoPath || '',
@@ -1355,6 +1387,7 @@ export const authService = {
             recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
             profileCompletedAt: timestampToMillis(d.profileCompletedAt),
             createdAt: timestampToMillis(d.createdAt),
+            updatedAt: timestampToMillis(d.updatedAt),
           };
         });
         callback(list);
@@ -2063,7 +2096,8 @@ export const authService = {
       }
     }
 
-    const hodName = auth.currentUser.displayName || 'Dr. Vivek Sharma (HOD)';
+    const hodName =
+      (auth.currentUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
     const allRefs = Array.from(refsToDelete.values());
 
     let batch = writeBatch(db);
@@ -2342,7 +2376,8 @@ export const authService = {
       handleFirestoreError(error, OperationType.LIST, `gatePassRequests/batch/${cleanBatchId}`);
     }
 
-    const hodName = auth.currentUser.displayName || 'Dr. Vivek Sharma (HOD)';
+    const hodName =
+      (auth.currentUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
     const allDeleteRefs = Array.from(refsToDelete.values());
 
     const finalUidList = Array.from(verifiedStudentUids);
