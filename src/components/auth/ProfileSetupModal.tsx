@@ -79,6 +79,9 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
 
   const autoVerifiedUrlRef = useRef<string | null>(null);
   const draftHydratedUidRef = useRef<string | null>(null);
+  const inviteBatchIdRef = useRef<string | null>(null);
+  const recoveryEmailRef = useRef(recoveryEmail);
+  recoveryEmailRef.current = recoveryEmail;
 
   const branchOptions = Array.from(
     new Set([
@@ -138,11 +141,15 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         setBranch(
           existingProfile?.branch || invite?.branch || 'Artificial Intelligence & Data Science'
         );
+        inviteBatchIdRef.current = invite?.batchId || null;
         const preferredBatchId =
           existingProfile?.batchId ||
           (invite?.batchId && batches.some((b) => b.id === invite.batchId)
             ? invite.batchId
             : batches[0]?.id || '');
+        if (invite?.batchId && batches.some((b) => b.id === invite.batchId)) {
+          inviteBatchIdRef.current = null;
+        }
         setBatchId(preferredBatchId);
         setAssignedTgUid(existingProfile?.assignedTgUid || tgs[0]?.uid || '');
         setParentContact(existingProfile?.parentContact || '');
@@ -172,10 +179,16 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     initialVerificationEmail,
   ]);
 
-  // Fill async batch/TG selection only if user hasn't picked one yet
+  // Fill async batch/TG selection only if user hasn't picked one yet (or invite batch just loaded)
   useEffect(() => {
     if (!isOpen) return;
-    if (!batchId && batches.length > 0) {
+    if (
+      inviteBatchIdRef.current &&
+      batches.some((b) => b.id === inviteBatchIdRef.current)
+    ) {
+      setBatchId(inviteBatchIdRef.current);
+      inviteBatchIdRef.current = null;
+    } else if (!batchId && batches.length > 0) {
       const firstActive = batches.find((b) => b.status === 'ACTIVE') || batches[0];
       if (firstActive) setBatchId(firstActive.id);
     }
@@ -220,7 +233,9 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     if (!isOpen || !initialVerificationUrl) return;
     if (autoVerifiedUrlRef.current === initialVerificationUrl) return;
 
-    const cleanEmail = (initialVerificationEmail || recoveryEmail || '').trim().toLowerCase();
+    const cleanEmail = (initialVerificationEmail || recoveryEmailRef.current || '')
+      .trim()
+      .toLowerCase();
     if (cleanEmail) {
       setRecoveryEmail(cleanEmail);
     }
@@ -257,7 +272,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       .finally(() => {
         setVerifyingLink(false);
       });
-  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid, recoveryEmail]);
+  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid]);
 
   if (!isOpen || currentUser.profileCompleted) return null;
 

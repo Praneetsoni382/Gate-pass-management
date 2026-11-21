@@ -37,8 +37,13 @@ import {
   FIREBASE_AUTH_DOMAIN,
   OperationType,
   handleFirestoreError,
+  logFirestoreError,
   timestampToMillis,
 } from '../firebase';
+import {
+  saveProvisioningJob,
+  ProvisioningBufferJob,
+} from '../utils/provisioningBufferStorage';
 import {
   UserAccount,
   AccountInvite,
@@ -132,6 +137,16 @@ export interface FailedProvisionRecord {
   fullName: string;
   loginId: string;
   error: string;
+}
+
+export interface ProvisionProgress {
+  processed: number;
+  total: number;
+  succeeded: number;
+  failed: number;
+  mode: 'SERVER_ADMIN' | 'CLIENT_PACED';
+  currentChunk: number;
+  totalChunks: number;
 }
 
 function mapUserDoc(data: Record<string, unknown>, uid: string): UserAccount {
@@ -506,7 +521,7 @@ export const authService = {
         });
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `${STUDENT_PROFILES_COL}/${uid}`);
+        logFirestoreError(error, OperationType.GET, `${STUDENT_PROFILES_COL}/${uid}`);
       }
     );
   },
@@ -539,7 +554,7 @@ export const authService = {
         });
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `${TG_PROFILES_COL}/${uid}`);
+        logFirestoreError(error, OperationType.GET, `${TG_PROFILES_COL}/${uid}`);
       }
     );
   },
@@ -573,9 +588,13 @@ export const authService = {
           body: JSON.stringify({
             recoveryEmail: cleanEmail,
             uid: targetUid,
-            displayName: auth.currentUser?.displayName || '',
-            loginId: auth.currentUser?.email || '',
-            origin: currentOrigin,
+            ...(auth.currentUser?.displayName?.trim()
+              ? { displayName: auth.currentUser.displayName.trim() }
+              : {}),
+            ...(auth.currentUser?.email?.trim()
+              ? { loginId: auth.currentUser.email.trim() }
+              : {}),
+            ...(currentOrigin ? { origin: currentOrigin } : {}),
           }),
         });
         const data = await resp.json().catch(() => ({}));
@@ -722,7 +741,9 @@ export const authService = {
         body: JSON.stringify({
           token: brevoParsed.token,
           recoveryEmail: cleanEmail,
-          uid: expectedUid || brevoParsed.uid || auth.currentUser?.uid || '',
+          ...(expectedUid || brevoParsed.uid || auth.currentUser?.uid
+            ? { uid: expectedUid || brevoParsed.uid || auth.currentUser?.uid }
+            : {}),
         }),
       });
       const data = await resp.json().catch(() => ({}));
@@ -1140,7 +1161,7 @@ export const authService = {
   subscribeTGDirectory(
     callback: (tgs: TGProfile[]) => void
   ): Unsubscribe {
-    const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(300));
+    const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(2000));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -1159,7 +1180,7 @@ export const authService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, TG_DIR_COL);
+        logFirestoreError(error, OperationType.LIST, TG_DIR_COL);
       }
     );
   },
@@ -1170,7 +1191,7 @@ export const authService = {
     const q = query(
       collection(db, USERS_COL),
       where('role', 'in', ['HOD', 'TG', 'STUDENT']),
-      limit(1500)
+      limit(5000)
     );
     return onSnapshot(
       q,
@@ -1179,7 +1200,7 @@ export const authService = {
         callback(users);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, USERS_COL);
+        logFirestoreError(error, OperationType.LIST, USERS_COL);
       }
     );
   },
@@ -1188,7 +1209,7 @@ export const authService = {
     callback: (invites: AccountInvite[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      query(collection(db, INVITES_COL), limit(1500)),
+      query(collection(db, INVITES_COL), limit(5000)),
       (snapshot) => {
         const list: AccountInvite[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1212,7 +1233,7 @@ export const authService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, INVITES_COL);
+        logFirestoreError(error, OperationType.LIST, INVITES_COL);
       }
     );
   },
@@ -1221,7 +1242,7 @@ export const authService = {
     callback: (profiles: StudentProfile[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      query(collection(db, STUDENT_PROFILES_COL), limit(1500)),
+      query(collection(db, STUDENT_PROFILES_COL), limit(5000)),
       (snapshot) => {
         const list: StudentProfile[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1248,7 +1269,7 @@ export const authService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
+        logFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
       }
     );
   },
@@ -1257,7 +1278,7 @@ export const authService = {
     callback: (profiles: TGProfile[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      query(collection(db, TG_PROFILES_COL), limit(300)),
+      query(collection(db, TG_PROFILES_COL), limit(2000)),
       (snapshot) => {
         const list: TGProfile[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1279,7 +1300,7 @@ export const authService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, TG_PROFILES_COL);
+        logFirestoreError(error, OperationType.LIST, TG_PROFILES_COL);
       }
     );
   },
@@ -1310,7 +1331,7 @@ export const authService = {
     const q = query(
       collection(db, STUDENT_PROFILES_COL),
       where('assignedTgUid', '==', tgUid),
-      limit(500)
+      limit(2000)
     );
     return onSnapshot(
       q,
@@ -1339,7 +1360,7 @@ export const authService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
+        logFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
       }
     );
   },
@@ -1392,32 +1413,248 @@ export const authService = {
     studentRows?: ImportedStudentRow[];
     tgRows?: ImportedTGRow[];
     selectedBatch?: AcademicBatch;
+    onProgress?: (progress: ProvisionProgress) => void;
+    resumeJob?: ProvisioningBufferJob;
+    useIndexedDbBuffer?: boolean;
   }): Promise<{
     credentials: ProvisionedCredentialRecord[];
     failed: FailedProvisionRecord[];
     authDisabledError?: string;
+    partialRateLimitError?: string;
   }> {
     if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
       throw new Error('Only the authorized HOD account may provision student or TG accounts.');
     }
 
-    const credentials: ProvisionedCredentialRecord[] = [];
-    const failed: FailedProvisionRecord[] = [];
-    const secondaryAuth = getProvisioningAuth();
-    let batch = writeBatch(db);
-    let opCount = 0;
+    const CHUNK_SIZE = 35;
+    const shouldPersistBuffer = params.useIndexedDbBuffer !== false;
 
-    const flushBatchIfNeeded = async (force = false) => {
-      if ((opCount >= 380 || (force && opCount > 0))) {
-        try {
-          await batch.commit();
-        } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, USERS_COL);
-        }
-        batch = writeBatch(db);
-        opCount = 0;
-      }
+    const initialStudentRows = params.resumeJob
+      ? params.resumeJob.remainingStudentRows
+      : (params.studentRows || []).filter((r) => r.isValid);
+    const initialTgRows = params.resumeJob
+      ? params.resumeJob.remainingTgRows
+      : (params.tgRows || []).filter((r) => r.isValid);
+
+    const credentials: ProvisionedCredentialRecord[] = params.resumeJob
+      ? [...params.resumeJob.credentials]
+      : [];
+    const failed: FailedProvisionRecord[] = params.resumeJob
+      ? [...params.resumeJob.failed]
+      : [];
+
+    const totalRemaining =
+      params.role === 'STUDENT' ? initialStudentRows.length : initialTgRows.length;
+    const totalValidRows = params.resumeJob
+      ? params.resumeJob.totalValidRows
+      : totalRemaining;
+    const jobCreatedAt = params.resumeJob ? params.resumeJob.createdAt : Date.now();
+    const totalChunks = Math.max(1, Math.ceil(totalRemaining / CHUNK_SIZE));
+
+    const persistCheckpoint = async (
+      remStudents: ImportedStudentRow[],
+      remTgs: ImportedTGRow[],
+      status: ProvisioningBufferJob['status'],
+      lastError?: string
+    ) => {
+      if (!shouldPersistBuffer) return;
+      await saveProvisioningJob({
+        key: `prov_${params.hodUid}_${params.role}`,
+        hodUid: params.hodUid,
+        role: params.role,
+        batchId: params.selectedBatch?.id || params.resumeJob?.batchId,
+        batchName: params.selectedBatch?.name || params.resumeJob?.batchName,
+        totalValidRows,
+        processedCount: credentials.length + failed.length,
+        remainingStudentRows: remStudents,
+        remainingTgRows: remTgs,
+        credentials,
+        failed,
+        status,
+        exported: false,
+        lastError,
+        createdAt: jobCreatedAt,
+        updatedAt: Date.now(),
+      });
     };
+
+    if (totalRemaining === 0) {
+      await persistCheckpoint([], [], 'COMPLETED');
+      return { credentials, failed };
+    }
+
+    // ── Phase 1: Chunked Server Admin SDK Provisioning ─────────────────────
+    let remainingStudents = [...initialStudentRows];
+    let remainingTgs = [...initialTgRows];
+    let fallbackToClient = false;
+
+    const postChunkWithRetry = async (
+      payload: Record<string, unknown>
+    ): Promise<{
+      ok: boolean;
+      adminSdkConfigured?: boolean;
+      credentials?: ProvisionedCredentialRecord[];
+      failed?: FailedProvisionRecord[];
+      error?: string;
+    }> => {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const idToken = await auth.currentUser!.getIdToken();
+          const resp = await fetch('/api/recovery/provision-roster-chunk', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify(payload),
+          });
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            adminSdkConfigured?: boolean;
+            credentials?: ProvisionedCredentialRecord[];
+            failed?: FailedProvisionRecord[];
+            error?: string;
+          };
+
+          if (resp.status >= 500 && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            continue;
+          }
+
+          if (!resp.ok) {
+            if (resp.status === 404 || resp.status === 503) {
+              return { ok: false, adminSdkConfigured: false, error: data.error };
+            }
+            throw new Error(String(data.error || 'Server roster chunk provisioning failed.'));
+          }
+
+          return {
+            ok: Boolean(data.ok),
+            adminSdkConfigured: data.adminSdkConfigured,
+            credentials: data.credentials,
+            failed: data.failed,
+            error: data.error,
+          };
+        } catch (err) {
+          lastErr = err;
+          if (err instanceof Error && !err.message.includes('Failed to fetch') && !err.message.includes('NetworkError')) {
+            throw err;
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            continue;
+          }
+        }
+      }
+      if (lastErr instanceof Error && lastErr.message.includes('Failed to fetch')) {
+        return { ok: false, adminSdkConfigured: false };
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('Network error during roster chunk upload.');
+    };
+
+    try {
+      let chunkIdx = 0;
+      while (
+        (params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length) > 0
+      ) {
+        chunkIdx += 1;
+        const activeSlice =
+          params.role === 'STUDENT'
+            ? remainingStudents.slice(0, CHUNK_SIZE)
+            : remainingTgs.slice(0, CHUNK_SIZE);
+        const isLastSlice =
+          params.role === 'STUDENT'
+            ? remainingStudents.length <= CHUNK_SIZE
+            : remainingTgs.length <= CHUNK_SIZE;
+
+        params.onProgress?.({
+          processed: credentials.length + failed.length,
+          total: totalValidRows,
+          succeeded: credentials.length,
+          failed: failed.length,
+          mode: 'SERVER_ADMIN',
+          currentChunk: chunkIdx,
+          totalChunks,
+        });
+
+        const serverRes = await postChunkWithRetry({
+          role: params.role,
+          ...(params.hodName?.trim() ? { hodName: params.hodName.trim() } : {}),
+          ...(params.selectedBatch
+            ? { batch: { id: params.selectedBatch.id, name: params.selectedBatch.name } }
+            : {}),
+          rows: activeSlice.map((r) =>
+            params.role === 'STUDENT'
+              ? {
+                  rowNumber: r.rowNumber,
+                  fullName: r.fullName,
+                  branch: (r as ImportedStudentRow).branch,
+                  batchName:
+                    params.selectedBatch?.name || (r as ImportedStudentRow).batchName,
+                  loginId: r.loginId,
+                  temporaryPassword: r.temporaryPassword,
+                }
+              : {
+                  rowNumber: r.rowNumber,
+                  fullName: r.fullName,
+                  loginId: r.loginId,
+                  temporaryPassword: r.temporaryPassword,
+                }
+          ),
+          isFinalChunk: isLastSlice,
+          cumulativeSucceeded: credentials.length,
+          cumulativeFailed: failed.length,
+        });
+
+        if (serverRes.adminSdkConfigured === false) {
+          fallbackToClient = true;
+          break;
+        }
+
+        if (Array.isArray(serverRes.credentials)) {
+          credentials.push(...serverRes.credentials);
+        }
+        if (Array.isArray(serverRes.failed)) {
+          failed.push(...serverRes.failed);
+        }
+
+        if (params.role === 'STUDENT') {
+          remainingStudents = remainingStudents.slice(activeSlice.length);
+        } else {
+          remainingTgs = remainingTgs.slice(activeSlice.length);
+        }
+
+        const doneNow =
+          (params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length) === 0;
+        await persistCheckpoint(
+          remainingStudents,
+          remainingTgs,
+          doneNow ? 'COMPLETED' : 'IN_PROGRESS'
+        );
+
+        params.onProgress?.({
+          processed: credentials.length + failed.length,
+          total: totalValidRows,
+          succeeded: credentials.length,
+          failed: failed.length,
+          mode: 'SERVER_ADMIN',
+          currentChunk: chunkIdx,
+          totalChunks,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Server chunk provisioning failed.';
+      await persistCheckpoint(remainingStudents, remainingTgs, 'PARTIAL', msg);
+      throw err;
+    }
+
+    if (!fallbackToClient) {
+      return { credentials, failed };
+    }
+
+    // ── Phase 2: Paced Client-Side Fallback with IndexedDB Checkpoints ─────
+    const secondaryAuth = getProvisioningAuth();
 
     const createAuthWithCollisionRetry = async (
       initialLoginId: string,
@@ -1451,175 +1688,172 @@ export const authService = {
       throw new Error('Failed to allocate unique institutional login ID.');
     };
 
-    if (params.role === 'STUDENT' && params.studentRows) {
-      for (const r of params.studentRows.filter((row) => row.isValid)) {
+    const clientTotalChunks = Math.max(
+      1,
+      Math.ceil(
+        (params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length) /
+          CHUNK_SIZE
+      )
+    );
+    let clientChunkIdx = 0;
+
+    while ((params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length) > 0) {
+      clientChunkIdx += 1;
+      const chunkSlice =
+        params.role === 'STUDENT'
+          ? remainingStudents.slice(0, CHUNK_SIZE)
+          : remainingTgs.slice(0, CHUNK_SIZE);
+
+      let batch = writeBatch(db);
+      let opCount = 0;
+      let chunkRateLimited = false;
+      let processedInSlice = 0;
+
+      for (const r of chunkSlice) {
         try {
           const { uid, finalLoginId } = await createAuthWithCollisionRetry(
             r.loginId,
             r.fullName,
             r.temporaryPassword,
-            'STUDENT'
+            params.role
           );
 
           const inviteId = makeSafeDocId('inv', finalLoginId);
-          batch.set(doc(db, INVITES_COL, inviteId), {
-            id: inviteId,
-            loginId: finalLoginId,
-            displayName: r.fullName.slice(0, 100),
-            role: 'STUDENT',
-            branch: r.branch.slice(0, 100),
-            batchId: params.selectedBatch?.id || 'batch_2025_29',
-            batchName: params.selectedBatch?.name || r.batchName,
-            status: 'CLAIMED',
-            claimedByUid: uid,
-            createdBy: params.hodUid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
 
-          batch.set(doc(db, USERS_COL, uid), {
-            uid,
-            loginId: finalLoginId,
-            role: 'STUDENT',
-            displayName: r.fullName.slice(0, 100),
-            accountStatus: 'ACTIVE',
-            profileCompleted: false,
-            mustChangePassword: true,
-            recoveryEmail: '',
-            recoveryEmailVerified: false,
-            inviteId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          opCount += 2;
-          await flushBatchIfNeeded();
-
-          credentials.push({
-            fullName: r.fullName,
-            loginId: finalLoginId,
-            temporaryPassword: r.temporaryPassword,
-            role: 'Student',
-            branch: r.branch,
-            batchName: params.selectedBatch?.name || r.batchName,
-            branchOrScope: `${r.branch} (${params.selectedBatch?.name || r.batchName})`,
-          });
-        } catch (err: unknown) {
-          const code = (err as { code?: string })?.code || '';
-          if (
-            code === 'auth/operation-not-allowed' ||
-            code === 'auth/configuration-not-found'
-          ) {
-            return {
-              credentials,
-              failed,
-              authDisabledError:
-                'Account provisioning is currently unavailable. Please contact your system administrator.',
-            };
-          }
-          const errMessage =
-            err instanceof Error ? err.message : 'Institutional account provisioning failed.';
-          failed.push({
-            rowNumber: r.rowNumber,
-            fullName: r.fullName,
-            loginId: r.loginId,
-            error: errMessage,
-          });
-          const failAudit = buildAuditEventDoc({
-            actorUid: params.hodUid,
-            actorRole: 'HOD',
-            actorName: params.hodName,
-            action: 'PROVISIONING_FAILED',
-            metadata: {
+          if (params.role === 'STUDENT') {
+            const sr = r as ImportedStudentRow;
+            batch.set(doc(db, INVITES_COL, inviteId), {
+              id: inviteId,
+              loginId: finalLoginId,
+              displayName: sr.fullName.slice(0, 100),
               role: 'STUDENT',
-              rowNumber: r.rowNumber,
-              loginId: r.loginId,
-              reason: errMessage.slice(0, 160),
-            },
+              branch: sr.branch.slice(0, 100),
+              batchId: params.selectedBatch?.id || 'batch_2025_29',
+              batchName: params.selectedBatch?.name || sr.batchName,
+              status: 'CLAIMED',
+              claimedByUid: uid,
+              createdBy: params.hodUid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            batch.set(doc(db, USERS_COL, uid), {
+              uid,
+              loginId: finalLoginId,
+              role: 'STUDENT',
+              displayName: sr.fullName.slice(0, 100),
+              accountStatus: 'ACTIVE',
+              profileCompleted: false,
+              mustChangePassword: true,
+              recoveryEmail: '',
+              recoveryEmailVerified: false,
+              inviteId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            opCount += 2;
+            credentials.push({
+              fullName: sr.fullName,
+              loginId: finalLoginId,
+              temporaryPassword: sr.temporaryPassword,
+              role: 'Student',
+              branch: sr.branch,
+              batchName: params.selectedBatch?.name || sr.batchName,
+              branchOrScope: `${sr.branch} (${params.selectedBatch?.name || sr.batchName})`,
+            });
+          } else {
+            const assignedBatchIds = [params.selectedBatch?.id || 'batch_2025_29'];
+            batch.set(doc(db, INVITES_COL, inviteId), {
+              id: inviteId,
+              loginId: finalLoginId,
+              displayName: r.fullName.slice(0, 100),
+              role: 'TG',
+              assignedBatchIds,
+              status: 'CLAIMED',
+              claimedByUid: uid,
+              createdBy: params.hodUid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            batch.set(doc(db, USERS_COL, uid), {
+              uid,
+              loginId: finalLoginId,
+              role: 'TG',
+              displayName: r.fullName.slice(0, 100),
+              accountStatus: 'ACTIVE',
+              profileCompleted: false,
+              mustChangePassword: true,
+              recoveryEmail: '',
+              recoveryEmailVerified: false,
+              inviteId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            batch.set(doc(db, TG_DIR_COL, uid), {
+              uid,
+              fullName: r.fullName.slice(0, 100),
+              department: 'First Year Engineering',
+              assignedBatchIds,
+              active: true,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            batch.set(doc(db, TG_PROFILES_COL, uid), {
+              uid,
+              loginId: finalLoginId,
+              fullName: r.fullName.slice(0, 100),
+              assignedBatchIds,
+              recoveryEmail: '',
+              recoveryEmailVerified: false,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            opCount += 4;
+            credentials.push({
+              fullName: r.fullName,
+              loginId: finalLoginId,
+              temporaryPassword: r.temporaryPassword,
+              role: 'Teacher Guardian',
+              branchOrScope: params.selectedBatch?.name || 'First Year Engineering',
+            });
+          }
+
+          processedInSlice += 1;
+          params.onProgress?.({
+            processed: credentials.length + failed.length,
+            total: totalValidRows,
+            succeeded: credentials.length,
+            failed: failed.length,
+            mode: 'CLIENT_PACED',
+            currentChunk: clientChunkIdx,
+            totalChunks: clientTotalChunks,
           });
-          batch.set(doc(db, AUDIT_COL, failAudit.id), failAudit.payload);
-          opCount += 1;
-          await flushBatchIfNeeded();
-        }
-      }
-    } else if (params.role === 'TG' && params.tgRows) {
-      for (const r of params.tgRows.filter((row) => row.isValid)) {
-        try {
-          const { uid, finalLoginId } = await createAuthWithCollisionRetry(
-            r.loginId,
-            r.fullName,
-            r.temporaryPassword,
-            'TG'
-          );
-
-          const inviteId = makeSafeDocId('inv', finalLoginId);
-          const assignedBatchIds = [params.selectedBatch?.id || 'batch_2025_29'];
-
-          batch.set(doc(db, INVITES_COL, inviteId), {
-            id: inviteId,
-            loginId: finalLoginId,
-            displayName: r.fullName.slice(0, 100),
-            role: 'TG',
-            assignedBatchIds,
-            status: 'CLAIMED',
-            claimedByUid: uid,
-            createdBy: params.hodUid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          batch.set(doc(db, USERS_COL, uid), {
-            uid,
-            loginId: finalLoginId,
-            role: 'TG',
-            displayName: r.fullName.slice(0, 100),
-            accountStatus: 'ACTIVE',
-            profileCompleted: false,
-            mustChangePassword: true,
-            recoveryEmail: '',
-            recoveryEmailVerified: false,
-            inviteId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          batch.set(doc(db, TG_DIR_COL, uid), {
-            uid,
-            fullName: r.fullName.slice(0, 100),
-            department: 'First Year Engineering',
-            assignedBatchIds,
-            active: true,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          batch.set(doc(db, TG_PROFILES_COL, uid), {
-            uid,
-            loginId: finalLoginId,
-            fullName: r.fullName.slice(0, 100),
-            assignedBatchIds,
-            recoveryEmail: '',
-            recoveryEmailVerified: false,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          opCount += 4;
-          await flushBatchIfNeeded();
-
-          credentials.push({
-            fullName: r.fullName,
-            loginId: finalLoginId,
-            temporaryPassword: r.temporaryPassword,
-            role: 'Teacher Guardian',
-            branchOrScope: params.selectedBatch?.name || 'First Year Engineering',
-          });
+          await new Promise((res) => setTimeout(res, 150));
         } catch (err: unknown) {
           const code = (err as { code?: string })?.code || '';
           if (
             code === 'auth/operation-not-allowed' ||
             code === 'auth/configuration-not-found'
           ) {
+            if (opCount > 0) {
+              await batch.commit().catch(() => {});
+            }
+            if (params.role === 'STUDENT') {
+              remainingStudents = remainingStudents.slice(processedInSlice);
+            } else {
+              remainingTgs = remainingTgs.slice(processedInSlice);
+            }
+            await persistCheckpoint(
+              remainingStudents,
+              remainingTgs,
+              'PARTIAL',
+              'Account provisioning is disabled in Firebase Auth.'
+            );
             return {
               credentials,
               failed,
@@ -1627,6 +1861,13 @@ export const authService = {
                 'Account provisioning is currently unavailable. Please contact your system administrator.',
             };
           }
+
+          if (code === 'auth/too-many-requests') {
+            chunkRateLimited = true;
+            break;
+          }
+
+          processedInSlice += 1;
           const errMessage =
             err instanceof Error ? err.message : 'Institutional account provisioning failed.';
           failed.push({
@@ -1641,7 +1882,7 @@ export const authService = {
             actorName: params.hodName,
             action: 'PROVISIONING_FAILED',
             metadata: {
-              role: 'TG',
+              role: params.role,
               rowNumber: r.rowNumber,
               loginId: r.loginId,
               reason: errMessage.slice(0, 160),
@@ -1649,29 +1890,63 @@ export const authService = {
           });
           batch.set(doc(db, AUDIT_COL, failAudit.id), failAudit.payload);
           opCount += 1;
-          await flushBatchIfNeeded();
         }
       }
+
+      if (params.role === 'STUDENT') {
+        remainingStudents = remainingStudents.slice(processedInSlice);
+      } else {
+        remainingTgs = remainingTgs.slice(processedInSlice);
+      }
+
+      const isAllDone =
+        (params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length) === 0 &&
+        !chunkRateLimited;
+
+      if (isAllDone && credentials.length > 0) {
+        const audit = buildAuditEventDoc({
+          actorUid: params.hodUid,
+          actorRole: 'HOD',
+          actorName: params.hodName,
+          action: 'CREDENTIALS_EXPORTED',
+          metadata: {
+            role: params.role,
+            batchName: params.selectedBatch?.name || 'All',
+            succeeded: credentials.length,
+            failed: failed.length,
+          },
+        });
+        batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+        opCount += 1;
+      }
+
+      if (opCount > 0) {
+        try {
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, USERS_COL);
+        }
+      }
+
+      if (chunkRateLimited) {
+        const remCount =
+          params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length;
+        const rateLimitMsg = `Client sign-up rate limit reached after creating ${credentials.length} account(s). ${remCount} row(s) are safely saved in your browser recovery buffer — download your credentials or resume remaining accounts in a few minutes (or configure server batch provisioning credentials to bypass rate limits).`;
+        await persistCheckpoint(remainingStudents, remainingTgs, 'PARTIAL', rateLimitMsg);
+        return {
+          credentials,
+          failed,
+          partialRateLimitError: rateLimitMsg,
+        };
+      }
+
+      await persistCheckpoint(
+        remainingStudents,
+        remainingTgs,
+        isAllDone ? 'COMPLETED' : 'IN_PROGRESS'
+      );
     }
 
-    if (credentials.length > 0) {
-      const audit = buildAuditEventDoc({
-        actorUid: params.hodUid,
-        actorRole: 'HOD',
-        actorName: params.hodName,
-        action: 'CREDENTIALS_EXPORTED',
-        metadata: {
-          role: params.role,
-          batchName: params.selectedBatch?.name || 'All',
-          succeeded: credentials.length,
-          failed: failed.length,
-        },
-      });
-      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-      opCount += 1;
-    }
-
-    await flushBatchIfNeeded(true);
     return { credentials, failed };
   },
 
@@ -2078,12 +2353,12 @@ export const authService = {
     const invokeServerBatchPurge = async (serverFullPurge: boolean) => {
       const idToken = await auth.currentUser!.getIdToken();
       const uidChunks: string[][] = [];
-      for (let i = 0; i < finalUidList.length; i += 400) {
-        uidChunks.push(finalUidList.slice(i, i + 400));
+      for (let i = 0; i < finalUidList.length; i += 250) {
+        uidChunks.push(finalUidList.slice(i, i + 250));
       }
       const loginChunks: string[][] = [];
-      for (let i = 0; i < finalLoginList.length; i += 400) {
-        loginChunks.push(finalLoginList.slice(i, i + 400));
+      for (let i = 0; i < finalLoginList.length; i += 250) {
+        loginChunks.push(finalLoginList.slice(i, i + 250));
       }
       const totalRequests = Math.max(uidChunks.length, loginChunks.length, 1);
 

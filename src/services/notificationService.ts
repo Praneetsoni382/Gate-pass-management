@@ -14,7 +14,7 @@ import {
 import {
   db,
   OperationType,
-  handleFirestoreError,
+  logFirestoreError,
   timestampToMillis,
 } from '../firebase';
 import { AppNotification } from '../types';
@@ -71,7 +71,7 @@ export const notificationService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, NOTIFICATIONS_COL);
+        logFirestoreError(error, OperationType.LIST, NOTIFICATIONS_COL);
       }
     );
   },

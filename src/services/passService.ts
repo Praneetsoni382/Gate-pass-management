@@ -15,6 +15,7 @@ import {
   db,
   OperationType,
   handleFirestoreError,
+  logFirestoreError,
   timestampToMillis,
 } from '../firebase';
 import { GatePassRequest, UserRole } from '../types';
@@ -138,7 +139,7 @@ export const passService = {
           emitMerged();
         },
         (error) => {
-          handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+          logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
         }
       );
 
@@ -152,7 +153,7 @@ export const passService = {
           emitMerged();
         },
         (error) => {
-          handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+          logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
         }
       );
 
@@ -175,7 +176,7 @@ export const passService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+        logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
       }
     );
   },

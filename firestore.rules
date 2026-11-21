@@ -574,13 +574,12 @@ service cloud.firestore {
     }
 
     match /invites/{inviteId} {
-      allow get: if isActiveUser() && isValidId(inviteId) && (
+      allow get: if isValidId(inviteId) && (
         isHOD() ||
-        existing().loginId == request.auth.token.email
+        (isActiveUser() && existing().loginId == request.auth.token.email)
       );
-      allow list: if isActiveUser() && (
-        isHOD() ||
-        existing().loginId == request.auth.token.email
+      allow list: if isHOD() || (
+        isActiveUser() && existing().loginId == request.auth.token.email
       );
 
       allow create: if isHOD()
@@ -617,8 +616,8 @@ service cloud.firestore {
     }
 
     match /batches/{batchId} {
-      allow get: if isActiveUser() && isValidId(batchId);
-      allow list: if isActiveUser() && existing().status in ['ACTIVE', 'ARCHIVED'];
+      allow get: if isValidId(batchId) && (isHOD() || isActiveUser());
+      allow list: if (isHOD() || isActiveUser()) && existing().status in ['ACTIVE', 'ARCHIVED'];
 
       allow create: if isHOD()
         && isValidId(batchId)
@@ -642,8 +641,8 @@ service cloud.firestore {
     }
 
     match /tgDirectory/{uid} {
-      allow get: if isActiveUser() && isValidId(uid);
-      allow list: if isActiveUser() && (existing().active == true || isHOD());
+      allow get: if isValidId(uid) && (isHOD() || isActiveUser());
+      allow list: if isHOD() || (isActiveUser() && existing().active == true);
 
       allow create: if isHOD()
         && isValidId(uid)
@@ -673,8 +672,8 @@ service cloud.firestore {
     }
 
     match /tgProfiles/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD()) && isActiveUser();
-      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isHOD()) && isActiveUser();
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD()) && (isHOD() || isActiveUser());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isHOD()) && (isHOD() || isActiveUser());
 
       // Only HOD provisioning may create the initial unfinalized TG profile record;
       // one-time finalization requires verified personal recovery email and locks permanently once profileCompletedAt is set.
@@ -713,15 +712,19 @@ service cloud.firestore {
     }
 
     match /studentProfiles/{uid} {
-      allow get: if isSignedIn() && isActiveUser() && isValidId(uid) && (
-        request.auth.uid == uid ||
-        (isCompletedTG() && existing().assignedTgUid == request.auth.uid) ||
-        isHOD()
+      allow get: if isSignedIn() && isValidId(uid) && (
+        isHOD() ||
+        (isActiveUser() && (
+          request.auth.uid == uid ||
+          (isCompletedTG() && existing().assignedTgUid == request.auth.uid)
+        ))
       );
-      allow list: if isActiveUser() && (
-        existing().uid == request.auth.uid ||
-        (isCompletedTG() && existing().assignedTgUid == request.auth.uid) ||
-        isHOD()
+      allow list: if isSignedIn() && (
+        isHOD() ||
+        (isActiveUser() && (
+          existing().uid == request.auth.uid ||
+          (isCompletedTG() && existing().assignedTgUid == request.auth.uid)
+        ))
       );
 
       // One-time atomic student profile creation after verification of personal recovery email.
@@ -841,16 +844,19 @@ service cloud.firestore {
     }
 
     match /gatePassRequests/{requestId} {
-      allow get: if isActiveUser() && isValidId(requestId) && (
-        (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
-        (isCompletedTG() && existing().tgUid == request.auth.uid) ||
-        isHOD()
+      allow get: if isValidId(requestId) && (
+        isHOD() ||
+        (isActiveUser() && (
+          (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
+          (isCompletedTG() && existing().tgUid == request.auth.uid)
+        ))
       );
 
-      allow list: if isActiveUser() && (
-        (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
-        (isCompletedTG() && existing().tgUid == request.auth.uid) ||
-        isHOD()
+      allow list: if isHOD() || (
+        isActiveUser() && (
+          (isCompletedStudent() && existing().studentUid == request.auth.uid) ||
+          (isCompletedTG() && existing().tgUid == request.auth.uid)
+        )
       );
 
       allow create: if isCompletedStudent()
@@ -961,11 +967,12 @@ service cloud.firestore {
     }
 
     match /gatePassAuditEvents/{eventId} {
-      allow get: if isActiveUser() && isValidId(eventId) && (
-        existing().actorUid == request.auth.uid || isHOD()
+      allow get: if isValidId(eventId) && (
+        isHOD() ||
+        (isActiveUser() && existing().actorUid == request.auth.uid)
       );
-      allow list: if isActiveUser() && (
-        existing().actorUid == request.auth.uid || isHOD()
+      allow list: if isHOD() || (
+        isActiveUser() && existing().actorUid == request.auth.uid
       );
 
       allow create: if isSignedIn()
@@ -988,11 +995,12 @@ service cloud.firestore {
     }
 
     match /notificationDevices/{deviceDocId} {
-      allow get: if isActiveUser() && isValidId(deviceDocId) && (
-        existing().userId == request.auth.uid || isHOD()
+      allow get: if isValidId(deviceDocId) && (
+        isHOD() ||
+        (isActiveUser() && existing().userId == request.auth.uid)
       );
-      allow list: if isActiveUser() && (
-        existing().userId == request.auth.uid || isHOD()
+      allow list: if isHOD() || (
+        isActiveUser() && existing().userId == request.auth.uid
       );
       allow create, update, delete: if false;
     }

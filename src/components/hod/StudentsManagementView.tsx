@@ -44,7 +44,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   hodUid,
   hodName,
 }) => {
-  const [selectedBatchId, setSelectedBatchId] = useState<string>(batches[0]?.id || '');
+  const [selectedBatchId, setSelectedBatchId] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeVaultStudent, setActiveVaultStudent] = useState<StudentVaultRecord | null>(null);
   const [isImportOpen, setIsImportOpen] = useState(false);
@@ -62,19 +62,38 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   const [batchPurgeError, setBatchPurgeError] = useState<string | null>(null);
 
   const effectiveBatchId =
-    selectedBatchId && batches.some((b) => b.id === selectedBatchId)
-      ? selectedBatchId
-      : batches[0]?.id || '';
+    selectedBatchId === 'ALL'
+      ? 'ALL'
+      : selectedBatchId && batches.some((b) => b.id === selectedBatchId)
+        ? selectedBatchId
+        : 'ALL';
 
-  const selectedBatch = batches.find((b) => b.id === effectiveBatchId);
+  const selectedBatch =
+    effectiveBatchId === 'ALL'
+      ? undefined
+      : batches.find((b) => b.id === effectiveBatchId);
 
   const allStudentRecords = useMemo(
     () => buildStudentVaultRecords(allUsers, invites, studentProfiles, batches),
     [allUsers, invites, studentProfiles, batches]
   );
 
+  const batchCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    batches.forEach((b) => {
+      const targetNorm = normalizeBatchMatch(b.name);
+      const count = allStudentRecords.filter(
+        (s) =>
+          s.batchId === b.id ||
+          (targetNorm !== '' && normalizeBatchMatch(s.batchName) === targetNorm)
+      ).length;
+      counts.set(b.id, count);
+    });
+    return counts;
+  }, [batches, allStudentRecords]);
+
   const selectedBatchStudents = useMemo(() => {
-    if (!selectedBatch) return [];
+    if (!selectedBatch) return allStudentRecords;
     const targetNorm = normalizeBatchMatch(selectedBatch.name);
     return allStudentRecords.filter(
       (s) =>
@@ -113,7 +132,8 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       return (
         s.fullName.toLowerCase().includes(q) ||
         s.loginId.toLowerCase().includes(q) ||
-        s.branch.toLowerCase().includes(q)
+        s.branch.toLowerCase().includes(q) ||
+        s.batchName.toLowerCase().includes(q)
       );
     });
   }, [allStudentRecords, selectedBatch, searchQuery]);
@@ -175,8 +195,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       setBatchPurgeConfirmText('');
       setActiveVaultStudent(null);
       setPurgeConfirmTarget(null);
-      const remaining = batches.find((b) => b.id !== result.batchId);
-      setSelectedBatchId(remaining?.id || '');
+      setSelectedBatchId('ALL');
     } catch (err: unknown) {
       const raw = err instanceof Error ? err.message : '';
       if (raw.toLowerCase().includes('missing or insufficient permissions')) {
@@ -208,15 +227,14 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
             onChange={(e) => setSelectedBatchId(e.target.value)}
             className="w-full text-sm px-3.5 py-2.5 border border-slate-300 rounded-xl bg-white font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
           >
-            {batches.length === 0 ? (
-              <option value="">No batches created yet</option>
-            ) : (
-              batches.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name} ({b.status})
-                </option>
-              ))
-            )}
+            <option value="ALL">
+              All Academic Batches ({allStudentRecords.length})
+            </option>
+            {batches.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name} ({b.status}) — {batchCounts.get(b.id) ?? 0}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -300,9 +318,11 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           <div className="p-12 text-center space-y-2 text-sm font-medium text-slate-600">
             <GraduationCap className="w-10 h-10 text-slate-300 mx-auto" />
             <p className="font-extrabold text-[#0b235a] text-base">
-              {batches.length === 0
+              {batches.length === 0 && allStudentRecords.length === 0
                 ? 'No academic batches exist yet'
-                : `No students found in batch ${selectedBatch?.name || ''}`}
+                : selectedBatch
+                  ? `No students found in batch ${selectedBatch.name}`
+                  : 'No students provisioned yet'}
             </p>
             <p>
               {batches.length === 0 ? (
@@ -322,6 +342,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
               <thead className="bg-[#f4f7fc] text-[#0b235a] text-[13px] font-extrabold uppercase tracking-wide border-b border-slate-200">
                 <tr>
                   <th className="px-4 py-3.5">Student Name</th>
+                  {!selectedBatch && <th className="px-4 py-3.5">Batch</th>}
                   <th className="px-4 py-3.5">Branch</th>
                   <th className="px-4 py-3.5">Institutional Login ID</th>
                   <th className="px-4 py-3.5">Password Status</th>
@@ -335,6 +356,11 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                     <td className="px-4 py-3.5 font-extrabold text-[#0b235a]">
                       {student.fullName}
                     </td>
+                    {!selectedBatch && (
+                      <td className="px-4 py-3.5 text-slate-700 whitespace-nowrap">
+                        {student.batchName}
+                      </td>
+                    )}
                     <td className="px-4 py-3.5 text-slate-700">{student.branch}</td>
                     <td className="px-4 py-3.5 font-mono font-bold text-[#1768eb]">
                       {student.loginId}
@@ -798,7 +824,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         hodUid={hodUid}
         hodName={hodName}
         lockedRole="STUDENT"
-        initialBatchId={effectiveBatchId}
+        initialBatchId={effectiveBatchId === 'ALL' ? (batches[0]?.id || '') : effectiveBatchId}
       />
     </div>
   );

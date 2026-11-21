@@ -147,28 +147,31 @@ const strongPasswordSchema = z
     path: ['confirmPassword'],
   });
 
+const emptyToUndefined = (val: unknown) =>
+  typeof val === 'string' && val.trim() === '' ? undefined : val;
+
 const sendProfileVerifySchema = z
   .object({
     recoveryEmail: z.string().trim().min(5).max(128),
-    uid: z.string().trim().min(1).max(128).optional(),
-    displayName: z.string().trim().min(1).max(100).optional(),
-    loginId: z.string().trim().min(3).max(128).optional(),
-    origin: z.string().trim().max(256).optional(),
+    uid: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(128).optional()),
+    displayName: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(100).optional()),
+    loginId: z.preprocess(emptyToUndefined, z.string().trim().min(3).max(128).optional()),
+    origin: z.preprocess(emptyToUndefined, z.string().trim().max(256).optional()),
   })
   .strict();
 
 const verifyProfileTokenSchema = z
   .object({
     token: z.string().trim().min(10).max(2048),
-    recoveryEmail: z.string().trim().max(128).optional(),
-    uid: z.string().trim().max(128).optional(),
+    recoveryEmail: z.preprocess(emptyToUndefined, z.string().trim().max(128).optional()),
+    uid: z.preprocess(emptyToUndefined, z.string().trim().max(128).optional()),
   })
   .strict();
 
 const forgotPasswordSchema = z
   .object({
     loginId: z.string().trim().min(3).max(128),
-    confirmRecoveryEmail: z.string().trim().max(128).optional(),
+    confirmRecoveryEmail: z.preprocess(emptyToUndefined, z.string().trim().max(128).optional()),
   })
   .strict();
 
@@ -1538,8 +1541,8 @@ function escapeEmailHtml(value: string): string {
     const purgeBatchSchema = z
       .object({
         batchId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
-        batchName: z.string().trim().min(1).max(60).optional(),
-        hodName: z.string().trim().min(1).max(100).optional(),
+        batchName: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(60).optional()),
+        hodName: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(100).optional()),
         serverFullPurge: z.boolean().optional(),
         purgedRequestsCount: z.number().int().min(0).max(100000).optional(),
         studentUids: z
@@ -1898,6 +1901,394 @@ function escapeEmailHtml(value: string): string {
         'PURGE_BATCH_AUTH_USERS_FAILED',
         'Failed to purge batch authentication credentials.',
         'POST /api/recovery/purge-batch-auth-users',
+        err
+      );
+    }
+  });
+
+  // 6. HOD-only Chunked Firebase Admin SDK Roster Provisioning (bypasses client signup IP limits)
+  router.post('/provision-roster-chunk', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      res.status(401).json({ error: 'Missing Authorization Bearer ID token.' });
+      return;
+    }
+
+    const chunkRowSchema = z
+      .object({
+        rowNumber: z.number().int().min(1).max(100000),
+        fullName: z.string().trim().min(2).max(100),
+        branch: z.preprocess(emptyToUndefined, z.string().trim().min(2).max(100).optional()),
+        batchName: z.preprocess(emptyToUndefined, z.string().trim().min(2).max(60).optional()),
+        loginId: z.string().trim().email().max(128),
+        temporaryPassword: z.string().min(8).max(128),
+      })
+      .strict();
+
+    const provisionChunkSchema = z
+      .object({
+        role: z.enum(['STUDENT', 'TG']),
+        hodName: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(100).optional()),
+        batch: z
+          .object({
+            id: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+            name: z.string().trim().min(2).max(60),
+          })
+          .strict()
+          .optional(),
+        rows: z.array(chunkRowSchema).min(1).max(40),
+        isFinalChunk: z.boolean().optional(),
+        cumulativeSucceeded: z.number().int().min(0).max(100000).optional(),
+        cumulativeFailed: z.number().int().min(0).max(100000).optional(),
+      })
+      .strict();
+
+    const parsed = provisionChunkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid roster provisioning chunk payload.' });
+      return;
+    }
+
+    const adminRes = getAdminServices();
+    if (!adminRes.ok) {
+      // Allow client orchestrator to transparently switch to paced client-side provisioning
+      res.json({
+        ok: false,
+        adminSdkConfigured: false,
+        code: adminRes.code,
+        error: adminRes.message,
+      });
+      return;
+    }
+
+    const generateServerInstitutionalLoginId = (name: string, role: 'STUDENT' | 'TG'): string => {
+      const cleaned = name.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      const prefix = cleaned.length > 0 ? cleaned.slice(0, 12) : 'user';
+      const digits = '0123456789';
+      const all = '0123456789abcdefghijklmnopqrstuvwxyz';
+      const suffixChars = [digits[crypto.randomInt(digits.length)]];
+      for (let i = 1; i < 4; i++) {
+        suffixChars.push(all[crypto.randomInt(all.length)]);
+      }
+      for (let i = suffixChars.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(i + 1);
+        [suffixChars[i], suffixChars[j]] = [suffixChars[j], suffixChars[i]];
+      }
+      return `${prefix}${suffixChars.join('')}@${role === 'STUDENT' ? 'sistec.com' : 'tg.com'}`;
+    };
+
+    const makeServerSafeDocId = (prefix: string, seed: string): string => {
+      const clean = seed.trim().toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_');
+      return `${prefix}_${clean}`.slice(0, 120);
+    };
+
+    const createdAuthUids: string[] = [];
+
+    try {
+      const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+      const callerEmail = String(decoded.email || '').trim().toLowerCase();
+      const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)
+        ?.sign_in_provider;
+      if (
+        callerEmail !== FIXED_HOD_EMAIL ||
+        decoded.email_verified !== true ||
+        signInProvider !== 'password'
+      ) {
+        res.status(403).json({
+          error: 'Only the verified institutional HOD account may provision roster accounts.',
+        });
+        return;
+      }
+
+      const [adminDoc, callerUserDoc] = await Promise.all([
+        adminRes.db.collection('admins').doc(decoded.uid).get(),
+        adminRes.db.collection('users').doc(decoded.uid).get(),
+      ]);
+      if (
+        !adminDoc.exists ||
+        !callerUserDoc.exists ||
+        callerUserDoc.data()?.role !== 'HOD' ||
+        callerUserDoc.data()?.accountStatus !== 'ACTIVE'
+      ) {
+        res.status(403).json({ error: 'Authoritative HOD admin verification failed.' });
+        return;
+      }
+
+      const chunkAllowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `prov_chunk_${decoded.uid}`,
+        'PROVISION_CHUNK',
+        300
+      );
+      if (!chunkAllowed) {
+        res.status(429).json({
+          error: 'Provisioning chunk rate limit reached. Wait 15 minutes and resume remaining accounts.',
+        });
+        return;
+      }
+
+      const {
+        role,
+        hodName = String(callerUserDoc.data()?.displayName || 'Dr. Vivek Sharma (HOD)'),
+        batch,
+        rows,
+        isFinalChunk = false,
+        cumulativeSucceeded = 0,
+        cumulativeFailed = 0,
+      } = parsed.data;
+
+      const resolvedBatchId = batch?.id || 'batch_2025_29';
+      const resolvedBatchName = (batch?.name || rows[0]?.batchName || 'General').slice(0, 60);
+      const expectedDomain = role === 'STUDENT' ? '@sistec.com' : '@tg.com';
+
+      const credentials: Array<{
+        fullName: string;
+        loginId: string;
+        temporaryPassword: string;
+        role: string;
+        branch?: string;
+        batchName?: string;
+        branchOrScope: string;
+      }> = [];
+      const failed: Array<{
+        rowNumber: number;
+        fullName: string;
+        loginId: string;
+        error: string;
+      }> = [];
+
+      const createAdminAuthWithRetry = async (row: (typeof rows)[number]) => {
+        const cleanName = row.fullName.trim().slice(0, 100);
+        let candidate = row.loginId.trim().toLowerCase();
+        if (!candidate.endsWith(expectedDomain) || candidate === FIXED_HOD_EMAIL) {
+          candidate = generateServerInstitutionalLoginId(cleanName, role);
+        }
+
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            const userRecord = await adminRes.adminAuth.createUser({
+              email: candidate,
+              password: row.temporaryPassword,
+              displayName: cleanName,
+              emailVerified: false,
+              disabled: false,
+            });
+            createdAuthUids.push(userRecord.uid);
+            return {
+              ok: true as const,
+              uid: userRecord.uid,
+              finalLoginId: candidate,
+              row,
+            };
+          } catch (err: unknown) {
+            const code = (err as { code?: string })?.code || '';
+            if (
+              (code === 'auth/email-already-exists' || code === 'auth/email-already-in-use') &&
+              attempt < 3
+            ) {
+              candidate = generateServerInstitutionalLoginId(cleanName, role);
+              continue;
+            }
+            const msg = err instanceof Error ? err.message : 'Account provisioning failed.';
+            return {
+              ok: false as const,
+              row,
+              error: msg,
+            };
+          }
+        }
+
+        return {
+          ok: false as const,
+          row,
+          error: 'Could not allocate unique institutional login ID.',
+        };
+      };
+
+      const outcomes: Array<Awaited<ReturnType<typeof createAdminAuthWithRetry>>> = [];
+      for (let i = 0; i < rows.length; i += 8) {
+        const slice = rows.slice(i, i + 8);
+        const batchOutcomes = await Promise.all(slice.map((row) => createAdminAuthWithRetry(row)));
+        outcomes.push(...batchOutcomes);
+      }
+
+      const dbBatch = adminRes.db.batch();
+      const serverTimestamp = FieldValue.serverTimestamp();
+
+      for (const outcome of outcomes) {
+        if (!outcome.ok) {
+          failed.push({
+            rowNumber: outcome.row.rowNumber,
+            fullName: outcome.row.fullName,
+            loginId: outcome.row.loginId,
+            error: outcome.error,
+          });
+          const failAuditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+          dbBatch.set(adminRes.db.collection('gatePassAuditEvents').doc(failAuditId), {
+            id: failAuditId,
+            actorUid: decoded.uid,
+            actorRole: 'HOD',
+            actorName: hodName.slice(0, 100),
+            action: 'PROVISIONING_FAILED',
+            timestamp: serverTimestamp,
+            metadata: {
+              role,
+              rowNumber: outcome.row.rowNumber,
+              loginId: outcome.row.loginId,
+              reason: outcome.error.slice(0, 160),
+            },
+          });
+          continue;
+        }
+
+        const { uid, finalLoginId, row } = outcome;
+        const cleanName = row.fullName.trim().slice(0, 100);
+        const inviteId = makeServerSafeDocId('inv', finalLoginId);
+
+        if (role === 'STUDENT') {
+          const cleanBranch = (row.branch || 'General').trim().slice(0, 100);
+          const cleanBatchName = (batch?.name || row.batchName || resolvedBatchName).trim().slice(0, 60);
+
+          dbBatch.set(adminRes.db.collection('invites').doc(inviteId), {
+            id: inviteId,
+            loginId: finalLoginId,
+            displayName: cleanName,
+            role: 'STUDENT',
+            branch: cleanBranch,
+            batchId: resolvedBatchId,
+            batchName: cleanBatchName,
+            status: 'CLAIMED',
+            claimedByUid: uid,
+            createdBy: decoded.uid,
+            createdAt: serverTimestamp,
+            updatedAt: serverTimestamp,
+          });
+
+          dbBatch.set(adminRes.db.collection('users').doc(uid), {
+            uid,
+            loginId: finalLoginId,
+            role: 'STUDENT',
+            displayName: cleanName,
+            accountStatus: 'ACTIVE',
+            profileCompleted: false,
+            mustChangePassword: true,
+            recoveryEmail: '',
+            recoveryEmailVerified: false,
+            inviteId,
+            createdAt: serverTimestamp,
+            updatedAt: serverTimestamp,
+          });
+
+          credentials.push({
+            fullName: row.fullName,
+            loginId: finalLoginId,
+            temporaryPassword: row.temporaryPassword,
+            role: 'Student',
+            branch: cleanBranch,
+            batchName: cleanBatchName,
+            branchOrScope: `${cleanBranch} (${cleanBatchName})`,
+          });
+        } else {
+          const assignedBatchIds = [resolvedBatchId];
+
+          dbBatch.set(adminRes.db.collection('invites').doc(inviteId), {
+            id: inviteId,
+            loginId: finalLoginId,
+            displayName: cleanName,
+            role: 'TG',
+            assignedBatchIds,
+            status: 'CLAIMED',
+            claimedByUid: uid,
+            createdBy: decoded.uid,
+            createdAt: serverTimestamp,
+            updatedAt: serverTimestamp,
+          });
+
+          dbBatch.set(adminRes.db.collection('users').doc(uid), {
+            uid,
+            loginId: finalLoginId,
+            role: 'TG',
+            displayName: cleanName,
+            accountStatus: 'ACTIVE',
+            profileCompleted: false,
+            mustChangePassword: true,
+            recoveryEmail: '',
+            recoveryEmailVerified: false,
+            inviteId,
+            createdAt: serverTimestamp,
+            updatedAt: serverTimestamp,
+          });
+
+          dbBatch.set(adminRes.db.collection('tgDirectory').doc(uid), {
+            uid,
+            fullName: cleanName,
+            department: 'First Year Engineering',
+            assignedBatchIds,
+            active: true,
+            createdAt: serverTimestamp,
+            updatedAt: serverTimestamp,
+          });
+
+          dbBatch.set(adminRes.db.collection('tgProfiles').doc(uid), {
+            uid,
+            loginId: finalLoginId,
+            fullName: cleanName,
+            assignedBatchIds,
+            recoveryEmail: '',
+            recoveryEmailVerified: false,
+            createdAt: serverTimestamp,
+            updatedAt: serverTimestamp,
+          });
+
+          credentials.push({
+            fullName: row.fullName,
+            loginId: finalLoginId,
+            temporaryPassword: row.temporaryPassword,
+            role: 'Teacher Guardian',
+            branchOrScope: batch?.name || 'First Year Engineering',
+          });
+        }
+      }
+
+      const totalSucceeded = cumulativeSucceeded + credentials.length;
+      const totalFailed = cumulativeFailed + failed.length;
+      if (isFinalChunk && totalSucceeded > 0) {
+        const exportAuditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        dbBatch.set(adminRes.db.collection('gatePassAuditEvents').doc(exportAuditId), {
+          id: exportAuditId,
+          actorUid: decoded.uid,
+          actorRole: 'HOD',
+          actorName: hodName.slice(0, 100),
+          action: 'CREDENTIALS_EXPORTED',
+          timestamp: serverTimestamp,
+          metadata: {
+            role,
+            batchName: batch?.name || 'All',
+            succeeded: totalSucceeded,
+            failed: totalFailed,
+          },
+        });
+      }
+
+      await dbBatch.commit();
+
+      res.json({
+        ok: true,
+        adminSdkConfigured: true,
+        credentials,
+        failed,
+      });
+    } catch (err) {
+      if (createdAuthUids.length > 0) {
+        await adminRes.adminAuth.deleteUsers(createdAuthUids).catch(() => {});
+      }
+      sendSafeRecoveryError(
+        res,
+        500,
+        'PROVISION_ROSTER_CHUNK_FAILED',
+        'Failed to provision institutional roster chunk.',
+        'POST /api/recovery/provision-roster-chunk',
         err
       );
     }

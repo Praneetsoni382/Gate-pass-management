@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Upload,
@@ -11,6 +11,8 @@ import {
   GraduationCap,
   Info,
   ArrowLeft,
+  RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import { AcademicBatch, UserAccount } from '../../types';
 import {
@@ -23,6 +25,7 @@ import {
   authService,
   ProvisionedCredentialRecord,
   FailedProvisionRecord,
+  ProvisionProgress,
 } from '../../services/authService';
 import { batchService } from '../../services/batchService';
 import {
@@ -30,6 +33,11 @@ import {
   generateTGLoginId,
   generateTemporaryPassword,
 } from '../../utils/idGenerator';
+import {
+  loadProvisioningJob,
+  clearProvisioningJob,
+  ProvisioningBufferJob,
+} from '../../utils/provisioningBufferStorage';
 
 interface CreateBatchModalProps {
   isOpen: boolean;
@@ -65,6 +73,33 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
   >(null);
   const [failedRecords, setFailedRecords] = useState<FailedProvisionRecord[]>([]);
   const [provisionedRole, setProvisionedRole] = useState<'STUDENT' | 'TG'>('STUDENT');
+  const [provisionProgress, setProvisionProgress] = useState<ProvisionProgress | null>(null);
+  const [savedBufferJob, setSavedBufferJob] = useState<ProvisioningBufferJob | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const refreshBufferBanner = async (roleToCheck: 'STUDENT' | 'TG') => {
+    const job = await loadProvisioningJob(hodUid, roleToCheck);
+    if (
+      job &&
+      ((job.role === 'STUDENT' && job.remainingStudentRows.length > 0) ||
+        (job.role === 'TG' && job.remainingTgRows.length > 0) ||
+        (!job.exported && job.credentials.length > 0))
+    ) {
+      setSavedBufferJob(job);
+    } else {
+      setSavedBufferJob(null);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setSavedBufferJob(null);
+      setProvisionProgress(null);
+    } else if (!isOpen) {
+      wasOpenRef.current = false;
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -179,19 +214,23 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
     }
   };
 
-  const handleConfirmProvision = async () => {
-    if (!selectedChoice) return;
+  const handleConfirmProvision = async (resumeJob?: ProvisioningBufferJob) => {
+    const activeRole = resumeJob ? resumeJob.role : selectedChoice;
+    if (!activeRole) return;
     setParseError(null);
 
-    if (selectedChoice === 'STUDENT' && batchNumberInput.trim().length < 2) {
+    if (!resumeJob && activeRole === 'STUDENT' && batchNumberInput.trim().length < 2) {
       setParseError('Enter a valid Batch Number (minimum 2 characters, e.g. 2025-29).');
       return;
     }
 
     setIsProcessing(true);
+    setProvisionProgress(null);
     try {
       let targetBatch: AcademicBatch | undefined = batches[0];
-      if (selectedChoice === 'STUDENT') {
+      if (resumeJob?.batchId) {
+        targetBatch = batches.find((b) => b.id === resumeJob.batchId) || batches[0];
+      } else if (activeRole === 'STUDENT') {
         targetBatch = await batchService.findOrCreateBatchByNumber(
           batchNumberInput.trim(),
           batches,
@@ -203,33 +242,73 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
       const res = await authService.provisionRosterAccounts({
         hodUid,
         hodName,
-        role: selectedChoice,
-        studentRows: selectedChoice === 'STUDENT' ? studentRows : undefined,
-        tgRows: selectedChoice === 'TG' ? tgRows : undefined,
+        role: activeRole,
+        studentRows: !resumeJob && activeRole === 'STUDENT' ? studentRows : undefined,
+        tgRows: !resumeJob && activeRole === 'TG' ? tgRows : undefined,
         selectedBatch: targetBatch,
+        resumeJob,
+        onProgress: (p) => setProvisionProgress(p),
       });
 
       if (res.authDisabledError) {
         setParseError(res.authDisabledError);
+        await refreshBufferBanner(activeRole);
         return;
       }
 
-      setProvisionedRole(selectedChoice);
+      if (res.partialRateLimitError) {
+        setParseError(res.partialRateLimitError);
+        await refreshBufferBanner(activeRole);
+      } else {
+        setSavedBufferJob(null);
+      }
+
+      setProvisionedRole(activeRole);
       setProvisionedCredentials(res.credentials);
       setFailedRecords(res.failed);
     } catch (err: unknown) {
       setParseError(
         err instanceof Error ? err.message : 'Failed to provision institutional accounts.'
       );
+      await refreshBufferBanner(activeRole);
     } finally {
       setIsProcessing(false);
+      setProvisionProgress(null);
     }
   };
 
   const handleDownloadCredentials = async () => {
     if (provisionedCredentials && provisionedCredentials.length > 0) {
       await excelService.exportCredentialsExcel(provisionedCredentials, provisionedRole);
+      const remaining =
+        savedBufferJob &&
+        ((savedBufferJob.role === 'STUDENT' && savedBufferJob.remainingStudentRows.length > 0) ||
+          (savedBufferJob.role === 'TG' && savedBufferJob.remainingTgRows.length > 0));
+      if (!remaining) {
+        await clearProvisioningJob(hodUid, provisionedRole);
+        setSavedBufferJob(null);
+      }
     }
+  };
+
+  const handleDownloadBufferedCredentials = async () => {
+    if (!savedBufferJob || savedBufferJob.credentials.length === 0) return;
+    await excelService.exportCredentialsExcel(savedBufferJob.credentials, savedBufferJob.role);
+    const hasRemaining =
+      savedBufferJob.role === 'STUDENT'
+        ? savedBufferJob.remainingStudentRows.length > 0
+        : savedBufferJob.remainingTgRows.length > 0;
+    if (!hasRemaining) {
+      await clearProvisioningJob(hodUid, savedBufferJob.role);
+      setSavedBufferJob(null);
+    }
+  };
+
+  const handleDiscardBuffer = async () => {
+    const roleToClear = savedBufferJob?.role || selectedChoice;
+    if (!roleToClear) return;
+    await clearProvisioningJob(hodUid, roleToClear);
+    setSavedBufferJob(null);
   };
 
   const currentRows = selectedChoice === 'STUDENT' ? studentRows : tgRows;
@@ -347,6 +426,13 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                 </div>
               </div>
 
+              {parseError && (
+                <div className="flex items-start gap-2.5 bg-amber-50 border border-amber-300 rounded-xl p-3 text-left text-xs text-amber-900">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-600" />
+                  <span>{parseError}</span>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-center gap-3">
                 {provisionedCredentials.length > 0 && (
                   <button
@@ -358,6 +444,29 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
                     <span>Download Credentials (.xlsx)</span>
                   </button>
                 )}
+                {savedBufferJob &&
+                  ((savedBufferJob.role === 'STUDENT'
+                    ? savedBufferJob.remainingStudentRows.length
+                    : savedBufferJob.remainingTgRows.length) > 0) && (
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => {
+                        setProvisionedCredentials(null);
+                        void handleConfirmProvision(savedBufferJob);
+                      }}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-md transition-all disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>
+                        Resume{' '}
+                        {savedBufferJob.role === 'STUDENT'
+                          ? savedBufferJob.remainingStudentRows.length
+                          : savedBufferJob.remainingTgRows.length}{' '}
+                        Remaining
+                      </span>
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={handleClose}
@@ -377,7 +486,10 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <button
                   type="button"
-                  onClick={() => setSelectedChoice('STUDENT')}
+                  onClick={() => {
+                    setSelectedChoice('STUDENT');
+                    void refreshBufferBanner('STUDENT');
+                  }}
                   className="text-left p-5 rounded-2xl border border-slate-200 hover:border-blue-600 hover:bg-blue-50/40 transition-all group space-y-2.5"
                 >
                   <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center group-hover:bg-blue-600 group-hover:text-white transition-colors">
@@ -393,7 +505,10 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setSelectedChoice('TG')}
+                  onClick={() => {
+                    setSelectedChoice('TG');
+                    void refreshBufferBanner('TG');
+                  }}
                   className="text-left p-5 rounded-2xl border border-slate-200 hover:border-slate-900 hover:bg-slate-50 transition-all group space-y-2.5"
                 >
                   <div className="w-10 h-10 rounded-xl bg-slate-200 text-slate-800 flex items-center justify-center group-hover:bg-slate-900 group-hover:text-white transition-colors">
@@ -411,6 +526,63 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
           ) : (
             /* Step 2: Selected Workflow (Students or TGs) */
             <>
+              {savedBufferJob && !isProcessing && (
+                <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 text-xs text-amber-950 space-y-2.5">
+                  <div>
+                    <strong className="font-extrabold block text-sm">
+                      Saved Browser Provisioning Buffer ({savedBufferJob.credentials.length} /{' '}
+                      {savedBufferJob.totalValidRows} Created)
+                    </strong>
+                    <p className="text-amber-800 mt-0.5">
+                      {savedBufferJob.role === 'STUDENT'
+                        ? savedBufferJob.remainingStudentRows.length
+                        : savedBufferJob.remainingTgRows.length}{' '}
+                      remaining row(s) saved locally in IndexedDB
+                      {savedBufferJob.batchName ? ` for batch ${savedBufferJob.batchName}` : ''}.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(savedBufferJob.role === 'STUDENT'
+                      ? savedBufferJob.remainingStudentRows.length
+                      : savedBufferJob.remainingTgRows.length) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleConfirmProvision(savedBufferJob)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>
+                          Resume Remaining (
+                          {savedBufferJob.role === 'STUDENT'
+                            ? savedBufferJob.remainingStudentRows.length
+                            : savedBufferJob.remainingTgRows.length}
+                          )
+                        </span>
+                      </button>
+                    )}
+                    {savedBufferJob.credentials.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadBufferedCredentials()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          Download Combined Credentials ({savedBufferJob.credentials.length})
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDiscardBuffer()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 rounded-xl font-bold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Discard Buffer</span>
+                    </button>
+                  </div>
+                </div>
+              )}
               {selectedChoice === 'STUDENT' && (
                 <div className="space-y-2">
                   <label className="block text-xs font-bold text-slate-700">
@@ -477,11 +649,26 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
 
               <div className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-2xl p-6 text-center transition-all bg-slate-50/50">
                 {isProcessing ? (
-                  <div className="flex flex-col items-center gap-3 text-blue-700">
+                  <div className="flex flex-col items-center gap-3 text-blue-700 max-w-md mx-auto">
                     <div className="w-7 h-7 border-4 border-blue-600 border-t-transparent rounded-full animate-spin" />
-                    <p className="text-xs font-semibold">
-                      Creating institutional accounts and directory records…
+                    <p className="text-xs font-bold">
+                      {provisionProgress
+                        ? `Created ${provisionProgress.succeeded} / ${provisionProgress.total} account(s) — Chunk ${provisionProgress.currentChunk} of ${provisionProgress.totalChunks} (${provisionProgress.mode === 'SERVER_ADMIN' ? 'Server Batch Mode' : 'Paced Client Mode'})`
+                        : 'Creating institutional accounts and directory records…'}
                     </p>
+                    {provisionProgress && provisionProgress.total > 0 && (
+                      <div className="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
+                        <div
+                          className="bg-blue-600 h-full transition-all duration-300"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round((provisionProgress.processed / provisionProgress.total) * 100)
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -622,7 +809,7 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
             <button
               type="button"
               disabled={isProcessing || !hasData || validCount === 0}
-              onClick={handleConfirmProvision}
+              onClick={() => void handleConfirmProvision()}
               className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-md transition-all disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
             >
               Confirm &amp; Provision {hasData ? `${validCount} Account(s)` : 'Accounts'}

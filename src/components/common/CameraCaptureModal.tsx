@@ -14,15 +14,55 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [stream, setStream] = useState<MediaStream | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (isOpen && !capturedImage) {
-      startCamera();
+  const stopCamera = () => {
+    const activeStream = streamRef.current;
+    if (activeStream) {
+      activeStream.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const start = async () => {
+      setCameraError(null);
+      try {
+        const mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 640 } },
+          audio: false,
+        });
+        if (cancelled) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        stopCamera();
+        streamRef.current = mediaStream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream;
+        }
+      } catch (err: unknown) {
+        if (cancelled) return;
+        console.warn('Camera access error:', err);
+        setCameraError(
+          'Camera access unavailable or denied. You may use the reference portrait for testing.'
+        );
+      }
+    };
+
+    if (isOpen && !capturedImage) {
+      void start();
+    }
+
     return () => {
+      cancelled = true;
       stopCamera();
     };
   }, [isOpen, capturedImage]);
@@ -34,7 +74,8 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
         video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 640 } },
         audio: false,
       });
-      setStream(mediaStream);
+      stopCamera();
+      streamRef.current = mediaStream;
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
       }
@@ -43,13 +84,6 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
       setCameraError(
         'Camera access unavailable or denied. You may use the reference portrait for testing.'
       );
-    }
-  };
-
-  const stopCamera = () => {
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      setStream(null);
     }
   };
 

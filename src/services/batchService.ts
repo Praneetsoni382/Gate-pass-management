@@ -14,6 +14,7 @@ import {
   db,
   OperationType,
   handleFirestoreError,
+  logFirestoreError,
   timestampToMillis,
 } from '../firebase';
 import { AcademicBatch } from '../types';
@@ -50,7 +51,7 @@ export const batchService = {
         callback(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, BATCHES_COLLECTION);
+        logFirestoreError(error, OperationType.LIST, BATCHES_COLLECTION);
       }
     );
   },

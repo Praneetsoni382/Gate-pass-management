@@ -44,9 +44,8 @@ describe('Concurrency, ID Uniqueness, Bounded Queries & Transaction Contracts', 
     expect(auditServiceText).toContain("orderBy('timestamp', 'desc'), limit(100)");
     expect(notifServiceText).toContain("orderBy('createdAt', 'desc')");
     expect(notifServiceText).toContain('limit(50)');
-    expect(authServiceText).toContain('limit(300)');
-    expect(authServiceText).toContain('limit(500)');
-    expect(authServiceText).toContain('limit(1500)');
+    expect(authServiceText).toContain('limit(2000)');
+    expect(authServiceText).toContain('limit(5000)');
   });
 
   it('staggers 30-minute expiration polling by role + random jitter to avoid thundering herd spikes', () => {
@@ -71,6 +70,7 @@ describe('Concurrency, ID Uniqueness, Bounded Queries & Transaction Contracts', 
     expect(recoveryText).toContain("'CONFIRM_LINK_RESET'");
     expect(recoveryText).toContain("'CONFIRM_RESET'");
     expect(recoveryText).toContain("'PURGE_USER'");
+    expect(recoveryText).toContain("'PROVISION_CHUNK'");
     expect(recoveryText).not.toContain('sistec-gatepass-profile-verify-fallback');
   });
 });

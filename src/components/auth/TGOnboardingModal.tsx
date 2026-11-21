@@ -59,6 +59,8 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
 
   const autoVerifiedUrlRef = useRef<string | null>(null);
   const draftHydratedUidRef = useRef<string | null>(null);
+  const recoveryEmailRef = useRef(recoveryEmail);
+  recoveryEmailRef.current = recoveryEmail;
 
   // Hydrate persisted TG registration draft across email verification redirects
   useEffect(() => {
@@ -141,7 +143,9 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
     if (!isOpen || !initialVerificationUrl) return;
     if (autoVerifiedUrlRef.current === initialVerificationUrl) return;
 
-    const cleanEmail = (initialVerificationEmail || recoveryEmail || '').trim().toLowerCase();
+    const cleanEmail = (initialVerificationEmail || recoveryEmailRef.current || '')
+      .trim()
+      .toLowerCase();
     if (cleanEmail) {
       setRecoveryEmail(cleanEmail);
     }
@@ -178,7 +182,7 @@ export const TGOnboardingModal: React.FC<TGOnboardingModalProps> = ({
       .finally(() => {
         setVerifyingLink(false);
       });
-  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid, recoveryEmail]);
+  }, [isOpen, initialVerificationUrl, initialVerificationEmail, currentUser.uid]);
 
   if (!isOpen || currentUser.profileCompleted) return null;
 

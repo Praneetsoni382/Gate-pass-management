@@ -15,6 +15,7 @@ import {
   auth,
   OperationType,
   handleFirestoreError,
+  logFirestoreError,
   timestampToMillis,
 } from '../firebase';
 import { AuditEvent, UserRole, GatePassStatus } from '../types';
@@ -106,7 +107,7 @@ export const auditService = {
         callback(events);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, AUDIT_COLLECTION);
+        logFirestoreError(error, OperationType.LIST, AUDIT_COLLECTION);
       }
     );
   },
