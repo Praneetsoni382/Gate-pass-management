@@ -708,6 +708,13 @@ describe.skipIf(!hasEmulator)(
       // Non-image content-type and invalid filename rejected
       const badTypeRef = storageRef(stu1Ctx.storage(), `students/${STU1_UID}/payload.html`);
       await assertFails(uploadBytes(badTypeRef, validJpeg, { contentType: 'text/html' }));
+
+      // Batch deletion: Student and TG denied; HOD allowed
+      const tg1Db = testEnv.authenticatedContext(TG1_UID, passwordClaims('sharma1234@tg.com')).firestore();
+      const hodDb = hodCtx.firestore();
+      await assertFails(deleteDoc(doc(stu1Db, 'batches', BATCH_ARCHIVED_ID)));
+      await assertFails(deleteDoc(doc(tg1Db, 'batches', BATCH_ARCHIVED_ID)));
+      await assertSucceeds(deleteDoc(doc(hodDb, 'batches', BATCH_ARCHIVED_ID)));
     });
   }
 );

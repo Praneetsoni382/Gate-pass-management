@@ -833,6 +833,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               allUsers={allUsers}
               invites={allInvites}
               studentProfiles={allStudentProfiles}
+              allRequests={allRequests}
               hodUid={currentUser.uid}
               hodName={currentUser.displayName}
             />

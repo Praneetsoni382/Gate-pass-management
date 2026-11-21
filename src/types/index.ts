@@ -160,6 +160,7 @@ export interface AuditEvent {
     | 'PASS_EXPIRED'
     | 'BATCH_CREATED'
     | 'BATCH_ARCHIVED'
+    | 'BATCH_PURGED'
     | 'CREDENTIALS_EXPORTED';
   fromStatus?: GatePassStatus | string;
   toStatus?: GatePassStatus | string;

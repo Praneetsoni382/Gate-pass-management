@@ -141,11 +141,12 @@ export function buildTGVaultRecords(
     .map((u) => {
       const profile = profileByUid.get(u.uid);
       const dir = dirByUid.get(u.uid);
-      const batchIds = profile?.assignedBatchIds?.length
-        ? profile.assignedBatchIds
-        : dir?.assignedBatchIds || [];
+      const batchIds = dir
+        ? dir.assignedBatchIds || []
+        : profile?.assignedBatchIds || [];
       const assignedBatchNames = batchIds
-        .map((id) => batchById.get(id) || id)
+        .filter((id) => batchById.has(id))
+        .map((id) => batchById.get(id)!)
         .filter(Boolean);
 
       const isProfileDone = Boolean(u.profileCompleted);

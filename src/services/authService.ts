@@ -56,6 +56,7 @@ import {
   makeSafeDocId,
 } from '../utils/idGenerator';
 import { ImportedStudentRow, ImportedTGRow } from './excelService';
+import { normalizeBatchMatch } from '../utils/vaultHelpers';
 
 export const FIXED_HOD_EMAIL = 'praneetsoni20480@gmail.com';
 
@@ -65,6 +66,17 @@ export interface PurgeUserResult {
   targetLoginId: string;
   expectedRole: 'STUDENT' | 'TG';
   purgedFirestoreDocs: number;
+  authDeleted: boolean;
+  authNotice?: string;
+}
+
+export interface PurgeBatchResult {
+  batchId: string;
+  batchName: string;
+  purgedStudentsCount: number;
+  purgedRequestsCount: number;
+  purgedFirestoreDocs: number;
+  authDeletedCount: number;
   authDeleted: boolean;
   authNotice?: string;
 }
@@ -1871,5 +1883,411 @@ export const authService = {
 
   async purgeTGAccountByHOD(targetUid: string): Promise<PurgeUserResult> {
     return this.purgeUserAccountByHOD({ targetUid, expectedRole: 'TG' });
+  },
+
+  /**
+   * Privileged HOD-Only Bulk Batch + All Students Permanent Purge.
+   * Deletes the academic batch record, every student in that batch (`users`, `invites`,
+   * `studentProfiles`, `studentRequestLocks`, and all `gatePassRequests`), strips the
+   * purged batch from TG directory assignments, writes a `BATCH_PURGED` audit record,
+   * and invokes `/api/recovery/purge-batch-auth-users` to bulk-remove Firebase Auth
+   * credentials, server recovery challenges, and notification devices/records.
+   */
+  async purgeBatchAndAllStudentsByHOD(batchId: string): Promise<PurgeBatchResult> {
+    if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
+      throw new Error('Only the authorized HOD account may permanently purge an academic batch.');
+    }
+
+    const cleanBatchId = batchId.trim();
+    if (!cleanBatchId) {
+      throw new Error('Select a valid academic batch to purge.');
+    }
+
+    const batchRef = doc(db, 'batches', cleanBatchId);
+    let batchSnap;
+    try {
+      batchSnap = await getDoc(batchRef);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `batches/${cleanBatchId}`);
+    }
+
+    if (!batchSnap.exists()) {
+      throw new Error('This academic batch no longer exists in the database.');
+    }
+
+    const batchData = batchSnap.data();
+    const batchName = String(batchData.name || cleanBatchId).trim();
+    const targetNorm = normalizeBatchMatch(batchName);
+
+    let invitesSnap;
+    let profilesSnap;
+    let studentUsersSnap;
+    let tgDirSnap;
+    try {
+      [invitesSnap, profilesSnap, studentUsersSnap, tgDirSnap] = await Promise.all([
+        getDocs(query(collection(db, INVITES_COL), where('role', '==', 'STUDENT'))),
+        getDocs(collection(db, STUDENT_PROFILES_COL)),
+        getDocs(query(collection(db, USERS_COL), where('role', '==', 'STUDENT'))),
+        getDocs(
+          query(
+            collection(db, TG_DIR_COL),
+            where('assignedBatchIds', 'array-contains', cleanBatchId)
+          )
+        ),
+      ]);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, `batches/${cleanBatchId}/students`);
+    }
+
+    const refsToDelete = new Map<string, DocumentReference>();
+    refsToDelete.set(batchRef.path, batchRef);
+
+    const candidateUids = new Set<string>();
+    const matchedInviteIds = new Set<string>();
+    const candidateLoginIds = new Set<string>();
+    const studentLoginIdsForOtherBatches = new Set<string>();
+    const studentUidsInOtherBatches = new Set<string>();
+
+    invitesSnap.docs.forEach((d) => {
+      const data = d.data();
+      const invBatchId = String(data.batchId || '').trim();
+      const invBatchName = String(data.batchName || '').trim();
+      const matchesBatch =
+        invBatchId === cleanBatchId ||
+        (targetNorm !== '' && normalizeBatchMatch(invBatchName) === targetNorm);
+
+      const claimedUid = String(data.claimedByUid || '').trim();
+      const loginId = String(data.loginId || '').trim().toLowerCase();
+
+      if (matchesBatch) {
+        refsToDelete.set(d.ref.path, d.ref);
+        matchedInviteIds.add(d.id);
+        if (claimedUid) candidateUids.add(claimedUid);
+        if (loginId) candidateLoginIds.add(loginId);
+      } else {
+        if (claimedUid) studentUidsInOtherBatches.add(claimedUid);
+        if (loginId) studentLoginIdsForOtherBatches.add(loginId);
+      }
+    });
+
+    profilesSnap.docs.forEach((d) => {
+      const data = d.data();
+      const spBatchId = String(data.batchId || '').trim();
+      const spBatchName = String(data.batchName || '').trim();
+      const matchesBatch =
+        spBatchId === cleanBatchId ||
+        (targetNorm !== '' && normalizeBatchMatch(spBatchName) === targetNorm);
+      const loginId = String(data.loginId || '').trim().toLowerCase();
+
+      if (matchesBatch) {
+        refsToDelete.set(d.ref.path, d.ref);
+        candidateUids.add(d.id);
+        if (loginId) candidateLoginIds.add(loginId);
+      } else {
+        studentUidsInOtherBatches.add(d.id);
+        if (loginId) studentLoginIdsForOtherBatches.add(loginId);
+      }
+    });
+
+    const verifiedStudentUids = new Set<string>();
+    const verifiedLoginIds = new Set<string>(candidateLoginIds);
+    const nonStudentUids = new Set<string>([auth.currentUser.uid]);
+
+    studentUsersSnap.docs.forEach((d) => {
+      const data = d.data();
+      const uid = d.id;
+      const loginId = String(data.loginId || '').trim().toLowerCase();
+      const inviteId = String(data.inviteId || '').trim();
+
+      if (loginId === FIXED_HOD_EMAIL || uid === auth.currentUser?.uid) {
+        nonStudentUids.add(uid);
+        return;
+      }
+
+      const belongsToBatch =
+        candidateUids.has(uid) ||
+        (inviteId !== '' && matchedInviteIds.has(inviteId)) ||
+        (loginId !== '' && candidateLoginIds.has(loginId));
+
+      if (belongsToBatch) {
+        verifiedStudentUids.add(uid);
+        refsToDelete.set(d.ref.path, d.ref);
+        if (loginId) verifiedLoginIds.add(loginId);
+      }
+    });
+
+    candidateUids.forEach((uid) => {
+      if (!nonStudentUids.has(uid)) {
+        verifiedStudentUids.add(uid);
+      }
+    });
+
+    verifiedStudentUids.forEach((uid) => {
+      const lockRef = doc(db, 'studentRequestLocks', uid);
+      refsToDelete.set(lockRef.path, lockRef);
+    });
+
+    const uidList = Array.from(verifiedStudentUids);
+    const purgedRequestIds = new Set<string>();
+
+    // Query every gatePassRequest belonging to any student in this batch (chunks of 30 for Firestore `in`)
+    try {
+      for (let i = 0; i < uidList.length; i += 30) {
+        const chunk = uidList.slice(i, i + 30);
+        const reqSnap = await getDocs(
+          query(collection(db, 'gatePassRequests'), where('studentUid', 'in', chunk))
+        );
+        reqSnap.docs.forEach((d) => {
+          refsToDelete.set(d.ref.path, d.ref);
+          purgedRequestIds.add(d.id);
+        });
+      }
+
+      // Also catch any historical/orphaned requests tagged with this exact academicBatch name
+      if (batchName) {
+        const batchReqSnap = await getDocs(
+          query(collection(db, 'gatePassRequests'), where('academicBatch', '==', batchName))
+        );
+        batchReqSnap.docs.forEach((d) => {
+          const sUid = String(d.data()?.studentUid || '').trim();
+          const sLogin = String(d.data()?.studentLoginId || '').trim().toLowerCase();
+          if (
+            !studentUidsInOtherBatches.has(sUid) &&
+            !studentLoginIdsForOtherBatches.has(sLogin)
+          ) {
+            refsToDelete.set(d.ref.path, d.ref);
+            purgedRequestIds.add(d.id);
+            if (sUid && !nonStudentUids.has(sUid)) {
+              verifiedStudentUids.add(sUid);
+            }
+          }
+        });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, `gatePassRequests/batch/${cleanBatchId}`);
+    }
+
+    const hodName = auth.currentUser.displayName || 'Dr. Vivek Sharma (HOD)';
+    const allDeleteRefs = Array.from(refsToDelete.values());
+
+    const finalUidList = Array.from(verifiedStudentUids);
+    const finalLoginList = Array.from(verifiedLoginIds).filter(
+      (email) => email && email !== FIXED_HOD_EMAIL
+    );
+
+    const invokeServerBatchPurge = async (serverFullPurge: boolean) => {
+      const idToken = await auth.currentUser!.getIdToken();
+      const uidChunks: string[][] = [];
+      for (let i = 0; i < finalUidList.length; i += 400) {
+        uidChunks.push(finalUidList.slice(i, i + 400));
+      }
+      const loginChunks: string[][] = [];
+      for (let i = 0; i < finalLoginList.length; i += 400) {
+        loginChunks.push(finalLoginList.slice(i, i + 400));
+      }
+      const totalRequests = Math.max(uidChunks.length, loginChunks.length, 1);
+
+      let totalAuthDeleted = 0;
+      let allAuthDeleted = true;
+      let serverPurgeCompleted = false;
+      let serverCleanedDocs = 0;
+      let serverStudentsCount = finalUidList.length;
+      let serverRequestsCount = purgedRequestIds.size;
+      let notice: string | undefined;
+
+      for (let idx = 0; idx < totalRequests; idx += 1) {
+        const uidChunk = uidChunks[idx] || [];
+        const loginChunk = loginChunks[idx] || [];
+
+        const resp = await fetch('/api/recovery/purge-batch-auth-users', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            batchId: cleanBatchId,
+            batchName,
+            hodName,
+            serverFullPurge: serverFullPurge && idx === 0,
+            purgedRequestsCount: purgedRequestIds.size,
+            studentUids: uidChunk,
+            studentLoginIds: loginChunk,
+          }),
+        });
+
+        const json = (await resp.json().catch(() => ({}))) as {
+          success?: boolean;
+          serverPurgeCompleted?: boolean;
+          cleanedServerRecordsCount?: number;
+          purgedStudentsCount?: number;
+          purgedRequestsCount?: number;
+          authDeleted?: boolean;
+          authDeletedCount?: number;
+          code?: string;
+          reason?: string;
+          error?: string;
+        };
+
+        if (resp.ok && json.success) {
+          totalAuthDeleted += Number(json.authDeletedCount || 0);
+          serverCleanedDocs += Number(json.cleanedServerRecordsCount || 0);
+          if (typeof json.purgedStudentsCount === 'number') {
+            serverStudentsCount = Math.max(serverStudentsCount, json.purgedStudentsCount);
+          }
+          if (typeof json.purgedRequestsCount === 'number') {
+            serverRequestsCount = Math.max(serverRequestsCount, json.purgedRequestsCount);
+          }
+          if (json.serverPurgeCompleted) {
+            serverPurgeCompleted = true;
+          }
+          if (!json.authDeleted) {
+            allAuthDeleted = false;
+            notice =
+              json.reason ||
+              json.error ||
+              'Portal records purged; sign-in credential cleanup is pending administrator configuration.';
+          }
+        } else {
+          allAuthDeleted = false;
+          notice =
+            json.error ||
+            json.reason ||
+            'Portal records purged; sign-in credential cleanup could not be completed on the server.';
+        }
+      }
+
+      return {
+        totalAuthDeleted,
+        allAuthDeleted,
+        serverPurgeCompleted,
+        serverCleanedDocs,
+        serverStudentsCount,
+        serverRequestsCount,
+        notice,
+      };
+    };
+
+    let batch = writeBatch(db);
+    let opCount = 0;
+    let clientPermissionError: unknown = null;
+
+    const commitCurrentBatch = async () => {
+      if (opCount === 0) return;
+      try {
+        await batch.commit();
+      } catch (error) {
+        const errCode = (error as { code?: string } | undefined)?.code || '';
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (
+          errCode === 'permission-denied' ||
+          errMsg.toLowerCase().includes('missing or insufficient permissions')
+        ) {
+          clientPermissionError = error;
+          throw error;
+        }
+        handleFirestoreError(error, OperationType.DELETE, `batches/${cleanBatchId}`);
+      }
+      batch = writeBatch(db);
+      opCount = 0;
+    };
+
+    try {
+      for (const ref of allDeleteRefs) {
+        batch.delete(ref);
+        opCount += 1;
+        if (opCount >= 400) {
+          await commitCurrentBatch();
+        }
+      }
+
+      for (const tgDirDoc of tgDirSnap.docs) {
+        const existingIds = Array.isArray(tgDirDoc.data()?.assignedBatchIds)
+          ? (tgDirDoc.data().assignedBatchIds as string[])
+          : [];
+        const nextIds = existingIds.filter((id) => id !== cleanBatchId);
+        if (nextIds.length !== existingIds.length) {
+          batch.update(tgDirDoc.ref, {
+            assignedBatchIds: nextIds,
+            updatedAt: serverTimestamp(),
+          });
+          opCount += 1;
+          if (opCount >= 400) {
+            await commitCurrentBatch();
+          }
+        }
+      }
+
+      const audit = buildAuditEventDoc({
+        requestId: cleanBatchId,
+        actorUid: auth.currentUser.uid,
+        actorRole: 'HOD',
+        actorName: hodName,
+        action: 'BATCH_PURGED',
+        metadata: {
+          batchId: cleanBatchId,
+          batchName,
+          purgedStudentsCount: finalUidList.length,
+          purgedRequestsCount: purgedRequestIds.size,
+          purgedFirestoreDocs: allDeleteRefs.length,
+        },
+      });
+      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+      opCount += 1;
+
+      await commitCurrentBatch();
+    } catch (error) {
+      if (!clientPermissionError) {
+        throw error;
+      }
+
+      try {
+        const fallback = await invokeServerBatchPurge(true);
+        if (fallback.serverPurgeCompleted) {
+          return {
+            batchId: cleanBatchId,
+            batchName,
+            purgedStudentsCount: fallback.serverStudentsCount,
+            purgedRequestsCount: fallback.serverRequestsCount,
+            purgedFirestoreDocs: Math.max(allDeleteRefs.length, fallback.serverCleanedDocs),
+            authDeletedCount: fallback.totalAuthDeleted,
+            authDeleted: fallback.serverStudentsCount === 0 ? true : fallback.allAuthDeleted,
+            authNotice: fallback.notice,
+          };
+        }
+      } catch {
+        // Fall through to structured permission diagnostic
+      }
+
+      handleFirestoreError(clientPermissionError, OperationType.DELETE, `batches/${cleanBatchId}`);
+    }
+
+    // Invoke server endpoint in bounded chunks to bulk-delete Firebase Auth credentials,
+    // recoveryChallenges, notification devices/inbox, and tgProfiles batch references.
+    let authDeletedCount = 0;
+    let authDeleted = true;
+    let authNotice: string | undefined;
+
+    try {
+      const serverRes = await invokeServerBatchPurge(false);
+      authDeletedCount = serverRes.totalAuthDeleted;
+      authDeleted = serverRes.allAuthDeleted;
+      authNotice = serverRes.notice;
+    } catch {
+      authDeleted = false;
+      authNotice =
+        'Portal records purged; could not reach backend server to finalize credential removal.';
+    }
+
+    return {
+      batchId: cleanBatchId,
+      batchName,
+      purgedStudentsCount: finalUidList.length,
+      purgedRequestsCount: purgedRequestIds.size,
+      purgedFirestoreDocs: allDeleteRefs.length,
+      authDeletedCount,
+      authDeleted: finalUidList.length === 0 ? true : authDeleted,
+      authNotice,
+    };
   },
 };

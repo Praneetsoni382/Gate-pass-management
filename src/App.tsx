@@ -820,6 +820,10 @@ export default function App() {
         batches={batches}
         hodUid={currentUser.uid}
         hodName={currentUser.displayName}
+        allUsers={allUsers}
+        invites={allInvites}
+        studentProfiles={allStudentProfiles}
+        allRequests={requests}
       />
       <ProfileSetupModal
         isOpen={isProfileModalOpen && !currentUser.profileCompleted}

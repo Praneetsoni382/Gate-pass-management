@@ -4,6 +4,7 @@ import {
   getDocs,
   query,
   where,
+  limit,
   writeBatch,
   serverTimestamp,
   onSnapshot,
@@ -60,6 +61,15 @@ export const batchService = {
         query(collection(db, BATCHES_COLLECTION), where('status', 'in', ['ACTIVE', 'ARCHIVED']))
       );
       if (!snap.empty) return;
+
+      const priorBatchEvents = await getDocs(
+        query(
+          collection(db, AUDIT_COLLECTION),
+          where('action', 'in', ['BATCH_CREATED', 'BATCH_PURGED']),
+          limit(1)
+        )
+      );
+      if (!priorBatchEvents.empty) return;
 
       const batch = writeBatch(db);
       const defaults = [

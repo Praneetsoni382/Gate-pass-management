@@ -992,3 +992,96 @@ describe('11. Hardened Authorization Contracts, Storage Privacy & Atomic Transit
   });
 });
 
+describe('12. HOD One-Go Academic Batch + All Students Permanent Purge Contract', () => {
+  it('permits HOD-only batch deletion and BATCH_PURGED audit action across rules & blueprint', () => {
+    expect(rulesText).toMatch(
+      /match \/batches\/\{batchId\}[\s\S]*allow delete: if isHOD\(\) && isValidId\(batchId\);/
+    );
+    expect(rulesText).toContain("'BATCH_PURGED'");
+    expect(blueprint.entities.AuditEvent.properties.action.enum).toContain('BATCH_PURGED');
+    expect(blueprint.entities.RecoveryRateLimit.properties.scope.enum).toContain('BATCH_PURGE');
+  });
+
+  it('wires purgeBatchAndAllStudentsByHOD and bulk server endpoint across service, server, and HOD UI', () => {
+    const authServiceText = fs.readFileSync(
+      path.join(rootDir, 'src/services/authService.ts'),
+      'utf8'
+    );
+    const serverRecoveryText = fs.readFileSync(
+      path.join(rootDir, 'server/recoveryService.ts'),
+      'utf8'
+    );
+    const batchModalText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/BatchManagementModal.tsx'),
+      'utf8'
+    );
+    const studentsViewText = fs.readFileSync(
+      path.join(rootDir, 'src/components/hod/StudentsManagementView.tsx'),
+      'utf8'
+    );
+
+    expect(authServiceText).toContain('purgeBatchAndAllStudentsByHOD');
+    expect(authServiceText).toContain('/api/recovery/purge-batch-auth-users');
+    expect(serverRecoveryText).toContain("router.post('/purge-batch-auth-users'");
+    expect(serverRecoveryText).toContain('adminRes.adminAuth.deleteUsers');
+    expect(batchModalText).toContain('purgeBatchAndAllStudentsByHOD');
+    expect(batchModalText).toContain('Purge Batch');
+    expect(batchModalText).toContain('Confirm Permanent Batch Purge');
+    expect(studentsViewText).toContain('purgeBatchAndAllStudentsByHOD');
+    expect(studentsViewText).toContain('Purge Batch');
+    expect(studentsViewText).toContain('Confirm Permanent Batch Purge');
+  });
+
+  it('excludes deleted batches from TG vault records when building TG views', async () => {
+    const { buildTGVaultRecords } = await import('./src/utils/vaultHelpers');
+    const tgUser = {
+      uid: 'tg_1',
+      loginId: 'sharma1234@tg.com',
+      role: 'TG' as const,
+      displayName: 'Prof. Sharma',
+      accountStatus: 'ACTIVE' as const,
+      profileCompleted: true,
+      mustChangePassword: false,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const tgProfiles = [
+      {
+        uid: 'tg_1',
+        loginId: 'sharma1234@tg.com',
+        fullName: 'Prof. Sharma',
+        contactNumber: '9876543210',
+        assignedBatchIds: ['batch_deleted', 'batch_active'],
+        createdAt: 1000,
+      },
+    ];
+    const tgDir = [
+      {
+        uid: 'tg_1',
+        loginId: 'sharma1234@tg.com',
+        fullName: 'Prof. Sharma',
+        contactNumber: '9876543210',
+        assignedBatchIds: ['batch_active'],
+        createdAt: 1000,
+      },
+    ];
+    const batches = [
+      {
+        id: 'batch_active',
+        name: '2025-29',
+        academicYear: '2025-2029',
+        departmentId: 'CSE',
+        status: 'ACTIVE' as const,
+        createdAt: 1000,
+        updatedAt: 1000,
+        createdBy: 'hod_1',
+      },
+    ];
+
+    const records = buildTGVaultRecords([tgUser], tgProfiles, tgDir, batches);
+    expect(records).toHaveLength(1);
+    expect(records[0].assignedBatchNames).toEqual(['2025-29']);
+  });
+});
+
+

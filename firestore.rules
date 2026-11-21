@@ -354,7 +354,7 @@ service cloud.firestore {
           'PASSWORD_RESET_COMPLETED', 'INVALID_RECOVERY_ATTEMPT',
           'REQUEST_CREATED', 'TG_APPROVED', 'TG_REJECTED',
           'HOD_APPROVED', 'HOD_REJECTED', 'PASS_EXPIRED',
-          'BATCH_CREATED', 'BATCH_ARCHIVED', 'CREDENTIALS_EXPORTED'
+          'BATCH_CREATED', 'BATCH_ARCHIVED', 'BATCH_PURGED', 'CREDENTIALS_EXPORTED'
         ]
         && isOptionalString(data, 'fromStatus', 0, 40)
         && isOptionalString(data, 'toStatus', 0, 40)
@@ -638,7 +638,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'academicYear', 'departmentId', 'status', 'updatedAt']);
 
-      allow delete: if false;
+      allow delete: if isHOD() && isValidId(batchId);
     }
 
     match /tgDirectory/{uid} {

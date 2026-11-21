@@ -1526,6 +1526,383 @@ function escapeEmailHtml(value: string): string {
     }
   });
 
+  // 5B. HOD-only Bulk Batch & Student Firebase Auth + server-side records permanent purge
+  router.post('/purge-batch-auth-users', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      res.status(401).json({ error: 'Missing Authorization Bearer ID token.' });
+      return;
+    }
+
+    const purgeBatchSchema = z
+      .object({
+        batchId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+        batchName: z.string().trim().min(1).max(60).optional(),
+        hodName: z.string().trim().min(1).max(100).optional(),
+        serverFullPurge: z.boolean().optional(),
+        purgedRequestsCount: z.number().int().min(0).max(100000).optional(),
+        studentUids: z
+          .array(z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/))
+          .max(1000),
+        studentLoginIds: z.array(z.string().trim().email().max(128)).max(1000).optional(),
+      })
+      .strict();
+
+    const parsed = purgeBatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid batch purge request payload.' });
+      return;
+    }
+
+    const {
+      batchId,
+      batchName,
+      hodName,
+      serverFullPurge = false,
+      purgedRequestsCount: clientRequestsCount = 0,
+      studentUids,
+      studentLoginIds = [],
+    } = parsed.data;
+    const adminRes = getAdminServices();
+    if (!adminRes.ok) {
+      res.json({
+        success: true,
+        authDeleted: false,
+        authDeletedCount: 0,
+        authFailedCount: 0,
+        cleanedServerRecordsCount: 0,
+        code: adminRes.code,
+        reason: adminRes.message,
+      });
+      return;
+    }
+
+    try {
+      const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+      const callerEmail = String(decoded.email || '').trim().toLowerCase();
+      const signInProvider = (decoded.firebase as { sign_in_provider?: string } | undefined)
+        ?.sign_in_provider;
+      if (
+        callerEmail !== FIXED_HOD_EMAIL ||
+        decoded.email_verified !== true ||
+        signInProvider !== 'password'
+      ) {
+        res.status(403).json({
+          error: 'Only the verified institutional HOD account may purge batch credentials.',
+        });
+        return;
+      }
+
+      if (
+        studentUids.includes(decoded.uid) ||
+        studentLoginIds.some((email) => email.trim().toLowerCase() === FIXED_HOD_EMAIL)
+      ) {
+        res.status(403).json({ error: 'Cannot delete the HOD administrator account.' });
+        return;
+      }
+
+      const [adminDoc, callerUserDoc] = await Promise.all([
+        adminRes.db.collection('admins').doc(decoded.uid).get(),
+        adminRes.db.collection('users').doc(decoded.uid).get(),
+      ]);
+      if (
+        !adminDoc.exists ||
+        !callerUserDoc.exists ||
+        callerUserDoc.data()?.role !== 'HOD' ||
+        callerUserDoc.data()?.accountStatus !== 'ACTIVE'
+      ) {
+        res.status(403).json({ error: 'Authoritative HOD admin verification failed.' });
+        return;
+      }
+
+      const purgeAllowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `batch_purge_${decoded.uid}`,
+        'BATCH_PURGE',
+        15
+      );
+      if (!purgeAllowed) {
+        res.status(429).json({
+          error: 'Too many batch purge operations in a short window. Wait 15 minutes and try again.',
+        });
+        return;
+      }
+
+      const normalizeBatch = (val: string) => val.trim().toLowerCase().replace(/[\s–—-]+/g, '');
+      const targetNorm = batchName ? normalizeBatch(batchName) : '';
+
+      const targetUidSet = new Set<string>(studentUids.filter((u) => u !== decoded.uid));
+      const targetEmailSet = new Set<string>(
+        studentLoginIds
+          .map((e) => e.trim().toLowerCase())
+          .filter((e) => e && e !== FIXED_HOD_EMAIL && /@sistec\.com$/i.test(e))
+      );
+
+      // Server-side discovery safeguard for any remaining student records tied to this batch
+      const [remProfilesSnap, remInvitesSnap, tgDirWithBatchSnap, tgProfWithBatchSnap] =
+        await Promise.all([
+          targetNorm
+            ? adminRes.db.collection('studentProfiles').get()
+            : adminRes.db.collection('studentProfiles').where('batchId', '==', batchId).get(),
+          targetNorm
+            ? adminRes.db.collection('invites').where('role', '==', 'STUDENT').get()
+            : adminRes.db
+                .collection('invites')
+                .where('batchId', '==', batchId)
+                .where('role', '==', 'STUDENT')
+                .get(),
+          adminRes.db
+            .collection('tgDirectory')
+            .where('assignedBatchIds', 'array-contains', batchId)
+            .get(),
+          adminRes.db
+            .collection('tgProfiles')
+            .where('assignedBatchIds', 'array-contains', batchId)
+            .get(),
+        ]);
+
+      const refsToDelete = new Map<string, FirebaseFirestore.DocumentReference>();
+      const deletedRequestIds = new Set<string>();
+      const uidsInOtherBatches = new Set<string>();
+      const loginsInOtherBatches = new Set<string>();
+
+      const batchDocRef = adminRes.db.collection('batches').doc(batchId);
+      const batchDocSnap = await batchDocRef.get();
+      const effectiveBatchName = String(
+        batchDocSnap.data()?.name || batchName || batchId
+      ).trim();
+      const effectiveNorm = effectiveBatchName ? normalizeBatch(effectiveBatchName) : targetNorm;
+      const batchStillExisted = batchDocSnap.exists;
+      if (batchDocSnap.exists) {
+        refsToDelete.set(batchDocRef.path, batchDocRef);
+      }
+
+      remProfilesSnap.docs.forEach((d) => {
+        const spBatchId = String(d.data()?.batchId || '').trim();
+        const spBatchName = String(d.data()?.batchName || '').trim();
+        const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+        const matchesBatch =
+          spBatchId === batchId ||
+          (effectiveNorm !== '' && normalizeBatch(spBatchName) === effectiveNorm);
+        if (matchesBatch) {
+          refsToDelete.set(d.ref.path, d.ref);
+          targetUidSet.add(d.id);
+          if (loginId && /@sistec\.com$/i.test(loginId)) targetEmailSet.add(loginId);
+        } else {
+          uidsInOtherBatches.add(d.id);
+          if (loginId) loginsInOtherBatches.add(loginId);
+        }
+      });
+
+      remInvitesSnap.docs.forEach((d) => {
+        const invBatchId = String(d.data()?.batchId || '').trim();
+        const invBatchName = String(d.data()?.batchName || '').trim();
+        const claimed = String(d.data()?.claimedByUid || '').trim();
+        const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
+        const matchesBatch =
+          invBatchId === batchId ||
+          (effectiveNorm !== '' && normalizeBatch(invBatchName) === effectiveNorm);
+        if (matchesBatch) {
+          refsToDelete.set(d.ref.path, d.ref);
+          if (claimed && claimed !== decoded.uid) targetUidSet.add(claimed);
+          if (loginId && /@sistec\.com$/i.test(loginId)) targetEmailSet.add(loginId);
+        } else {
+          if (claimed) uidsInOtherBatches.add(claimed);
+          if (loginId) loginsInOtherBatches.add(loginId);
+        }
+      });
+
+      if (effectiveBatchName) {
+        const extraReqsByBatch = await adminRes.db
+          .collection('gatePassRequests')
+          .where('academicBatch', '==', effectiveBatchName)
+          .get();
+        extraReqsByBatch.docs.forEach((d) => {
+          const sUid = String(d.data()?.studentUid || '').trim();
+          const sLogin = String(d.data()?.studentLoginId || '').trim().toLowerCase();
+          if (!uidsInOtherBatches.has(sUid) && !loginsInOtherBatches.has(sLogin)) {
+            refsToDelete.set(d.ref.path, d.ref);
+            deletedRequestIds.add(d.id);
+            if (sUid && sUid !== decoded.uid) targetUidSet.add(sUid);
+          }
+        });
+      }
+
+      // Verify none of the target UIDs belong to an HOD or TG account before purging
+      const candidateUids = Array.from(targetUidSet);
+      const verifiedStudentUids = new Set<string>();
+
+      for (let i = 0; i < candidateUids.length; i += 100) {
+        const chunk = candidateUids.slice(i, i + 100);
+        const userRefs = chunk.map((uid) => adminRes.db.collection('users').doc(uid));
+        const userSnaps = userRefs.length > 0 ? await adminRes.db.getAll(...userRefs) : [];
+        userSnaps.forEach((snap, idx) => {
+          const uid = chunk[idx];
+          if (!snap.exists) {
+            // User doc already deleted by client batch purge; safe to purge Auth/challenges/notifications
+            verifiedStudentUids.add(uid);
+            return;
+          }
+          const data = snap.data()!;
+          const role = String(data.role || '');
+          const loginId = String(data.loginId || '').trim().toLowerCase();
+          if (role === 'STUDENT' && loginId !== FIXED_HOD_EMAIL) {
+            verifiedStudentUids.add(uid);
+            refsToDelete.set(snap.ref.path, snap.ref);
+            refsToDelete.set(
+              adminRes.db.collection('studentProfiles').doc(uid).path,
+              adminRes.db.collection('studentProfiles').doc(uid)
+            );
+            refsToDelete.set(
+              adminRes.db.collection('studentRequestLocks').doc(uid).path,
+              adminRes.db.collection('studentRequestLocks').doc(uid)
+            );
+          }
+        });
+      }
+
+      // Resolve any remaining email-only Auth users (only @sistec.com, never HOD)
+      const candidateEmails = Array.from(targetEmailSet);
+      for (let i = 0; i < candidateEmails.length; i += 100) {
+        const emailChunk = candidateEmails
+          .slice(i, i + 100)
+          .filter((email) => email !== FIXED_HOD_EMAIL && /@sistec\.com$/i.test(email));
+        if (emailChunk.length === 0) continue;
+        const lookupRes = await adminRes.adminAuth.getUsers(
+          emailChunk.map((email) => ({ email }))
+        );
+        lookupRes.users.forEach((userRecord) => {
+          const authEmail = String(userRecord.email || '').trim().toLowerCase();
+          if (
+            userRecord.uid !== decoded.uid &&
+            authEmail !== FIXED_HOD_EMAIL &&
+            /@sistec\.com$/i.test(authEmail)
+          ) {
+            verifiedStudentUids.add(userRecord.uid);
+          }
+        });
+      }
+
+      const finalUids = Array.from(verifiedStudentUids);
+
+      // Collect any remaining recoveryChallenges and gatePassRequests for verified student UIDs
+      for (let i = 0; i < finalUids.length; i += 30) {
+        const uidChunk = finalUids.slice(i, i + 30);
+        const [challengesSnap, reqsSnap] = await Promise.all([
+          adminRes.db.collection('recoveryChallenges').where('uid', 'in', uidChunk).get(),
+          adminRes.db.collection('gatePassRequests').where('studentUid', 'in', uidChunk).get(),
+        ]);
+        challengesSnap.docs.forEach((d) => refsToDelete.set(d.ref.path, d.ref));
+        reqsSnap.docs.forEach((d) => {
+          refsToDelete.set(d.ref.path, d.ref);
+          deletedRequestIds.add(d.id);
+        });
+      }
+
+      // Commit Firestore deletions + strip purged batchId from TG directory & TG profiles
+      let cleanedServerRecordsCount = 0;
+      const allDeleteRefs = Array.from(refsToDelete.values());
+      for (let i = 0; i < allDeleteRefs.length; i += 400) {
+        const chunk = allDeleteRefs.slice(i, i + 400);
+        const batch = adminRes.db.batch();
+        chunk.forEach((ref) => batch.delete(ref));
+        await batch.commit();
+        cleanedServerRecordsCount += chunk.length;
+      }
+
+      const tgUpdateDocs = [...tgDirWithBatchSnap.docs, ...tgProfWithBatchSnap.docs];
+      for (let i = 0; i < tgUpdateDocs.length; i += 400) {
+        const chunk = tgUpdateDocs.slice(i, i + 400);
+        const batch = adminRes.db.batch();
+        chunk.forEach((d) => {
+          const existingIds = Array.isArray(d.data()?.assignedBatchIds)
+            ? (d.data().assignedBatchIds as string[])
+            : [];
+          const nextIds = existingIds.filter((id) => id !== batchId);
+          batch.update(d.ref, {
+            assignedBatchIds: nextIds,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        });
+        await batch.commit();
+      }
+
+      // Purge notifications, devices, and preferences for all purged students in bounded batches
+      for (let i = 0; i < finalUids.length; i += 10) {
+        const slice = finalUids.slice(i, i + 10);
+        const counts = await Promise.all(
+          slice.map((uid) => purgeUserNotificationRecords(adminRes.db, uid).catch(() => 0))
+        );
+        cleanedServerRecordsCount += counts.reduce((acc, n) => acc + n, 0);
+      }
+
+      // Bulk-delete Firebase Authentication accounts (max 1000 per deleteUsers call)
+      let authDeletedCount = 0;
+      let authFailedCount = 0;
+
+      for (let i = 0; i < finalUids.length; i += 1000) {
+        const uidChunk = finalUids.slice(i, i + 1000);
+        if (uidChunk.length === 0) continue;
+        const delResult = await adminRes.adminAuth.deleteUsers(uidChunk);
+        authDeletedCount += delResult.successCount;
+        for (const errItem of delResult.errors) {
+          const code = (errItem.error as { code?: string } | undefined)?.code;
+          if (code === 'auth/user-not-found') {
+            authDeletedCount += 1;
+          } else {
+            authFailedCount += 1;
+          }
+        }
+      }
+
+      const totalPurgedRequests = Math.max(clientRequestsCount, deletedRequestIds.size);
+
+      if (serverFullPurge || batchStillExisted) {
+        const auditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        await adminRes.db
+          .collection('gatePassAuditEvents')
+          .doc(auditId)
+          .set({
+            id: auditId,
+            requestId: batchId,
+            actorUid: decoded.uid,
+            actorRole: 'HOD',
+            actorName: (hodName || 'Dr. Vivek Sharma (HOD)').slice(0, 100),
+            action: 'BATCH_PURGED',
+            timestamp: FieldValue.serverTimestamp(),
+            metadata: {
+              batchId,
+              batchName: effectiveBatchName,
+              purgedStudentsCount: finalUids.length,
+              purgedRequestsCount: totalPurgedRequests,
+              purgedFirestoreDocs: cleanedServerRecordsCount,
+            },
+          });
+      }
+
+      res.json({
+        success: true,
+        serverPurgeCompleted: true,
+        authDeleted: authFailedCount === 0,
+        authDeletedCount,
+        authFailedCount,
+        cleanedServerRecordsCount,
+        purgedStudentsCount: finalUids.length,
+        purgedRequestsCount: totalPurgedRequests,
+      });
+    } catch (err) {
+      sendSafeRecoveryError(
+        res,
+        500,
+        'PURGE_BATCH_AUTH_USERS_FAILED',
+        'Failed to purge batch authentication credentials.',
+        'POST /api/recovery/purge-batch-auth-users',
+        err
+      );
+    }
+  });
+
   return router;
 }
 

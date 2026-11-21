@@ -12,6 +12,7 @@ import {
 import {
   AcademicBatch,
   AccountInvite,
+  GatePassRequest,
   StudentProfile,
   UserAccount,
 } from '../../types';
@@ -29,6 +30,7 @@ interface StudentsManagementViewProps {
   allUsers: UserAccount[];
   invites: AccountInvite[];
   studentProfiles: StudentProfile[];
+  allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
 }
@@ -38,6 +40,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   allUsers,
   invites,
   studentProfiles,
+  allRequests = [],
   hodUid,
   hodName,
 }) => {
@@ -46,11 +49,17 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   const [activeVaultStudent, setActiveVaultStudent] = useState<StudentVaultRecord | null>(null);
   const [isImportOpen, setIsImportOpen] = useState(false);
 
-  // Permanent purge state
+  // Permanent single-student purge state
   const [purgeConfirmTarget, setPurgeConfirmTarget] = useState<StudentVaultRecord | null>(null);
   const [purgeSubmitting, setPurgeSubmitting] = useState(false);
   const [purgeError, setPurgeError] = useState<string | null>(null);
   const [purgeSuccess, setPurgeSuccess] = useState<string | null>(null);
+
+  // Permanent whole-batch purge state
+  const [batchPurgeTarget, setBatchPurgeTarget] = useState<AcademicBatch | null>(null);
+  const [batchPurgeConfirmText, setBatchPurgeConfirmText] = useState('');
+  const [batchPurgeSubmitting, setBatchPurgeSubmitting] = useState(false);
+  const [batchPurgeError, setBatchPurgeError] = useState<string | null>(null);
 
   const effectiveBatchId =
     selectedBatchId && batches.some((b) => b.id === selectedBatchId)
@@ -63,6 +72,33 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     () => buildStudentVaultRecords(allUsers, invites, studentProfiles, batches),
     [allUsers, invites, studentProfiles, batches]
   );
+
+  const selectedBatchStudents = useMemo(() => {
+    if (!selectedBatch) return [];
+    const targetNorm = normalizeBatchMatch(selectedBatch.name);
+    return allStudentRecords.filter(
+      (s) =>
+        s.batchId === selectedBatch.id ||
+        (targetNorm !== '' && normalizeBatchMatch(s.batchName) === targetNorm)
+    );
+  }, [allStudentRecords, selectedBatch]);
+
+  const batchPurgeImpact = useMemo(() => {
+    if (!batchPurgeTarget) return { studentsCount: 0, requestsCount: 0 };
+    const targetNorm = normalizeBatchMatch(batchPurgeTarget.name);
+    const students = allStudentRecords.filter(
+      (s) =>
+        s.batchId === batchPurgeTarget.id ||
+        (targetNorm !== '' && normalizeBatchMatch(s.batchName) === targetNorm)
+    );
+    const stuUidSet = new Set(students.map((s) => s.uid));
+    const requests = allRequests.filter(
+      (r) =>
+        stuUidSet.has(r.studentUid) ||
+        (targetNorm !== '' && normalizeBatchMatch(r.academicBatch || '') === targetNorm)
+    );
+    return { studentsCount: students.length, requestsCount: requests.length };
+  }, [batchPurgeTarget, allStudentRecords, allRequests]);
 
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -115,10 +151,50 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     }
   };
 
+  const handleConfirmPurgeBatch = async () => {
+    if (!batchPurgeTarget) return;
+    if (batchPurgeConfirmText.trim() !== batchPurgeTarget.name.trim()) {
+      setBatchPurgeError(`Type "${batchPurgeTarget.name}" exactly to confirm permanent batch purge.`);
+      return;
+    }
+
+    setBatchPurgeError(null);
+    setPurgeError(null);
+    setPurgeSuccess(null);
+    setBatchPurgeSubmitting(true);
+
+    try {
+      const result = await authService.purgeBatchAndAllStudentsByHOD(batchPurgeTarget.id);
+      const authSuffix = result.authDeleted
+        ? 'All student sign-in credentials were also permanently removed.'
+        : 'All student records were deleted and sign-in access is permanently blocked.';
+      setPurgeSuccess(
+        `Permanently purged batch "${result.batchName}" — removed ${result.purgedStudentsCount} student(s), ${result.purgedRequestsCount} gate pass record(s), and ${result.purgedFirestoreDocs} database record(s). ${authSuffix}`
+      );
+      setBatchPurgeTarget(null);
+      setBatchPurgeConfirmText('');
+      setActiveVaultStudent(null);
+      setPurgeConfirmTarget(null);
+      const remaining = batches.find((b) => b.id !== result.batchId);
+      setSelectedBatchId(remaining?.id || '');
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : '';
+      if (raw.toLowerCase().includes('missing or insufficient permissions')) {
+        setBatchPurgeError(
+          'Missing or insufficient database permissions to delete this batch. Please deploy the updated database security rules to your project and try again.'
+        );
+      } else {
+        setBatchPurgeError(raw || 'Failed to permanently purge academic batch.');
+      }
+    } finally {
+      setBatchPurgeSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Top Batch Selection & Search Bar */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col md:flex-row md:items-end justify-between gap-4">
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="space-y-1.5 flex-1 max-w-xs">
           <label
             htmlFor="student-batch-select"
@@ -144,8 +220,8 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           </select>
         </div>
 
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 flex-1 justify-end">
-          <div className="relative flex-1 max-w-sm">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 flex-1 justify-end flex-wrap">
+          <div className="relative flex-1 min-w-[200px] max-w-sm">
             <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
             <input
               type="text"
@@ -166,6 +242,21 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
             <UserPlus className="w-4 h-4" />
             <span>Import Students</span>
           </button>
+          {selectedBatch && (
+            <button
+              type="button"
+              onClick={() => {
+                setBatchPurgeError(null);
+                setBatchPurgeConfirmText('');
+                setBatchPurgeTarget(selectedBatch);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-sm font-extrabold transition-colors whitespace-nowrap"
+              title={`Permanently purge batch ${selectedBatch.name} and all ${selectedBatchStudents.length} student(s)`}
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>Purge Batch</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -592,6 +683,113 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           </div>
         </div>
       )}
+      {/* Whole-Batch Permanent Purge Confirmation Modal */}
+      {batchPurgeTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl border border-rose-200">
+            <div className="bg-rose-700 text-white px-6 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="font-extrabold text-lg">Confirm Permanent Batch Purge</h3>
+              </div>
+              <button
+                type="button"
+                disabled={batchPurgeSubmitting}
+                onClick={() => setBatchPurgeTarget(null)}
+                className="p-1.5 rounded-lg text-rose-100 hover:text-white hover:bg-rose-800 disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-sm">
+              <p className="font-bold text-slate-900 text-base">
+                Permanently purge entire batch{' '}
+                <span className="text-rose-700">{batchPurgeTarget.name}</span>?
+              </p>
+
+              <div className="grid grid-cols-2 gap-3 bg-rose-50/70 border border-rose-200 rounded-xl p-3.5 text-xs">
+                <div>
+                  <span className="text-rose-700 font-bold block">Students to Remove</span>
+                  <span className="text-xl font-black text-rose-900 tabular-nums">
+                    {batchPurgeImpact.studentsCount}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-rose-700 font-bold block">Gate Passes to Remove</span>
+                  <span className="text-xl font-black text-rose-900 tabular-nums">
+                    {batchPurgeImpact.requestsCount}
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-slate-600 font-medium leading-relaxed">
+                This irreversibly deletes the academic batch along with every student belonging to it
+                — including their sign-in credentials, passwords, roster invites, profiles, photos,
+                active locks, notification devices, and all gate pass records from every HOD and TG
+                dashboard and history view.
+              </p>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="students-view-batch-purge-confirm"
+                  className="block text-xs font-extrabold text-slate-800"
+                >
+                  Type{' '}
+                  <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded border border-slate-300 text-rose-700">
+                    {batchPurgeTarget.name}
+                  </span>{' '}
+                  to confirm:
+                </label>
+                <input
+                  id="students-view-batch-purge-confirm"
+                  type="text"
+                  value={batchPurgeConfirmText}
+                  disabled={batchPurgeSubmitting}
+                  onChange={(e) => setBatchPurgeConfirmText(e.target.value)}
+                  placeholder={batchPurgeTarget.name}
+                  className="w-full px-3.5 py-2.5 border border-rose-300 rounded-xl bg-white text-slate-900 font-bold outline-none focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+
+              {batchPurgeError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-start gap-2 font-semibold">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{batchPurgeError}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={batchPurgeSubmitting}
+                  onClick={() => {
+                    setBatchPurgeTarget(null);
+                    setBatchPurgeConfirmText('');
+                    setBatchPurgeError(null);
+                  }}
+                  className="px-4 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-xl font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    batchPurgeSubmitting ||
+                    batchPurgeConfirmText.trim() !== batchPurgeTarget.name.trim()
+                  }
+                  onClick={handleConfirmPurgeBatch}
+                  className="px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white rounded-xl font-extrabold disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {batchPurgeSubmitting
+                    ? 'Purging Batch & Students…'
+                    : 'Confirm Permanent Batch Purge'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <ExcelImportModal
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}

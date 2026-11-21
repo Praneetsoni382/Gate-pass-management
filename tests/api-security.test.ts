@@ -76,6 +76,7 @@ describe('API Security Regression Suite (Express App Boundaries)', () => {
       { method: 'POST', path: '/api/push/test', body: {} },
       { method: 'POST', path: '/api/push/dispatch-event', body: { requestId: 'GP2026-AAAA1111', eventType: 'GATE_PASS_CREATED' } },
       { method: 'POST', path: '/api/recovery/purge-auth-user', body: { targetUid: 'stu_1', expectedRole: 'STUDENT' } },
+      { method: 'POST', path: '/api/recovery/purge-batch-auth-users', body: { batchId: 'batch_2025_29', studentUids: ['stu_1'] } },
     ];
 
     for (const ep of protectedEndpoints) {
