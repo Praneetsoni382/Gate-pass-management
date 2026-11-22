@@ -36,19 +36,36 @@ async function assertAuthorizedHOD(authContext: { uid: string; token?: Record<st
 
   const callerEmail = String(authContext.token?.email || '').trim().toLowerCase();
   const firebaseClaim = authContext.token?.firebase as { sign_in_provider?: string } | undefined;
-  if (callerEmail !== FIXED_HOD_EMAIL || firebaseClaim?.sign_in_provider !== 'password') {
+  if (firebaseClaim?.sign_in_provider !== 'password' || authContext.token?.email_verified !== true) {
     throw new HttpsError(
       'permission-denied',
       'Only the authorized institutional HOD account may execute this operation.'
     );
   }
 
-  const [adminDoc, userDoc] = await Promise.all([
+  const [primaryDoc, adminDoc, userDoc] = await Promise.all([
+    db.collection('admins').doc('primary').get(),
     db.collection('admins').doc(authContext.uid).get(),
     db.collection('users').doc(authContext.uid).get(),
   ]);
 
-  if (!adminDoc.exists || !userDoc.exists || userDoc.data()?.role !== 'HOD') {
+  if (!userDoc.exists || userDoc.data()?.role !== 'HOD' || userDoc.data()?.accountStatus !== 'ACTIVE') {
+    throw new HttpsError(
+      'permission-denied',
+      'Authoritative HOD admin record verification failed.'
+    );
+  }
+
+  if (primaryDoc.exists) {
+    const primaryUid = String(primaryDoc.data()?.uid || '').trim();
+    const primaryEmail = String(primaryDoc.data()?.email || '').trim().toLowerCase();
+    if (primaryUid !== authContext.uid || primaryEmail !== callerEmail) {
+      throw new HttpsError(
+        'permission-denied',
+        'Only the active authoritative institutional HOD account may execute this operation.'
+      );
+    }
+  } else if (callerEmail !== FIXED_HOD_EMAIL || !adminDoc.exists) {
     throw new HttpsError(
       'permission-denied',
       'Authoritative HOD admin record verification failed.'

@@ -6,10 +6,11 @@ import type { Firestore as AdminFirestore } from 'firebase-admin/firestore';
 import type { BatchResponse } from 'firebase-admin/messaging';
 import { z } from 'zod';
 import {
-  FIXED_HOD_EMAIL,
   enforceSharedRateLimit,
   getAdminServices,
   loadAppletConfig,
+  resolveAuthoritativeHod,
+  verifyAuthoritativeHodCaller,
 } from './adminFirebase.js';
 
 function sendPushError(
@@ -253,21 +254,8 @@ export function validateDispatchRequestEligibility(params: {
 }
 
 async function resolveAuthoritativeHodUid(db: AdminFirestore): Promise<string | null> {
-  const usersSnap = await db
-    .collection('users')
-    .where('role', '==', 'HOD')
-    .where('loginId', '==', FIXED_HOD_EMAIL)
-    .where('accountStatus', '==', 'ACTIVE')
-    .limit(5)
-    .get();
-
-  for (const docSnap of usersSnap.docs) {
-    const adminDoc = await db.collection('admins').doc(docSnap.id).get();
-    if (adminDoc.exists) {
-      return docSnap.id;
-    }
-  }
-  return null;
+  const hod = await resolveAuthoritativeHod(db);
+  return hod?.uid || null;
 }
 
 async function enforcePushTestRateLimit(db: AdminFirestore, uid: string): Promise<boolean> {
@@ -389,22 +377,17 @@ async function verifyCallerAuth(req: Request): Promise<
     }
 
     let isAuthoritativeHod = false;
-    if (
-      role === 'HOD' &&
-      email === FIXED_HOD_EMAIL &&
-      decoded.email_verified === true
-    ) {
-      const adminDoc = await adminRes.db.collection('admins').doc(decoded.uid).get();
-      isAuthoritativeHod = adminDoc.exists;
-    }
-
-    if (role === 'HOD' && !isAuthoritativeHod) {
-      return {
-        ok: false,
-        status: 403,
-        code: 'UNAUTHORIZED_HOD',
-        error: 'Unauthorized HOD identity.',
-      };
+    if (role === 'HOD') {
+      const hodCheck = await verifyAuthoritativeHodCaller(adminRes, decoded);
+      if (!hodCheck.ok) {
+        return {
+          ok: false,
+          status: hodCheck.status,
+          code: 'UNAUTHORIZED_HOD',
+          error: hodCheck.error,
+        };
+      }
+      isAuthoritativeHod = true;
     }
 
     return {

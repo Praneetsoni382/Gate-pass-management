@@ -10,6 +10,7 @@ import {
   getAdditionalUserInfo,
   deleteUser,
   updatePassword,
+  updateProfile,
   reauthenticateWithCredential,
   EmailAuthProvider,
   signOut,
@@ -236,6 +237,41 @@ async function getUserDocWithRetry(userRef: DocumentReference, retries = 2) {
   throw lastError;
 }
 
+async function getActiveAuthoritativeHodEmail(uid: string): Promise<string | null> {
+  const primaryRef = doc(db, ADMINS_COL, 'primary');
+  const primarySnap = await getDoc(primaryRef);
+  if (primarySnap.exists()) {
+    const data = primarySnap.data() || {};
+    const primaryUid = String(data.uid || '').trim();
+    const primaryEmail = String(data.email || '').trim().toLowerCase();
+    if (primaryUid !== uid || !primaryEmail) return null;
+    return primaryEmail;
+  }
+  const fbEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+  return fbEmail === FIXED_HOD_EMAIL ? FIXED_HOD_EMAIL : null;
+}
+
+async function requireActiveHodSession(): Promise<{
+  uid: string;
+  email: string;
+  displayName: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Only the authorized HOD account may perform this operation.');
+  }
+  const fbEmail = (user.email || '').trim().toLowerCase();
+  const activeEmail = await getActiveAuthoritativeHodEmail(user.uid);
+  if (!activeEmail || fbEmail !== activeEmail) {
+    throw new Error('Only the authorized HOD account may perform this operation.');
+  }
+  const userSnap = await getDoc(doc(db, USERS_COL, user.uid));
+  const displayName =
+    String(userSnap.data()?.displayName || user.displayName || '').trim().slice(0, 100) ||
+    'Dr. Vivek Sharma (HOD)';
+  return { uid: user.uid, email: activeEmail, displayName };
+}
+
 export const authService = {
   subscribeAuthState(
     callback: (result: AuthResolutionResult) => void
@@ -276,8 +312,18 @@ export const authService = {
       };
     }
 
-    // ── Fixed HOD Identity Path ────────────────────────────────────────────
-    if (email === FIXED_HOD_EMAIL) {
+    const userRef = doc(db, USERS_COL, fbUser.uid);
+    let userSnap;
+    try {
+      userSnap = await getUserDocWithRetry(userRef);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${USERS_COL}/${fbUser.uid}`);
+    }
+
+    const existingRole = userSnap.exists() ? String(userSnap.data()?.role || '') : '';
+
+    // ── Authoritative HOD Identity Path (admins/primary with FIXED_HOD_EMAIL bootstrap fallback) ──
+    if (email === FIXED_HOD_EMAIL || existingRole === 'HOD') {
       if (!fbUser.emailVerified) {
         return {
           user: null,
@@ -288,39 +334,108 @@ export const authService = {
         };
       }
 
-      const userRef = doc(db, USERS_COL, fbUser.uid);
+      const primaryRef = doc(db, ADMINS_COL, 'primary');
       const adminRef = doc(db, ADMINS_COL, fbUser.uid);
 
-      let userSnap;
+      let primarySnap;
+      let adminSnap;
       try {
-        userSnap = await getUserDocWithRetry(userRef);
+        [primarySnap, adminSnap] = await Promise.all([
+          getDoc(primaryRef),
+          getDoc(adminRef),
+        ]);
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `${USERS_COL}/${fbUser.uid}`);
+        handleFirestoreError(error, OperationType.GET, `${ADMINS_COL}/primary`);
+      }
+
+      if (primarySnap.exists()) {
+        const p = primarySnap.data() || {};
+        const primaryUid = String(p.uid || '').trim();
+        const primaryEmail = String(p.email || '').trim().toLowerCase();
+        if (primaryUid !== fbUser.uid || primaryEmail !== email) {
+          await signOut(auth);
+          return {
+            user: null,
+            error:
+              'Unauthorized HOD identity. Only the active authoritative HOD account may access HOD controls.',
+          };
+        }
+      } else if (email !== FIXED_HOD_EMAIL) {
+        await signOut(auth);
+        return {
+          user: null,
+          error:
+            'Unauthorized HOD identity. Only the authorized institutional HOD email may access HOD controls.',
+        };
       }
 
       if (userSnap.exists()) {
         const account = mapUserDoc(userSnap.data(), fbUser.uid);
+        if (account.role !== 'HOD') {
+          await signOut(auth);
+          return {
+            user: null,
+            error: 'Unauthorized HOD identity.',
+          };
+        }
         if (account.accountStatus === 'DISABLED') {
           await signOut(auth);
           return { user: null, error: 'This account is disabled.' };
         }
+
+        // Migrate legacy HOD session into admins/primary cleanly if missing
+        if (!primarySnap.exists() || !adminSnap.exists()) {
+          const syncBatch = writeBatch(db);
+          const resolvedName =
+            account.displayName?.trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+          if (!primarySnap.exists()) {
+            syncBatch.set(primaryRef, {
+              uid: fbUser.uid,
+              email,
+              displayName: resolvedName,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (!adminSnap.exists()) {
+            syncBatch.set(adminRef, {
+              uid: fbUser.uid,
+              email,
+              displayName: resolvedName,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await syncBatch.commit().catch(() => {});
+        }
+
         await batchService.seedDefaultBatchesIfEmpty(fbUser.uid);
         return { user: account };
       }
 
-      // First Password-based login for the fixed HOD email: initialize authoritative HOD records
-      const adminSnap = await getDoc(adminRef);
+      // First Password-based login for the HOD account: initialize authoritative HOD records
+      const displayName =
+        (fbUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
       const batch = writeBatch(db);
+      if (!primarySnap.exists()) {
+        batch.set(primaryRef, {
+          uid: fbUser.uid,
+          email,
+          displayName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       if (!adminSnap.exists()) {
         batch.set(adminRef, {
           uid: fbUser.uid,
           email,
+          displayName,
           createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
       }
 
-      const displayName =
-        (fbUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
       batch.set(userRef, {
         uid: fbUser.uid,
         loginId: email,
@@ -340,7 +455,7 @@ export const authService = {
         actorRole: 'HOD',
         actorName: displayName,
         action: 'ACCOUNT_PROVISIONED',
-        metadata: { source: 'FIXED_HOD_PASSWORD_AUTH' },
+        metadata: { source: 'AUTHORITATIVE_HOD_PASSWORD_AUTH' },
       });
       batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
@@ -356,14 +471,6 @@ export const authService = {
     }
 
     // ── Provisioned Student / TG Path ──────────────────────────────────────
-    const userRef = doc(db, USERS_COL, fbUser.uid);
-    let userSnap;
-    try {
-      userSnap = await getUserDocWithRetry(userRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `${USERS_COL}/${fbUser.uid}`);
-    }
-
     if (!userSnap.exists()) {
       await signOut(auth);
       return {
@@ -374,15 +481,6 @@ export const authService = {
     }
 
     const account = mapUserDoc(userSnap.data(), fbUser.uid);
-
-    // Block any stale/legacy non-FIXED_HOD_EMAIL document claiming HOD role
-    if (account.role === 'HOD') {
-      await signOut(auth);
-      return {
-        user: null,
-        error: 'Unauthorized HOD identity. Only the fixed institutional HOD email may access HOD controls.',
-      };
-    }
 
     if (account.accountStatus === 'DISABLED') {
       await signOut(auth);
@@ -440,32 +538,269 @@ export const authService = {
     }
   },
 
-  async sendHodPasswordReset(emailInput: string): Promise<{ sent: boolean; error?: string }> {
+  async requestHodPasswordReset(
+    emailInput: string
+  ): Promise<{ sent: boolean; message: string; error?: string }> {
     const cleanEmail = emailInput.trim().toLowerCase();
-    if (cleanEmail !== FIXED_HOD_EMAIL) {
-      return {
-        sent: false,
-        error:
-          'Direct email password reset is available only for the registered institutional HOD email address.',
-      };
-    }
+    const neutralMsg =
+      'If this email matches the registered institutional HOD account, password reset instructions have been sent.';
+    const currentOrigin =
+      typeof window !== 'undefined' ? window.location.origin : `https://${FIREBASE_AUTH_DOMAIN}`;
+
     try {
-      await sendPasswordResetEmail(auth, cleanEmail);
-      return { sent: true };
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/user-not-found') {
+      const resp = await fetch('/api/recovery/hod-forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          origin: currentOrigin,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
         return {
           sent: false,
-          error:
-            'The registered HOD account could not be located for password reset. Contact your system administrator.',
+          message: '',
+          error: String(data.error || 'Could not process password reset request.'),
+        };
+      }
+      if (data.deliveryMode === 'FIREBASE_CLIENT_RESET' || data.adminSdkConfigured === false) {
+        if (data.deliveryMode === 'FIREBASE_CLIENT_RESET' || cleanEmail === FIXED_HOD_EMAIL) {
+          await sendPasswordResetEmail(auth, cleanEmail).catch(() => {});
+        }
+        return {
+          sent: true,
+          message: String(data.message || neutralMsg),
         };
       }
       return {
+        sent: true,
+        message: String(data.message || neutralMsg),
+      };
+    } catch {
+      if (cleanEmail === FIXED_HOD_EMAIL) {
+        try {
+          await sendPasswordResetEmail(auth, cleanEmail);
+          return { sent: true, message: neutralMsg };
+        } catch (err: unknown) {
+          return {
+            sent: false,
+            message: '',
+            error: formatUserErrorMessage(err, 'Failed to send password reset email.'),
+          };
+        }
+      }
+      return {
         sent: false,
-        error: formatUserErrorMessage(err, 'Failed to send password reset email.'),
+        message: '',
+        error: 'Could not reach the server to process password recovery.',
       };
     }
+  },
+
+  async sendHodPasswordReset(emailInput: string): Promise<{ sent: boolean; error?: string }> {
+    const res = await this.requestHodPasswordReset(emailInput);
+    return { sent: res.sent, error: res.error };
+  },
+
+  async updateHodDisplayName(uid: string, newDisplayName: string): Promise<{ displayName: string }> {
+    const session = await requireActiveHodSession();
+    if (session.uid !== uid) {
+      throw new Error('Only the active authorized HOD account may update HOD profile details.');
+    }
+
+    const cleanName = newDisplayName.trim().slice(0, 100);
+    if (cleanName.length < 2) {
+      throw new Error('Display name must be at least 2 characters.');
+    }
+
+    if (auth.currentUser && auth.currentUser.uid === uid) {
+      await updateProfile(auth.currentUser, { displayName: cleanName }).catch(() => {});
+    }
+
+    const primaryRef = doc(db, ADMINS_COL, 'primary');
+    const primarySnap = await getDoc(primaryRef);
+    const batch = writeBatch(db);
+
+    batch.update(doc(db, USERS_COL, uid), {
+      displayName: cleanName,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (primarySnap.exists()) {
+      batch.update(primaryRef, {
+        displayName: cleanName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const audit = buildAuditEventDoc({
+      actorUid: uid,
+      actorRole: 'HOD',
+      actorName: cleanName,
+      action: 'HOD_PROFILE_UPDATED',
+      metadata: { displayName: cleanName },
+    });
+    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${USERS_COL}/${uid}`);
+    }
+
+    return { displayName: cleanName };
+  },
+
+  extractHodEmailVerificationToken(rawUrl: string): {
+    token: string;
+    newEmail?: string;
+    uid?: string;
+  } | null {
+    const normalized = this.normalizeFirebaseVerificationUrl(rawUrl);
+    if (!normalized) return null;
+    try {
+      const parsed = new URL(normalized);
+      const token = (parsed.searchParams.get('token') || '').trim();
+      const isHodVerify =
+        parsed.searchParams.get('hodEmailVerify') === '1' ||
+        Boolean(parsed.searchParams.get('newEmail'));
+      if (token && isHodVerify) {
+        return {
+          token,
+          newEmail: (parsed.searchParams.get('newEmail') || '').trim().toLowerCase() || undefined,
+          uid: (parsed.searchParams.get('uid') || '').trim() || undefined,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
+  async sendHodEmailVerification(
+    newEmail: string
+  ): Promise<{ sent: boolean; sentTo: string; provider?: string }> {
+    const session = await requireActiveHodSession();
+    const cleanNewEmail = newEmail.trim().toLowerCase();
+
+    if (!cleanNewEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+      throw new Error('Enter a valid new email address for the HOD account.');
+    }
+    if (/@(sistec|tg)\.com$/i.test(cleanNewEmail)) {
+      throw new Error('Student (@sistec.com) and TG (@tg.com) IDs cannot be used as the HOD login email.');
+    }
+    if (cleanNewEmail === session.email) {
+      throw new Error('The entered email is already your active HOD login email.');
+    }
+
+    const currentOrigin =
+      typeof window !== 'undefined' ? window.location.origin : `https://${FIREBASE_AUTH_DOMAIN}`;
+    const idToken = await auth.currentUser!.getIdToken();
+
+    const resp = await fetch('/api/recovery/send-hod-email-verification', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        newEmail: cleanNewEmail,
+        origin: currentOrigin,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      if (resp.status === 503 && data.code) {
+        throw new BackendConfigurationError(
+          String(data.code),
+          String(data.error || 'Email verification service is not configured on the server.'),
+          Array.isArray(data.missingConfig) ? data.missingConfig : []
+        );
+      }
+      throw new Error(String(data.error || 'Failed to dispatch HOD verification email.'));
+    }
+
+    return {
+      sent: true,
+      sentTo: String(data.sentTo || cleanNewEmail).trim().toLowerCase(),
+      provider: typeof data.provider === 'string' ? data.provider : undefined,
+    };
+  },
+
+  async confirmHodEmailChange(params: {
+    newEmail: string;
+    verificationUrl: string;
+    uid?: string;
+  }): Promise<{ ok: true; uid: string; newEmail: string; requiresRelogin: boolean }> {
+    const session = await requireActiveHodSession();
+    const cleanUrl = this.normalizeFirebaseVerificationUrl(params.verificationUrl);
+    const parsed = this.extractHodEmailVerificationToken(cleanUrl);
+    if (!parsed) {
+      throw new Error(
+        'Invalid HOD email verification link. Open the link directly from your new email inbox or paste the full verification URL.'
+      );
+    }
+    if (parsed.uid && parsed.uid !== session.uid) {
+      throw new Error('This verification link belongs to a different institutional account.');
+    }
+
+    const cleanNewEmail = (params.newEmail || parsed.newEmail || '').trim().toLowerCase();
+    if (!cleanNewEmail) {
+      throw new Error('New HOD email address is required to complete verification.');
+    }
+
+    const idToken = await auth.currentUser!.getIdToken();
+    const resp = await fetch('/api/recovery/confirm-hod-email-change', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        token: parsed.token,
+        newEmail: cleanNewEmail,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      if (resp.status === 503 && data.code) {
+        throw new BackendConfigurationError(
+          String(data.code),
+          String(data.error || 'Server credentials are not configured.'),
+          Array.isArray(data.missingConfig) ? data.missingConfig : []
+        );
+      }
+      throw new Error(String(data.error || 'Failed to verify and update HOD email.'));
+    }
+
+    let requiresRelogin = false;
+    try {
+      if (auth.currentUser) {
+        await auth.currentUser.reload();
+        await auth.currentUser.getIdToken(true);
+        const refreshedEmail = (auth.currentUser.email || '').trim().toLowerCase();
+        if (refreshedEmail !== cleanNewEmail) {
+          requiresRelogin = true;
+        }
+      } else {
+        requiresRelogin = true;
+      }
+    } catch {
+      requiresRelogin = true;
+    }
+
+    if (requiresRelogin) {
+      clearPhotoCache();
+      await signOut(auth).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      uid: String(data.uid || session.uid),
+      newEmail: cleanNewEmail,
+      requiresRelogin,
+    };
   },
 
   async resendVerificationEmail(): Promise<{ sent: boolean; error?: string }> {
@@ -1507,9 +1842,7 @@ export const authService = {
     authDisabledError?: string;
     partialRateLimitError?: string;
   }> {
-    if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
-      throw new Error('Only the authorized HOD account may provision student or TG accounts.');
-    }
+    await requireActiveHodSession();
 
     const CHUNK_SIZE = 35;
     const shouldPersistBuffer = params.useIndexedDbBuffer !== false;
@@ -2056,12 +2389,10 @@ export const authService = {
     targetUid: string;
     expectedRole: 'STUDENT' | 'TG';
   }): Promise<PurgeUserResult> {
-    if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
-      throw new Error('Only the authorized HOD account may permanently purge user accounts.');
-    }
+    const hodSession = await requireActiveHodSession();
 
     const targetUid = params.targetUid.trim();
-    if (!targetUid || targetUid === auth.currentUser.uid) {
+    if (!targetUid || targetUid === hodSession.uid) {
       throw new Error('The authorized HOD administrator account cannot be purged.');
     }
 
@@ -2082,7 +2413,7 @@ export const authService = {
     const targetLoginId = String(userData.loginId || '').trim().toLowerCase();
     const targetName = String(userData.displayName || targetLoginId || 'User');
 
-    if (actualRole === 'HOD' || targetLoginId === FIXED_HOD_EMAIL) {
+    if (actualRole === 'HOD' || targetLoginId === hodSession.email || targetLoginId === FIXED_HOD_EMAIL) {
       throw new Error('The authorized HOD administrator account cannot be purged.');
     }
     if (actualRole !== params.expectedRole) {
@@ -2159,7 +2490,7 @@ export const authService = {
     }
 
     const hodName =
-      (auth.currentUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+      (auth.currentUser?.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
     const allRefs = Array.from(refsToDelete.values());
 
     let batch = writeBatch(db);
@@ -2186,7 +2517,7 @@ export const authService = {
 
     const audit = buildAuditEventDoc({
       requestId: targetUid,
-      actorUid: auth.currentUser.uid,
+      actorUid: auth.currentUser!.uid,
       actorRole: 'HOD',
       actorName: hodName,
       action: params.expectedRole === 'STUDENT' ? 'STUDENT_PURGED' : 'TG_PURGED',
@@ -2207,7 +2538,7 @@ export const authService = {
     let authDeleted = false;
     let authNotice: string | undefined;
     try {
-      const idToken = await auth.currentUser.getIdToken();
+      const idToken = await auth.currentUser!.getIdToken();
       const resp = await fetch('/api/recovery/purge-auth-user', {
         method: 'POST',
         headers: {
@@ -2265,9 +2596,7 @@ export const authService = {
    * credentials, server recovery challenges, and notification devices/records.
    */
   async purgeBatchAndAllStudentsByHOD(batchId: string): Promise<PurgeBatchResult> {
-    if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
-      throw new Error('Only the authorized HOD account may permanently purge an academic batch.');
-    }
+    const hodSession = await requireActiveHodSession();
 
     const cleanBatchId = batchId.trim();
     if (!cleanBatchId) {
@@ -2362,7 +2691,7 @@ export const authService = {
 
     const verifiedStudentUids = new Set<string>();
     const verifiedLoginIds = new Set<string>(candidateLoginIds);
-    const nonStudentUids = new Set<string>([auth.currentUser.uid]);
+    const nonStudentUids = new Set<string>([auth.currentUser!.uid]);
 
     studentUsersSnap.docs.forEach((d) => {
       const data = d.data();
@@ -2370,7 +2699,11 @@ export const authService = {
       const loginId = String(data.loginId || '').trim().toLowerCase();
       const inviteId = String(data.inviteId || '').trim();
 
-      if (loginId === FIXED_HOD_EMAIL || uid === auth.currentUser?.uid) {
+      if (
+        loginId === hodSession.email ||
+        loginId === FIXED_HOD_EMAIL ||
+        uid === hodSession.uid
+      ) {
         nonStudentUids.add(uid);
         return;
       }
@@ -2443,12 +2776,12 @@ export const authService = {
     }
 
     const hodName =
-      (auth.currentUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+      (auth.currentUser?.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
     const allDeleteRefs = Array.from(refsToDelete.values());
 
     const finalUidList = Array.from(verifiedStudentUids);
     const finalLoginList = Array.from(verifiedLoginIds).filter(
-      (email) => email && email !== FIXED_HOD_EMAIL
+      (email) => email && email !== hodSession.email && email !== FIXED_HOD_EMAIL
     );
 
     const invokeServerBatchPurge = async (serverFullPurge: boolean) => {
@@ -2596,7 +2929,7 @@ export const authService = {
 
       const audit = buildAuditEventDoc({
         requestId: cleanBatchId,
-        actorUid: auth.currentUser.uid,
+        actorUid: auth.currentUser!.uid,
         actorRole: 'HOD',
         actorName: hodName,
         action: 'BATCH_PURGED',
@@ -2677,11 +3010,9 @@ export const authService = {
    * Student accounts, historical completed passes, and the HOD account are preserved.
    */
   async purgeAllTGsByHOD(): Promise<PurgeAllTGsResult> {
-    if (!auth.currentUser || (auth.currentUser.email || '').toLowerCase() !== FIXED_HOD_EMAIL) {
-      throw new Error('Only the authorized HOD account may permanently delete all Teacher Guardians.');
-    }
+    const hodSession = await requireActiveHodSession();
 
-    const hodUid = auth.currentUser.uid;
+    const hodUid = hodSession.uid;
     let tgUsersSnap;
     let tgInvitesSnap;
     let tgProfilesSnap;
@@ -2708,7 +3039,7 @@ export const authService = {
     tgUsersSnap.docs.forEach((d) => {
       const uid = d.id;
       const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
-      if (uid === hodUid || loginId === FIXED_HOD_EMAIL) return;
+      if (uid === hodUid || loginId === hodSession.email || loginId === FIXED_HOD_EMAIL) return;
       refsToDelete.set(d.ref.path, d.ref);
       verifiedTgUids.add(uid);
       if (loginId) verifiedLoginIds.add(loginId);
@@ -2717,7 +3048,7 @@ export const authService = {
     tgInvitesSnap.docs.forEach((d) => {
       const claimed = String(d.data()?.claimedByUid || '').trim();
       const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
-      if (claimed === hodUid || loginId === FIXED_HOD_EMAIL) return;
+      if (claimed === hodUid || loginId === hodSession.email || loginId === FIXED_HOD_EMAIL) return;
       refsToDelete.set(d.ref.path, d.ref);
       if (claimed) verifiedTgUids.add(claimed);
       if (loginId) verifiedLoginIds.add(loginId);
@@ -2726,7 +3057,7 @@ export const authService = {
     tgProfilesSnap.docs.forEach((d) => {
       const uid = d.id;
       const loginId = String(d.data()?.loginId || '').trim().toLowerCase();
-      if (uid === hodUid || loginId === FIXED_HOD_EMAIL) return;
+      if (uid === hodUid || loginId === hodSession.email || loginId === FIXED_HOD_EMAIL) return;
       refsToDelete.set(d.ref.path, d.ref);
       verifiedTgUids.add(uid);
       if (loginId) verifiedLoginIds.add(loginId);
@@ -2779,11 +3110,11 @@ export const authService = {
     }
 
     const hodName =
-      (auth.currentUser.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+      (auth.currentUser?.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
     const allDeleteRefs = Array.from(refsToDelete.values());
     const finalUidList = Array.from(verifiedTgUids).filter((uid) => uid && uid !== hodUid);
     const finalLoginList = Array.from(verifiedLoginIds).filter(
-      (email) => email && email !== FIXED_HOD_EMAIL
+      (email) => email && email !== hodSession.email && email !== FIXED_HOD_EMAIL
     );
 
     const invokeServerTgPurge = async (serverFullPurge: boolean) => {

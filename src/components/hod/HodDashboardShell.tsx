@@ -80,6 +80,7 @@ interface HodDashboardShellProps {
   onLoadMoreLogs?: () => void;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
+  onOpenEditProfile?: () => void;
 }
 
 export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
@@ -121,6 +122,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   onLoadMoreLogs,
   notificationBell,
   notificationBanner,
+  onOpenEditProfile,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
@@ -245,7 +247,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           })}
       </nav>
 
-      {/* Bottom Profile Card + Logout */}
+      {/* Bottom Profile Card + Edit Profile + Logout */}
       <div className="p-3.5 border-t border-white/10 space-y-2.5">
         <div className="bg-white/[0.1] border border-white/15 rounded-2xl p-3.5 flex items-center gap-3">
           <div className="w-10 h-10 rounded-full bg-white text-[#1768eb] flex items-center justify-center shrink-0 shadow-sm">
@@ -258,9 +260,23 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
             <span className="text-[15px] font-extrabold text-white block mt-1 truncate">
               {currentUser.displayName}
             </span>
-            <span className="text-xs text-blue-100/90 font-bold block">(HOD)</span>
+            <span className="text-xs text-blue-100/90 font-bold block truncate">{currentUser.loginId}</span>
           </div>
         </div>
+
+        {onOpenEditProfile && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenEditProfile();
+              setMobileMenuOpen(false);
+            }}
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-white/15 hover:bg-white/25 text-white text-sm font-extrabold transition-colors"
+          >
+            <User className="w-4 h-4 text-[#FFBE16]" />
+            <span>Edit Profile</span>
+          </button>
+        )}
 
         <button
           type="button"

@@ -208,18 +208,18 @@ export function LoginPage({
       return;
     }
 
-    // HOD uses built-in Firebase password reset directly to FIXED_HOD_EMAIL
-    if (target === FIXED_HOD_EMAIL) {
+    // HOD uses built-in HOD Password Reset flow
+    if (target !== FIXED_HOD_EMAIL && /@(sistec|tg)\.com$/i.test(target)) {
+      // Proceed to Student/TG recovery flow below
+    } else {
       setResetLoading(true);
-      const res = await authService.sendHodPasswordReset(target);
+      const res = await authService.requestHodPasswordReset(target);
       setResetLoading(false);
       if (res.sent) {
-        setResetSuccess(
-          `Password reset link sent to ${FIXED_HOD_EMAIL}. Click the link in your inbox or paste the reset URL below.`
-        );
+        setResetSuccess(res.message);
       } else {
         setResetError(
-          formatUserErrorMessage(res.error, 'Could not send HOD reset email.')
+          formatUserErrorMessage(res.error, 'Could not process HOD password reset request.')
         );
       }
       return;

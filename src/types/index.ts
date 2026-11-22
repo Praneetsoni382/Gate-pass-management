@@ -155,6 +155,8 @@ export interface AuditEvent {
     | 'PROVISIONING_FAILED'
     | 'PASSWORD_CHANGED'
     | 'HOD_PASSWORD_RESET'
+    | 'HOD_PROFILE_UPDATED'
+    | 'HOD_EMAIL_CHANGED'
     | 'TG_DEACTIVATED'
     | 'TG_DELETED'
     | 'STUDENT_PURGED'

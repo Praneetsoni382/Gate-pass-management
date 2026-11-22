@@ -33,11 +33,29 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function hasPrimaryAdmin() {
+      return exists(/databases/$(database)/documents/admins/primary);
+    }
+
+    function getPrimaryAdmin() {
+      return get(/databases/$(database)/documents/admins/primary).data;
+    }
+
+    function isPrimaryAdminEmailMatch(email) {
+      return (hasPrimaryAdmin() && getPrimaryAdmin().email == email)
+        || email == 'praneetsoni20480@gmail.com'
+        || (hasUserDoc() && getUserData().role == 'HOD' && (getUserData().loginId == email || getUserData().recoveryEmail == email));
+    }
+
     function isBootstrappedAdmin() {
       return isSignedIn()
-        && request.auth.token.email == 'praneetsoni20480@gmail.com'
-        && request.auth.token.email_verified == true
-        && (!hasUserDoc() || getUserData().accountStatus == 'ACTIVE');
+        && (!hasUserDoc() || getUserData().accountStatus == 'ACTIVE')
+        && (
+          (hasPrimaryAdmin() && getPrimaryAdmin().uid == request.auth.uid) ||
+          (hasUserDoc() && getUserData().role == 'HOD') ||
+          request.auth.token.email == 'praneetsoni20480@gmail.com' ||
+          (hasPrimaryAdmin() && getPrimaryAdmin().email == request.auth.token.email)
+        );
     }
 
     function isAdmin() {
@@ -166,10 +184,12 @@ service cloud.firestore {
 
     function isValidAdminUser(data) {
       return data.keys().hasAll(['uid', 'email', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 128
-        && data.createdAt is timestamp;
+        && isOptionalString(data, 'displayName', 2, 100)
+        && data.createdAt is timestamp
+        && isOptionalTimestamp(data, 'updatedAt');
     }
 
     function isValidAccountInvite(data) {
@@ -409,7 +429,8 @@ service cloud.firestore {
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
         && data.action in [
           'ACCOUNT_PROVISIONED', 'PROVISIONING_FAILED', 'PASSWORD_CHANGED',
-          'HOD_PASSWORD_RESET', 'TG_DEACTIVATED', 'TG_DELETED',
+          'HOD_PASSWORD_RESET', 'HOD_PROFILE_UPDATED', 'HOD_EMAIL_CHANGED',
+          'TG_DEACTIVATED', 'TG_DELETED',
           'STUDENT_PURGED', 'TG_PURGED', 'ALL_TGS_PURGED',
           'PROFILE_COMPLETED', 'RECOVERY_EMAIL_LINKED',
           'RECOVERY_EMAIL_VERIFIED',
@@ -544,12 +565,21 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(uid)
         && isValidAdminUser(incoming())
-        && incoming().uid == uid
         && incoming().createdAt == request.time
-        && uid == request.auth.uid
         && isBootstrappedAdmin()
+        && incoming().uid == request.auth.uid
+        && (uid == request.auth.uid || uid == 'primary')
         && incoming().email == request.auth.token.email;
-      allow update, delete: if false;
+      allow update: if isHOD()
+        && uid == 'primary'
+        && isValidAdminUser(incoming())
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
     }
 
     match /users/{uid} {
@@ -576,7 +606,7 @@ service cloud.firestore {
             && isBootstrappedAdmin()
             && incoming().role == 'HOD'
             && incoming().accountStatus == 'ACTIVE'
-            && incoming().loginId == 'praneetsoni20480@gmail.com'
+            && incoming().loginId == request.auth.token.email
           )
         );
 
@@ -595,6 +625,15 @@ service cloud.firestore {
             && incoming().role == existing().role
             && incoming().role in ['TG', 'STUDENT']
             && incoming().diff(existing()).affectedKeys().hasOnly(['accountStatus', 'updatedAt'])
+          ) ||
+          // HOD-only self Display Name update (Student & TG remain permanently locked)
+          (
+            isHOD()
+            && request.auth.uid == uid
+            && existing().role == 'HOD'
+            && incoming().role == 'HOD'
+            && incoming().accountStatus == 'ACTIVE'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
           ) ||
           // Gate 1: Mandatory first-login password change (`mustChangePassword: true -> false`)
           (
@@ -623,7 +662,7 @@ service cloud.firestore {
             && incoming().recoveryEmail is string
             && incoming().recoveryEmail.size() >= 5
             && !incoming().recoveryEmail.matches('.*@(sistec|tg)\\.com$')
-            && incoming().recoveryEmail != 'praneetsoni20480@gmail.com'
+            && !isPrimaryAdminEmailMatch(incoming().recoveryEmail)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'profileCompleted', 'recoveryEmail', 'recoveryEmailVerified', 'updatedAt'
             ])
@@ -766,7 +805,7 @@ service cloud.firestore {
         && incoming().recoveryEmail is string
         && incoming().recoveryEmail.size() >= 5
         && !incoming().recoveryEmail.matches('.*@(sistec|tg)\\.com$')
-        && incoming().recoveryEmail != 'praneetsoni20480@gmail.com'
+        && !isPrimaryAdminEmailMatch(incoming().recoveryEmail)
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'fullName', 'contactNumber', 'recoveryEmail', 'recoveryEmailVerified', 'profileCompletedAt', 'updatedAt'
         ]);
@@ -807,7 +846,7 @@ service cloud.firestore {
         && incoming().recoveryEmail is string
         && incoming().recoveryEmail.size() >= 5
         && !incoming().recoveryEmail.matches('.*@(sistec|tg)\\.com$')
-        && incoming().recoveryEmail != 'praneetsoni20480@gmail.com'
+        && !isPrimaryAdminEmailMatch(incoming().recoveryEmail)
         && incoming().profileCompletedAt == request.time
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time

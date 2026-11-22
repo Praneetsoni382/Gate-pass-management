@@ -257,7 +257,150 @@ export type SharedRateLimitScope =
   | 'PROVISION_CHUNK'
   | 'PUSH_REGISTER'
   | 'PUSH_TEST'
-  | 'PUSH_DISPATCH';
+  | 'PUSH_DISPATCH'
+  | 'HOD_EMAIL_CHANGE'
+  | 'HOD_FORGOT_PASSWORD';
+
+export interface AuthoritativeHodRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  source: 'PRIMARY_DOC' | 'LEGACY_FALLBACK';
+}
+
+export async function resolveAuthoritativeHod(
+  db: AdminFirestore
+): Promise<AuthoritativeHodRecord | null> {
+  const primarySnap = await db.collection('admins').doc('primary').get();
+  if (primarySnap.exists) {
+    const p = primarySnap.data() || {};
+    const uid = String(p.uid || '').trim();
+    const email = String(p.email || '').trim().toLowerCase();
+    if (!uid || !email) return null;
+
+    const userSnap = await db.collection('users').doc(uid).get();
+    if (userSnap.exists) {
+      const u = userSnap.data() || {};
+      if (u.role !== 'HOD' || u.accountStatus !== 'ACTIVE') {
+        return null;
+      }
+    }
+
+    const displayName =
+      String(p.displayName || userSnap.data()?.displayName || 'Dr. Vivek Sharma (HOD)').trim() ||
+      'Dr. Vivek Sharma (HOD)';
+
+    return {
+      uid,
+      email,
+      displayName,
+      source: 'PRIMARY_DOC',
+    };
+  }
+
+  // Legacy/bootstrap fallback before admins/primary exists
+  const usersSnap = await db
+    .collection('users')
+    .where('role', '==', 'HOD')
+    .where('loginId', '==', FIXED_HOD_EMAIL)
+    .where('accountStatus', '==', 'ACTIVE')
+    .limit(5)
+    .get();
+
+  for (const docSnap of usersSnap.docs) {
+    const adminDoc = await db.collection('admins').doc(docSnap.id).get();
+    if (adminDoc.exists) {
+      return {
+        uid: docSnap.id,
+        email: FIXED_HOD_EMAIL,
+        displayName: String(docSnap.data()?.displayName || 'Dr. Vivek Sharma (HOD)'),
+        source: 'LEGACY_FALLBACK',
+      };
+    }
+  }
+
+  return null;
+}
+
+export async function verifyAuthoritativeHodCaller(
+  adminRes: Extract<AdminResolution, { ok: true }>,
+  decoded: {
+    uid: string;
+    email?: string;
+    email_verified?: boolean;
+    firebase?: { sign_in_provider?: string };
+  }
+): Promise<
+  | { ok: true; uid: string; email: string; displayName: string }
+  | { ok: false; status: number; error: string }
+> {
+  const callerEmail = String(decoded.email || '').trim().toLowerCase();
+  const signInProvider = decoded.firebase?.sign_in_provider;
+  if (signInProvider !== 'password' || decoded.email_verified !== true || !callerEmail) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Only a verified password-authenticated institutional HOD session is permitted.',
+    };
+  }
+
+  const [primaryDoc, adminDoc, callerUserDoc] = await Promise.all([
+    adminRes.db.collection('admins').doc('primary').get(),
+    adminRes.db.collection('admins').doc(decoded.uid).get(),
+    adminRes.db.collection('users').doc(decoded.uid).get(),
+  ]);
+
+  if (
+    !callerUserDoc.exists ||
+    callerUserDoc.data()?.role !== 'HOD' ||
+    callerUserDoc.data()?.accountStatus !== 'ACTIVE'
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Authoritative HOD user verification failed.',
+    };
+  }
+
+  if (primaryDoc.exists) {
+    const p = primaryDoc.data() || {};
+    const primaryUid = String(p.uid || '').trim();
+    const primaryEmail = String(p.email || '').trim().toLowerCase();
+    if (primaryUid !== decoded.uid || primaryEmail !== callerEmail) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Only the active authoritative institutional HOD account may perform this action.',
+      };
+    }
+  } else if (callerEmail !== FIXED_HOD_EMAIL || !adminDoc.exists) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Authoritative HOD admin verification failed.',
+    };
+  }
+
+  return {
+    ok: true,
+    uid: decoded.uid,
+    email: callerEmail,
+    displayName: String(
+      callerUserDoc.data()?.displayName || primaryDoc.data()?.displayName || 'Dr. Vivek Sharma (HOD)'
+    ),
+  };
+}
+
+export async function isProtectedHodEmail(
+  db: AdminFirestore,
+  rawEmail: string
+): Promise<boolean> {
+  const clean = String(rawEmail || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (clean === FIXED_HOD_EMAIL) return true;
+  const hod = await resolveAuthoritativeHod(db);
+  return Boolean(hod && hod.email === clean);
+}
 
 export const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 

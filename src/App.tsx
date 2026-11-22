@@ -42,6 +42,7 @@ import {
 } from './components/student/StudentDashboardShell';
 import { BatchManagementModal } from './components/hod/BatchManagementModal';
 import { HodDashboardShell, HodSection } from './components/hod/HodDashboardShell';
+import { HodProfileEditModal } from './components/hod/HodProfileEditModal';
 import { TgDashboardShell, TgSection } from './components/tg/TgDashboardShell';
 import { ProfileSetupModal } from './components/auth/ProfileSetupModal';
 import { MandatoryPasswordChangeScreen } from './components/auth/MandatoryPasswordChangeScreen';
@@ -122,9 +123,32 @@ export default function App() {
       !window.location.search.includes('resetPassword') &&
       !window.location.search.includes('recoveryVerify') &&
       !window.location.search.includes('passwordRecoveryVerify') &&
+      !window.location.search.includes('hodEmailVerify') &&
       isValidSafeInternalPath(window.location.pathname + window.location.search)
       ? window.location.pathname + window.location.search
       : null
+  );
+
+  // HOD Email Change verification route (?hodEmailVerify=1&token=...&uid=...&newEmail=...)
+  const [pendingHodEmailVerify, setPendingHodEmailVerify] = useState<{
+    url: string;
+    newEmail: string;
+    uid: string;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('hodEmailVerify') === '1' || params.get('newEmail')) {
+      return {
+        url: window.location.href,
+        newEmail: (params.get('newEmail') || '').trim().toLowerCase(),
+        uid: (params.get('uid') || '').trim(),
+      };
+    }
+    return null;
+  });
+
+  const [isHodProfileModalOpen, setIsHodProfileModalOpen] = useState(
+    Boolean(pendingHodEmailVerify)
   );
 
   // Password reset route (?mode=resetPassword&oobCode=...)
@@ -189,10 +213,10 @@ export default function App() {
   // Strip one-time verification query params from the address bar once captured in memory
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if ((pendingRecoveryVerify || pendingPasswordRecovery) && window.location.search) {
+    if ((pendingRecoveryVerify || pendingPasswordRecovery || pendingHodEmailVerify) && window.location.search) {
       window.history.replaceState({}, '', window.location.pathname);
     }
-  }, [pendingRecoveryVerify, pendingPasswordRecovery]);
+  }, [pendingRecoveryVerify, pendingPasswordRecovery, pendingHodEmailVerify]);
 
   // ── Server clock sync, visibility resume & UI clock tick ───────────────────
   useEffect(() => {
@@ -979,6 +1003,7 @@ export default function App() {
           onLoadMoreLogs={handleLoadMoreAuditLogs}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
+          onOpenEditProfile={() => setIsHodProfileModalOpen(true)}
         />
       ) : currentUser.role === 'STUDENT' ? (
         <StudentDashboardShell
@@ -1060,6 +1085,35 @@ export default function App() {
           );
         }}
       />
+
+      {currentUser.role === 'HOD' && (
+        <HodProfileEditModal
+          isOpen={isHodProfileModalOpen}
+          onClose={() => {
+            setIsHodProfileModalOpen(false);
+            setPendingHodEmailVerify(null);
+          }}
+          currentUser={currentUser}
+          initialVerificationUrl={pendingHodEmailVerify?.url || null}
+          initialNewEmail={pendingHodEmailVerify?.newEmail || null}
+          onNameUpdated={(newName) => {
+            setCurrentUser((prev) => (prev ? { ...prev, displayName: newName } : prev));
+          }}
+          onEmailUpdated={(res) => {
+            if (res.requiresRelogin) {
+              setIsHodProfileModalOpen(false);
+              setPendingHodEmailVerify(null);
+              setCurrentUser(null);
+            } else {
+              setCurrentUser((prev) =>
+                prev ? { ...prev, loginId: res.newEmail, recoveryEmail: res.newEmail } : prev
+              );
+              setIsHodProfileModalOpen(false);
+              setPendingHodEmailVerify(null);
+            }
+          }}
+        />
+      )}
 
       {/* HOD Pass Inspection & Approval Modal (Approves PENDING_HOD, Read-Only for History) */}
       {inspectPassTarget && currentUser.role === 'HOD' && (
