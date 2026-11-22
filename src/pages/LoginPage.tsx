@@ -1059,16 +1059,18 @@ export function LoginPage({
           </div>
 
           <div className="text-center sm:text-right leading-snug">
-            <p className="text-sm sm:text-[15px] font-extrabold tracking-wide text-white">
+            <p className="text-xs sm:text-[14px] font-extrabold tracking-wide text-white">
               App Made By
             </p>
-            <p className="text-lg sm:text-xl font-black tracking-tight mt-0.5 drop-shadow-[0_1px_10px_rgba(255,190,22,0.28)]">
-              <span className="font-mono text-[#FFBE16] mr-1.5">&lt;/&gt;</span>
-              <span className="text-[#FFBE16]">Praneet Soni</span>{' '}
+            <p className="text-sm sm:text-base font-black tracking-tight mt-0.5 drop-shadow-[0_1px_10px_rgba(255,190,22,0.28)]">
+              <span className="font-mono text-[#FFBE16] mr-1">&lt;/&gt;</span>
+              <span className="text-[#FFBE16]">Praneet Soni</span>
+              <span className="text-white mx-1">,</span>{' '}
+              <span className="text-[#FFBE16]">Vishaka Rajput</span>{' '}
               <span className="text-white">&amp;</span>{' '}
               <span className="text-[#FFBE16]">Shubh Rajput</span>
             </p>
-            <p className="text-sm sm:text-[15px] font-bold text-sky-100 mt-0.5">
+            <p className="text-xs sm:text-sm font-bold text-sky-100 mt-0.5">
               Data Science and A.I Second Year
             </p>
           </div>

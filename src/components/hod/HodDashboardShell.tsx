@@ -29,7 +29,6 @@ import {
   TGProfile,
   UserAccount,
 } from '../../types';
-import { FIXED_HOD_EMAIL } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { filterPendingHodRequests } from '../../utils/historyFilters';
 import { StudentsManagementView } from './StudentsManagementView';
@@ -53,7 +52,7 @@ interface HodDashboardShellProps {
   onOpenCreateBatch: () => void;
   searchQuery: string;
   onChangeSearchQuery: (q: string) => void;
-  staleHodUsers: UserAccount[];
+  staleHodUsers?: UserAccount[];
   totalStudents: number;
   totalTGs: number;
   pendingTgCount: number;
@@ -96,7 +95,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   onOpenCreateBatch,
   searchQuery,
   onChangeSearchQuery,
-  staleHodUsers,
+
   totalStudents,
   totalTGs,
   pendingTgCount,
@@ -386,19 +385,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
             </div>
           )}
 
-          {staleHodUsers.length > 0 && (
-            <div className="p-4 bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl text-sm flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-extrabold">Non-Authorized Legacy Administrator Record Detected: </span>
-                <span className="font-medium">
-                  Additional administrator account(s) other than{' '}
-                  <code className="font-mono font-bold">{FIXED_HOD_EMAIL}</code> exist (
-                  {staleHodUsers.map((u) => u.loginId).join(', ')}). Security policies already block their HOD privileges; please contact your system administrator to remove those legacy entries.
-                </span>
-              </div>
-            </div>
-          )}
+
 
           {/* 1. HOME / DASHBOARD OVERVIEW */}
           {hodSection === 'HOME' && (
