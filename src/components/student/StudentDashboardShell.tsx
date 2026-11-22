@@ -20,6 +20,7 @@ import {
 import { GatePassRequest, StudentProfile, UserAccount } from '../../types';
 import { formatIST } from '../../utils/date';
 import { DigitalGatePassView } from '../pass/DigitalGatePassView';
+import { StudentPhoto } from '../common/StudentPhoto';
 
 export type StudentTab = 'ACTIVE_PASS' | 'MY_REQUESTS' | 'PROFILE';
 type RequestFilter = 'ALL' | 'PENDING' | 'APPROVED' | 'PAST';
@@ -260,11 +261,15 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
             <div className="bg-white rounded-3xl p-4 sm:p-5 shadow-lg shadow-blue-950/8 border border-blue-100">
               <div className="flex items-start gap-3.5">
                 <div className="relative shrink-0">
-                  <img
-                    src={effectiveStudentProfile.photoUrl}
-                    alt={effectiveStudentProfile.fullName}
-                    className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover border-[3px] border-[#1768eb] ring-4 ring-blue-50 bg-slate-100"
-                  />
+                  <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full overflow-hidden border-[3px] border-[#1768eb] ring-4 ring-blue-50 bg-slate-100">
+                    <StudentPhoto
+                      photoVersionId={effectiveStudentProfile.photoVersionId}
+                      legacyPhotoUrl={effectiveStudentProfile.photoUrl}
+                      alt={effectiveStudentProfile.fullName}
+                      className="w-full h-full"
+                      imgClassName="w-full h-full object-cover"
+                    />
+                  </div>
                   <span
                     aria-hidden="true"
                     className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-emerald-500 border-2 border-white flex items-center justify-center text-white shadow-xs"

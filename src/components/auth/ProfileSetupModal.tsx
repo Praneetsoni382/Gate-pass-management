@@ -19,6 +19,11 @@ import {
   recoveryEmailSchema,
 } from '../../types';
 import { authService } from '../../services/authService';
+import {
+  CapturedPhotoAsset,
+  estimateBase64ByteLength,
+  isValidJpegDataUrl,
+} from '../../services/photoService';
 import { CameraCaptureModal } from '../common/CameraCaptureModal';
 import {
   loadStudentDraft,
@@ -66,6 +71,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
   );
   const [parentContact, setParentContact] = useState(existingProfile?.parentContact || '');
   const [photoUrl, setPhotoUrl] = useState<string>(existingProfile?.photoUrl || '');
+  const [photoAsset, setPhotoAsset] = useState<CapturedPhotoAsset | null>(null);
 
   const [recoveryEmail, setRecoveryEmail] = useState(initialVerificationEmail || '');
   const [linkSentTo, setLinkSentTo] = useState<string | null>(null);
@@ -119,7 +125,19 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         if (draft.batchId) setBatchId(draft.batchId);
         if (draft.assignedTgUid) setAssignedTgUid(draft.assignedTgUid);
         if (draft.parentContact) setParentContact(draft.parentContact);
-        if (draft.photoUrl) setPhotoUrl(draft.photoUrl);
+        if (draft.photoAsset?.dataUrl) {
+          setPhotoAsset(draft.photoAsset);
+          setPhotoUrl(draft.photoAsset.dataUrl);
+        } else if (draft.photoUrl && isValidJpegDataUrl(draft.photoUrl)) {
+          setPhotoUrl(draft.photoUrl);
+          setPhotoAsset({
+            dataUrl: draft.photoUrl,
+            contentType: 'image/jpeg',
+            imageSizeBytes: estimateBase64ByteLength(draft.photoUrl),
+            width: 320,
+            height: 320,
+          });
+        }
 
         if (initialVerificationEmail) {
           setRecoveryEmail(initialVerificationEmail.trim().toLowerCase());
@@ -212,6 +230,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       assignedTgUid,
       parentContact,
       photoUrl,
+      photoAsset,
       recoveryEmail,
       verifiedRecoveryEmail,
     });
@@ -225,6 +244,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
     assignedTgUid,
     parentContact,
     photoUrl,
+    photoAsset,
     recoveryEmail,
     verifiedRecoveryEmail,
   ]);
@@ -304,6 +324,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         assignedTgUid,
         parentContact,
         photoUrl,
+        photoAsset,
         recoveryEmail: parsedEmail.data,
         verifiedRecoveryEmail: null,
       });
@@ -382,6 +403,23 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       return;
     }
 
+    const effectiveAsset: CapturedPhotoAsset | undefined =
+      photoAsset ||
+      (isValidJpegDataUrl(photoUrl)
+        ? {
+            dataUrl: photoUrl,
+            contentType: 'image/jpeg',
+            imageSizeBytes: estimateBase64ByteLength(photoUrl),
+            width: 320,
+            height: 320,
+          }
+        : undefined);
+
+    if (!effectiveAsset) {
+      setError('Please capture a fresh live photograph using the camera before finalizing.');
+      return;
+    }
+
     setSaving(true);
     try {
       await authService.finalizeStudentProfileWithVerifiedEmail({
@@ -395,8 +433,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
         batchName: selectedBatch.name,
         assignedTgUid: selectedTg.uid,
         assignedTgName: selectedTg.fullName,
-        photoUrl,
-        photoPath: '',
+        photoAsset: effectiveAsset,
         recoveryEmail: verifiedRecoveryEmail,
         recoveryEmailVerified: true,
         profileCompletedAt: Date.now(),
@@ -659,7 +696,10 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
       <CameraCaptureModal
         isOpen={isCameraOpen}
         onClose={() => setIsCameraOpen(false)}
-        onCapture={(photo) => setPhotoUrl(photo)}
+        onCapture={(asset) => {
+          setPhotoAsset(asset);
+          setPhotoUrl(asset.dataUrl);
+        }}
       />
     </div>
   );

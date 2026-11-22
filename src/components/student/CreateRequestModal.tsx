@@ -46,6 +46,7 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
         branch: studentProfile.branch,
         academicBatch: studentProfile.batchName,
         parentContact: studentProfile.parentContact,
+        photoVersionId: studentProfile.photoVersionId,
         photoUrl: studentProfile.photoUrl,
         reason: reason.trim(),
         tgUid: studentProfile.assignedTgUid,

@@ -716,5 +716,77 @@ describe.skipIf(!hasEmulator)(
       await assertFails(deleteDoc(doc(tg1Db, 'batches', BATCH_ARCHIVED_ID)));
       await assertSucceeds(deleteDoc(doc(hodDb, 'batches', BATCH_ARCHIVED_ID)));
     });
+
+    it('23–26. Enforces studentPhotoVersions access control, immutability, HOD-only delete, and photoVersionId profile creation', async () => {
+      const stu1Db = testEnv.authenticatedContext(STU1_UID, passwordClaims('aarav1111@sistec.com')).firestore();
+      const stu2Db = testEnv.authenticatedContext(STU2_UID, passwordClaims('diya2222@sistec.com')).firestore();
+      const tg1Db = testEnv.authenticatedContext(TG1_UID, passwordClaims('sharma1234@tg.com')).firestore();
+      const tg2Db = testEnv.authenticatedContext(TG2_UID, passwordClaims('verma5678@tg.com')).firestore();
+      const hodDb = testEnv.authenticatedContext(HOD_UID, passwordClaims(HOD_EMAIL, true)).firestore();
+
+      const stu2PhotoId = `pv_${STU2_UID}_1`;
+
+      // Attack: Student 1 (already profileCompleted=true) cannot overwrite or create photo version for Student 2
+      await assertFails(
+        setDoc(doc(stu1Db, 'studentPhotoVersions', stu2PhotoId), {
+          versionId: stu2PhotoId,
+          studentUid: STU2_UID,
+          photoData: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+          contentType: 'image/jpeg',
+          imageSizeBytes: 512,
+          width: 320,
+          height: 240,
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      // Legitimate onboarding: Student 2 atomically creates studentPhotoVersions + studentProfiles referencing photoVersionId
+      await assertSucceeds(
+        runTransaction(stu2Db, async (tx) => {
+          tx.set(doc(stu2Db, 'studentPhotoVersions', stu2PhotoId), {
+            versionId: stu2PhotoId,
+            studentUid: STU2_UID,
+            photoData: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+            contentType: 'image/jpeg',
+            imageSizeBytes: 512,
+            width: 320,
+            height: 240,
+            createdAt: serverTimestamp(),
+          });
+          tx.set(doc(stu2Db, 'studentProfiles', STU2_UID), {
+            uid: STU2_UID,
+            loginId: 'diya2222@sistec.com',
+            fullName: 'Diya Singh',
+            contactNumber: '9876543222',
+            branch: 'CSE',
+            batchId: BATCH_ACTIVE_ID,
+            batchName: '2025-29',
+            assignedTgUid: TG1_UID,
+            assignedTgName: 'Prof. Sharma',
+            parentContact: '9876543223',
+            photoVersionId: stu2PhotoId,
+            photoUpdatedAt: serverTimestamp(),
+            recoveryEmail: 'diya.personal@gmail.com',
+            recoveryEmailVerified: true,
+            profileCompletedAt: serverTimestamp(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // Access checks: owner, assigned TG1, and HOD can read; unrelated Student 1 and TG2 cannot
+      await assertSucceeds(getDoc(doc(stu2Db, 'studentPhotoVersions', stu2PhotoId)));
+      await assertSucceeds(getDoc(doc(tg1Db, 'studentPhotoVersions', stu2PhotoId)));
+      await assertSucceeds(getDoc(doc(hodDb, 'studentPhotoVersions', stu2PhotoId)));
+      await assertFails(getDoc(doc(stu1Db, 'studentPhotoVersions', stu2PhotoId)));
+      await assertFails(getDoc(doc(tg2Db, 'studentPhotoVersions', stu2PhotoId)));
+
+      // Immutability & delete restrictions
+      await assertFails(updateDoc(doc(stu2Db, 'studentPhotoVersions', stu2PhotoId), { imageSizeBytes: 999 }));
+      await assertFails(deleteDoc(doc(stu2Db, 'studentPhotoVersions', stu2PhotoId)));
+      await assertFails(deleteDoc(doc(tg1Db, 'studentPhotoVersions', stu2PhotoId)));
+      await assertSucceeds(deleteDoc(doc(hodDb, 'studentPhotoVersions', stu2PhotoId)));
+    });
   }
 );

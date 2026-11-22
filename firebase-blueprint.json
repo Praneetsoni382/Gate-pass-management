@@ -386,9 +386,18 @@
           "maxLength": 15,
           "pattern": "^[6-9][0-9]{9}$"
         },
-        "photoUrl": {
+        "photoVersionId": {
           "type": "string",
           "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "photoUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "photoUrl": {
+          "type": "string",
           "maxLength": 200000
         },
         "photoPath": {
@@ -426,9 +435,59 @@
         "assignedTgUid",
         "assignedTgName",
         "parentContact",
-        "photoUrl",
         "createdAt",
         "updatedAt"
+      ]
+    },
+    "StudentPhotoVersion": {
+      "title": "StudentPhotoVersion",
+      "description": "Centralized, compressed, immutable student live portrait version referenced by photoVersionId.",
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "photoData": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 135000
+        },
+        "contentType": {
+          "type": "string",
+          "enum": ["image/jpeg"]
+        },
+        "imageSizeBytes": {
+          "type": "integer"
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "versionId",
+        "studentUid",
+        "photoData",
+        "contentType",
+        "imageSizeBytes",
+        "width",
+        "height",
+        "createdAt"
       ]
     },
     "StudentRequestLock": {
@@ -528,10 +587,15 @@
           "minLength": 1,
           "maxLength": 15
         },
-        "photoUrl": {
+        "photoVersionId": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 200000
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 950000
         },
         "reason": {
           "type": "string",
@@ -614,7 +678,6 @@
         "branch",
         "academicBatch",
         "parentContact",
-        "photoUrl",
         "reason",
         "status",
         "createdAt",
@@ -888,7 +951,11 @@
     },
     "/studentProfiles/{uid}": {
       "schema": { "$ref": "#/entities/StudentProfile" },
-      "description": "Private student profile with parent contact and live photo."
+      "description": "Private student profile with parent contact and versioned live photo reference."
+    },
+    "/studentPhotoVersions/{photoVersionId}": {
+      "schema": { "$ref": "#/entities/StudentPhotoVersion" },
+      "description": "Centralized compressed student live photographs stored once per version."
     },
     "/studentRequestLocks/{uid}": {
       "schema": { "$ref": "#/entities/StudentRequestLock" },

@@ -5,9 +5,17 @@ import { formatIST } from '../../utils/date';
 
 interface AuditLogsViewProps {
   logs: AuditEvent[];
+  hasMoreLogs?: boolean;
+  loadingMoreLogs?: boolean;
+  onLoadMoreLogs?: () => void;
 }
 
-export const AuditLogsView: React.FC<AuditLogsViewProps> = ({ logs }) => {
+export const AuditLogsView: React.FC<AuditLogsViewProps> = ({
+  logs,
+  hasMoreLogs = false,
+  loadingMoreLogs = false,
+  onLoadMoreLogs,
+}) => {
   return (
     <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
       <div className="p-5 border-b border-slate-200 flex items-center justify-between">
@@ -79,6 +87,20 @@ export const AuditLogsView: React.FC<AuditLogsViewProps> = ({ logs }) => {
           </tbody>
         </table>
       </div>
+
+      {hasMoreLogs && onLoadMoreLogs && (
+        <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+          <span className="tabular-nums">Showing {logs.length} most recent audit events</span>
+          <button
+            type="button"
+            disabled={loadingMoreLogs}
+            onClick={onLoadMoreLogs}
+            className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold disabled:opacity-50"
+          >
+            {loadingMoreLogs ? 'Loading…' : 'Load Older Audit Events'}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

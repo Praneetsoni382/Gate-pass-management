@@ -65,6 +65,17 @@ export interface TGDirectoryEntry {
   updatedAt: number;
 }
 
+export interface StudentPhotoVersion {
+  versionId: string;
+  studentUid: string;
+  photoData: string;
+  contentType: 'image/jpeg';
+  imageSizeBytes: number;
+  width: number;
+  height: number;
+  createdAt: number;
+}
+
 export interface StudentProfile {
   uid: string;
   loginId: string;
@@ -76,8 +87,10 @@ export interface StudentProfile {
   assignedTgUid: string;
   assignedTgName: string;
   parentContact: string;
-  photoUrl: string;
-  photoPath: string;
+  photoVersionId?: string;
+  photoUpdatedAt?: number;
+  photoUrl?: string;
+  photoPath?: string;
   recoveryEmail?: string;
   recoveryEmailVerified?: boolean;
   profileCompletedAt: number;
@@ -107,7 +120,8 @@ export interface GatePassRequest {
   branch: string;
   academicBatch: string;
   parentContact: string;
-  photoUrl: string;
+  photoVersionId?: string;
+  photoUrl?: string;
   reason: string;
   status: GatePassStatus;
 

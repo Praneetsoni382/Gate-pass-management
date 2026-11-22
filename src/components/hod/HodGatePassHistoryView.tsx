@@ -20,6 +20,9 @@ interface HodGatePassHistoryViewProps {
   allRequests: GatePassRequest[];
   tgs: TGProfile[];
   onOpenPass: (req: GatePassRequest) => void;
+  hasMoreServerHistory?: boolean;
+  loadingMoreHistory?: boolean;
+  onLoadMoreHistory?: () => void;
 }
 
 const DEFAULT_FILTERS: HodHistoryFilters = {
@@ -43,6 +46,9 @@ export const HodGatePassHistoryView: React.FC<HodGatePassHistoryViewProps> = ({
   allRequests,
   tgs,
   onOpenPass,
+  hasMoreServerHistory = false,
+  loadingMoreHistory = false,
+  onLoadMoreHistory,
 }) => {
   const [filters, setFilters] = useState<HodHistoryFilters>(DEFAULT_FILTERS);
   const [pageSize, setPageSize] = useState(25);
@@ -367,18 +373,32 @@ export const HodGatePassHistoryView: React.FC<HodGatePassHistoryViewProps> = ({
               </table>
             </div>
 
-            {filteredRequests.length > visibleRequests.length && (
-              <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+            {(filteredRequests.length > visibleRequests.length || (hasMoreServerHistory && onLoadMoreHistory)) && (
+              <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-600">
                 <span className="tabular-nums">
-                  Showing {visibleRequests.length} of {filteredRequests.length} matching records
+                  Showing {visibleRequests.length} of {filteredRequests.length} loaded matching records
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setPageSize((prev) => prev + 25)}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold"
-                >
-                  Load 25 More
-                </button>
+                <div className="flex items-center gap-2">
+                  {filteredRequests.length > visibleRequests.length && (
+                    <button
+                      type="button"
+                      onClick={() => setPageSize((prev) => prev + 25)}
+                      className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold"
+                    >
+                      Show 25 More
+                    </button>
+                  )}
+                  {hasMoreServerHistory && onLoadMoreHistory && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreHistory}
+                      onClick={onLoadMoreHistory}
+                      className="px-3.5 py-1.5 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[#0b235a] font-extrabold disabled:opacity-50"
+                    >
+                      {loadingMoreHistory ? 'Loading Archive…' : 'Load Older Records'}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </>

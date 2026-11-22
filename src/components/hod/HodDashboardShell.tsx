@@ -72,6 +72,12 @@ interface HodDashboardShellProps {
   allTgProfiles: TGProfile[];
   tgs: TGProfile[];
   auditLogs: AuditEvent[];
+  hasMoreHistory?: boolean;
+  loadingMoreHistory?: boolean;
+  onLoadMoreHistory?: () => void;
+  hasMoreLogs?: boolean;
+  loadingMoreLogs?: boolean;
+  onLoadMoreLogs?: () => void;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
 }
@@ -107,6 +113,12 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   allTgProfiles,
   tgs,
   auditLogs,
+  hasMoreHistory = false,
+  loadingMoreHistory = false,
+  onLoadMoreHistory,
+  hasMoreLogs = false,
+  loadingMoreLogs = false,
+  onLoadMoreLogs,
   notificationBell,
   notificationBanner,
 }) => {
@@ -646,12 +658,13 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
                                 >
                                   <td className="px-4 py-3.5">
                                     <div className="flex items-center gap-3">
-                                      <div className="w-9 h-11 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0">
-                                        <img
-                                          src={req.photoUrl}
-                                          alt={req.studentName}
-                                          className="w-full h-full object-cover"
-                                        />
+                                      <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 text-[#0b235a] flex items-center justify-center font-black text-xs shrink-0">
+                                        {req.studentName
+                                          .split(/\s+/)
+                                          .filter(Boolean)
+                                          .slice(0, 2)
+                                          .map((part) => part[0]?.toUpperCase() || '')
+                                          .join('') || 'ST'}
                                       </div>
                                       <div className="min-w-0">
                                         <div className="font-extrabold text-[#0b235a] truncate max-w-[180px]">
@@ -820,11 +833,21 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               allRequests={allRequests}
               tgs={tgs}
               onOpenPass={onInspectPass}
+              hasMoreServerHistory={hasMoreHistory}
+              loadingMoreHistory={loadingMoreHistory}
+              onLoadMoreHistory={onLoadMoreHistory}
             />
           )}
 
           {/* 3. AUDIT TRAIL */}
-          {hodSection === 'AUDIT' && <AuditLogsView logs={auditLogs} />}
+          {hodSection === 'AUDIT' && (
+            <AuditLogsView
+              logs={auditLogs}
+              hasMoreLogs={hasMoreLogs}
+              loadingMoreLogs={loadingMoreLogs}
+              onLoadMoreLogs={onLoadMoreLogs}
+            />
+          )}
 
           {/* 3. STUDENTS MANAGEMENT */}
           {hodSection === 'STUDENTS' && (

@@ -91,7 +91,19 @@ service cloud.firestore {
         && reqData.branch == stuProfile.branch
         && reqData.academicBatch == stuProfile.batchName
         && reqData.parentContact == stuProfile.parentContact
-        && reqData.photoUrl == stuProfile.photoUrl
+        && (
+          (
+            ('photoVersionId' in stuProfile)
+            && ('photoVersionId' in reqData)
+            && reqData.photoVersionId == stuProfile.photoVersionId
+            && (!('photoUrl' in reqData) || reqData.photoUrl == '')
+          ) || (
+            !('photoVersionId' in stuProfile)
+            && ('photoUrl' in stuProfile)
+            && ('photoUrl' in reqData)
+            && reqData.photoUrl == stuProfile.photoUrl
+          )
+        )
         && reqData.tgUid == stuProfile.assignedTgUid
         && reqData.tgName == tgDir.fullName
         && tgDir.active == true;
@@ -243,17 +255,41 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStudentPhotoVersion(data) {
+      return data.keys().hasAll([
+          'versionId', 'studentUid', 'photoData', 'contentType',
+          'imageSizeBytes', 'width', 'height', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'versionId', 'studentUid', 'photoData', 'contentType',
+          'imageSizeBytes', 'width', 'height', 'createdAt'
+        ])
+        && isValidId(data.versionId)
+        && isValidId(data.studentUid)
+        && data.contentType == 'image/jpeg'
+        && data.imageSizeBytes is int
+        && data.imageSizeBytes > 0
+        && data.imageSizeBytes <= 95000
+        && data.width is int && data.width > 0 && data.width <= 640
+        && data.height is int && data.height > 0 && data.height <= 640
+        && data.photoData is string
+        && data.photoData.size() >= 24
+        && data.photoData.size() <= 135000
+        && data.photoData.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$')
+        && data.createdAt is timestamp;
+    }
+
     function isValidStudentProfile(data) {
       return data.keys().hasAll([
           'uid', 'loginId', 'fullName', 'contactNumber', 'branch',
           'batchId', 'batchName', 'assignedTgUid', 'assignedTgName',
-          'parentContact', 'photoUrl', 'createdAt', 'updatedAt'
+          'parentContact', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'uid', 'loginId', 'fullName', 'contactNumber', 'branch',
           'batchId', 'batchName', 'assignedTgUid', 'assignedTgName',
-          'parentContact', 'photoUrl', 'photoPath', 'recoveryEmail',
-          'recoveryEmailVerified', 'profileCompletedAt', 'createdAt', 'updatedAt'
+          'parentContact', 'photoVersionId', 'photoUpdatedAt', 'photoUrl', 'photoPath',
+          'recoveryEmail', 'recoveryEmailVerified', 'profileCompletedAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
         && data.loginId is string && data.loginId.size() >= 3 && data.loginId.size() <= 128
@@ -265,7 +301,13 @@ service cloud.firestore {
         && isValidId(data.assignedTgUid)
         && data.assignedTgName is string && data.assignedTgName.size() >= 2 && data.assignedTgName.size() <= 100
         && data.parentContact is string && data.parentContact.size() >= 10 && data.parentContact.size() <= 15 && data.parentContact.matches('^[6-9][0-9]{9}$')
-        && data.photoUrl is string && data.photoUrl.size() >= 1 && data.photoUrl.size() <= 200000
+        && (!('photoVersionId' in data) || isValidId(data.photoVersionId))
+        && isOptionalTimestamp(data, 'photoUpdatedAt')
+        && isOptionalString(data, 'photoUrl', 0, 200000)
+        && (
+          ('photoVersionId' in data) ||
+          (('photoUrl' in data) && data.photoUrl.size() >= 1)
+        )
         && isOptionalString(data, 'photoPath', 0, 256)
         && isOptionalString(data, 'recoveryEmail', 0, 128)
         && (!('recoveryEmail' in data) || data.recoveryEmail == '' || !data.recoveryEmail.matches('.*@(sistec|tg)\\.com$'))
@@ -294,12 +336,12 @@ service cloud.firestore {
     function isValidGatePassRequest(data) {
       return data.keys().hasAll([
           'id', 'gatePassNo', 'studentUid', 'studentName', 'studentLoginId',
-          'branch', 'academicBatch', 'parentContact', 'photoUrl', 'reason',
+          'branch', 'academicBatch', 'parentContact', 'reason',
           'status', 'createdAt', 'updatedAt', 'tgUid', 'tgName'
         ])
         && data.keys().hasOnly([
           'id', 'gatePassNo', 'studentUid', 'studentName', 'studentLoginId',
-          'branch', 'academicBatch', 'parentContact', 'photoUrl', 'reason',
+          'branch', 'academicBatch', 'parentContact', 'photoVersionId', 'photoUrl', 'reason',
           'status', 'createdAt', 'updatedAt', 'tgUid', 'tgName',
           'tgDecision', 'tgDecidedAt', 'tgRejectionReason',
           'hodUid', 'hodName', 'hodDecision', 'hodDecidedAt', 'hodRejectionReason',
@@ -313,13 +355,34 @@ service cloud.firestore {
         && data.branch is string && data.branch.size() >= 2 && data.branch.size() <= 100
         && data.academicBatch is string && data.academicBatch.size() >= 2 && data.academicBatch.size() <= 60
         && data.parentContact is string && data.parentContact.size() >= 1 && data.parentContact.size() <= 15
-        && data.photoUrl is string && data.photoUrl.size() >= 1 && data.photoUrl.size() <= 200000
+        && (!('photoVersionId' in data) || isValidId(data.photoVersionId))
+        && isOptionalString(data, 'photoUrl', 0, 950000)
         && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 250
         && data.status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE', 'REJECTED_TG', 'REJECTED_HOD', 'EXPIRED']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && isValidId(data.tgUid)
         && data.tgName is string && data.tgName.size() >= 2 && data.tgName.size() <= 100
+        && (!( 'tgDecision' in data ) || data.tgDecision in ['APPROVED', 'REJECTED'])
+        && isOptionalTimestamp(data, 'tgDecidedAt')
+        && isOptionalString(data, 'tgRejectionReason', 0, 250)
+        && isOptionalString(data, 'hodUid', 0, 128)
+        && isOptionalString(data, 'hodName', 0, 100)
+        && (!( 'hodDecision' in data ) || data.hodDecision in ['APPROVED', 'REJECTED'])
+        && isOptionalTimestamp(data, 'hodDecidedAt')
+        && isOptionalString(data, 'hodRejectionReason', 0, 250)
+        && isOptionalTimestamp(data, 'passActivatedAt');
+    }
+
+    function isValidGatePassRequestUpdate(data) {
+      return isValidId(data.id)
+        && data.gatePassNo is string && data.gatePassNo.size() >= 6 && data.gatePassNo.size() <= 30
+        && isValidId(data.studentUid)
+        && data.studentLoginId is string && data.studentLoginId.size() >= 3
+        && isValidId(data.tgUid)
+        && data.status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE', 'REJECTED_TG', 'REJECTED_HOD', 'EXPIRED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
         && (!( 'tgDecision' in data ) || data.tgDecision in ['APPROVED', 'REJECTED'])
         && isOptionalTimestamp(data, 'tgDecidedAt')
         && isOptionalString(data, 'tgRejectionReason', 0, 250)
@@ -753,10 +816,51 @@ service cloud.firestore {
         && incoming().batchName == getBatchData(incoming().batchId).name
         && exists(/databases/$(database)/documents/tgDirectory/$(incoming().assignedTgUid))
         && getTgDirectory(incoming().assignedTgUid).active == true
-        && incoming().assignedTgName == getTgDirectory(incoming().assignedTgUid).fullName;
+        && incoming().assignedTgName == getTgDirectory(incoming().assignedTgUid).fullName
+        && (
+          !('photoVersionId' in incoming()) ||
+          (
+            existsAfter(/databases/$(database)/documents/studentPhotoVersions/$(incoming().photoVersionId))
+            && getAfter(/databases/$(database)/documents/studentPhotoVersions/$(incoming().photoVersionId)).data.studentUid == uid
+            && getAfter(/databases/$(database)/documents/studentPhotoVersions/$(incoming().photoVersionId)).data.versionId == incoming().photoVersionId
+          )
+        );
 
       allow update: if false;
       allow delete: if isHOD() && isValidId(uid);
+    }
+
+    match /studentPhotoVersions/{photoVersionId} {
+      allow get: if isValidId(photoVersionId) && (
+        isHOD() ||
+        (isActiveUser() && (
+          resource == null ||
+          existing().studentUid == request.auth.uid ||
+          (
+            isCompletedTG()
+            && hasStudentProfile(existing().studentUid)
+            && getStudentProfile(existing().studentUid).assignedTgUid == request.auth.uid
+          )
+        ))
+      );
+
+      allow list: if isHOD() || (
+        isActiveUser() && existing().studentUid == request.auth.uid
+      );
+
+      allow create: if isSignedIn()
+        && isValidId(photoVersionId)
+        && isActiveUser()
+        && getUserData().role == 'STUDENT'
+        && getUserData().mustChangePassword == false
+        && getUserData().profileCompleted == false
+        && request.auth.uid == incoming().studentUid
+        && isValidStudentPhotoVersion(incoming())
+        && incoming().versionId == photoVersionId
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isHOD() && isValidId(photoVersionId);
     }
 
     match /studentRequestLocks/{uid} {
@@ -789,7 +893,7 @@ service cloud.firestore {
           incoming().tgUid
         );
 
-      allow update: if isActiveUser()
+      allow update: if (isHOD() || isActiveUser())
         && isValidId(uid)
         && isValidStudentRequestLock(incoming())
         && incoming().studentUid == existing().studentUid
@@ -812,7 +916,7 @@ service cloud.firestore {
           ) ||
           (
             isHOD()
-            && existing().status == 'PENDING_HOD'
+            && existing().status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE']
             && incoming().status == 'APPROVED_ACTIVE'
             && incoming().passActivatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'passActivatedAt', 'updatedAt'])
@@ -825,12 +929,21 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isActiveUser() && isValidId(uid) && (
+      allow delete: if (isHOD() || isActiveUser()) && isValidId(uid) && (
         isHOD() ||
         (
-          existing().status == 'APPROVED_ACTIVE'
-          && ('passActivatedAt' in existing())
-          && request.time >= existing().passActivatedAt + duration.value(30, 'm')
+          (
+            (
+              existing().status == 'APPROVED_ACTIVE'
+              && ('passActivatedAt' in existing())
+              && request.time >= existing().passActivatedAt + duration.value(30, 'm')
+            ) || (
+              exists(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId))
+              && get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.status == 'APPROVED_ACTIVE'
+              && ('passActivatedAt' in get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data)
+              && request.time >= get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.passActivatedAt + duration.value(30, 'm')
+            )
+          )
           && (
             (isCompletedStudent() && request.auth.uid == uid) ||
             (isCompletedTG() && existing().tgUid == request.auth.uid)
@@ -891,9 +1004,9 @@ service cloud.firestore {
           incoming().tgUid
         );
 
-      allow update: if isActiveUser()
+      allow update: if (isHOD() || isActiveUser())
         && isValidId(requestId)
-        && isValidGatePassRequest(incoming())
+        && isValidGatePassRequestUpdate(incoming())
         && incoming().id == existing().id
         && incoming().gatePassNo == existing().gatePassNo
         && incoming().studentUid == existing().studentUid
@@ -915,6 +1028,7 @@ service cloud.firestore {
             ])
             && (
               !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              get(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data.activeRequestId != requestId ||
               lockAfterMatches(
                 getAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data,
                 'PENDING_HOD',
@@ -938,6 +1052,7 @@ service cloud.firestore {
             ])
             && (
               !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              get(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data.activeRequestId != requestId ||
               lockAfterMatches(
                 getAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data,
                 'APPROVED_ACTIVE',
@@ -960,6 +1075,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
             && (
               !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              get(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data.activeRequestId != requestId ||
               !existsAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid))
             )
           )

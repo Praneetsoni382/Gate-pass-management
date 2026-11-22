@@ -21,6 +21,8 @@ export interface StudentVaultRecord {
   contactNumber: string;
   parentContact: string;
   assignedTgName: string;
+  photoVersionId?: string;
+  photoUpdatedAt?: number;
   photoUrl: string;
   credentialDeliveryStatus: string;
   recoveryEmailVerified: boolean;
@@ -111,6 +113,8 @@ export function buildStudentVaultRecords(
         contactNumber: profile?.contactNumber || 'Pending',
         parentContact: profile?.parentContact || 'Pending',
         assignedTgName: profile?.assignedTgName || 'Pending',
+        photoVersionId: profile?.photoVersionId,
+        photoUpdatedAt: profile?.photoUpdatedAt,
         photoUrl: profile?.photoUrl || '',
         credentialDeliveryStatus: invite
           ? 'Provisioned via HOD Excel Export (Plaintext not stored in DB)'
@@ -195,6 +199,8 @@ export function buildStudentVaultRecordForTG(profile: StudentProfile): StudentVa
     contactNumber: profile.contactNumber || '—',
     parentContact: profile.parentContact || '—',
     assignedTgName: profile.assignedTgName || '—',
+    photoVersionId: profile.photoVersionId,
+    photoUpdatedAt: profile.photoUpdatedAt,
     photoUrl: profile.photoUrl || '',
     credentialDeliveryStatus: 'Institutional Portal Active',
     recoveryEmailVerified: isEmailDone,

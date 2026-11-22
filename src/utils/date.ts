@@ -2,6 +2,7 @@
  * IST Date & Time utilities for SISTec Digital Gate Pass
  * Enforces Asia/Kolkata timezone formatting across all devices.
  */
+import { getEstimatedServerNow } from './serverTime';
 
 export function formatIST(dateInput?: number | Date | null): string {
   if (!dateInput) return '—';
@@ -46,12 +47,11 @@ export function formatDateOnlyIST(dateInput?: number | Date | null): string {
 }
 
 /**
- * Calculates remaining seconds until expiration.
+ * Calculates remaining seconds until expiration using server-synced clock.
  */
-export function getRemainingSeconds(expiresAt?: number | null): number {
+export function getRemainingSeconds(expiresAt?: number | null, nowMs = getEstimatedServerNow()): number {
   if (!expiresAt) return 0;
-  const now = Date.now();
-  const diff = Math.ceil((expiresAt - now) / 1000);
+  const diff = Math.ceil((expiresAt - nowMs) / 1000);
   return diff > 0 ? diff : 0;
 }
 

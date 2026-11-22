@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { GatePassRequest } from '../../types';
 import { formatIST, formatTimeOnlyIST, formatCountdown, getRemainingSeconds } from '../../utils/date';
+import { StudentPhoto } from '../common/StudentPhoto';
 
 interface DigitalGatePassViewProps {
   pass: GatePassRequest;
@@ -82,13 +83,12 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({ pass, 
           <div className="flex flex-col sm:flex-row gap-5 items-start">
             {/* Live Camera Photo Container */}
             <div className="w-32 h-40 bg-slate-100 rounded-xl border-2 border-slate-300 shadow-sm overflow-hidden flex-shrink-0 flex items-center justify-center relative print:w-28 print:h-36">
-              <img 
-                src={pass.photoUrl || '/assets/gatepass-reference.jpg'} 
-                alt="Student Registration Photograph" 
-                className="w-full h-full object-cover object-top"
-                onError={(e) => {
-                  (e.target as HTMLImageElement).src = '/assets/gatepass-reference.jpg';
-                }}
+              <StudentPhoto
+                photoVersionId={pass.photoVersionId}
+                legacyPhotoUrl={pass.photoUrl}
+                alt="Student Registration Photograph"
+                className="w-full h-full"
+                imgClassName="w-full h-full object-cover object-top"
               />
               <div className="absolute bottom-1 bg-black/70 text-white text-[9px] px-2 py-0.5 rounded-full font-mono font-medium tracking-wide">
                 LIVE PHOTO

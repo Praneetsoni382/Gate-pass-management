@@ -143,13 +143,25 @@ describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
     );
   });
 
-  it('covers all 16 blueprint Firestore collections inside firestore.rules', () => {
+  it('covers all 17 blueprint Firestore collections inside firestore.rules and disables indexing on photo payloads', () => {
     const collections = Object.keys(blueprint.firestore).map((p) => p.split('/')[1]);
-    expect(collections.length).toBe(16);
+    expect(collections.length).toBe(17);
+    expect(collections).toContain('studentPhotoVersions');
     for (const col of collections) {
       expect(rulesText).toContain(`match /${col}/`);
     }
     expect(rulesText).not.toContain('recoveryVerificationTokens');
+
+    const indexesConfig = JSON.parse(
+      fs.readFileSync(path.join(rootDir, 'firestore.indexes.json'), 'utf8')
+    );
+    expect(Array.isArray(indexesConfig.fieldOverrides)).toBe(true);
+    const paths = (indexesConfig.fieldOverrides as Array<{ collectionGroup: string; fieldPath: string }>).map(
+      (o) => `${o.collectionGroup}.${o.fieldPath}`
+    );
+    expect(paths).toContain('studentPhotoVersions.photoData');
+    expect(paths).toContain('studentProfiles.photoUrl');
+    expect(paths).toContain('gatePassRequests.photoUrl');
   });
 });
 

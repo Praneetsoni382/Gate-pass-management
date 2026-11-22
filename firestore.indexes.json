@@ -49,5 +49,21 @@
       ]
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {
+      "collectionGroup": "studentPhotoVersions",
+      "fieldPath": "photoData",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "studentProfiles",
+      "fieldPath": "photoUrl",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "gatePassRequests",
+      "fieldPath": "photoUrl",
+      "indexes": []
+    }
+  ]
 }

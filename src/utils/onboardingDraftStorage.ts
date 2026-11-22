@@ -1,3 +1,5 @@
+import type { CapturedPhotoAsset } from '../services/photoService';
+
 const DB_NAME = 'sistec_gatepass_onboarding';
 const STORE_NAME = 'drafts';
 const DB_VERSION = 1;
@@ -12,6 +14,7 @@ export interface StudentOnboardingDraft {
   assignedTgUid: string;
   parentContact: string;
   photoUrl: string;
+  photoAsset?: CapturedPhotoAsset | null;
   recoveryEmail: string;
   verifiedRecoveryEmail?: string | null;
   updatedAt: number;

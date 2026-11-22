@@ -33,6 +33,7 @@ import {
   filterTgHistoryRequests,
   getTgRequestDisplayStatus,
 } from '../../utils/historyFilters';
+import { StudentPhoto } from '../common/StudentPhoto';
 
 export type TgSection = 'PENDING' | 'STUDENTS' | 'HISTORY';
 
@@ -50,6 +51,9 @@ interface TgDashboardShellProps {
   busyId: string | null;
   highlightedRequestId: string | null;
   onTgApprove: (req: GatePassRequest) => void;
+  hasMoreHistory?: boolean;
+  loadingMoreHistory?: boolean;
+  onLoadMoreHistory?: () => void;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
 }
@@ -83,6 +87,9 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
   busyId,
   highlightedRequestId,
   onTgApprove,
+  hasMoreHistory = false,
+  loadingMoreHistory = false,
+  onLoadMoreHistory,
   notificationBell,
   notificationBanner,
 }) => {
@@ -446,10 +453,12 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                         <div className="space-y-3">
                           <div className="flex items-start gap-3.5">
                             <div className="w-16 h-20 bg-white rounded-xl border border-slate-300 overflow-hidden shrink-0">
-                              <img
-                                src={req.photoUrl}
+                              <StudentPhoto
+                                photoVersionId={req.photoVersionId}
+                                legacyPhotoUrl={req.photoUrl}
                                 alt={req.studentName}
-                                className="w-full h-full object-cover"
+                                className="w-full h-full"
+                                imgClassName="w-full h-full object-cover"
                               />
                             </div>
                             <div className="space-y-1 min-w-0">
@@ -567,16 +576,13 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                           >
                             <td className="px-5 py-3.5">
                               <div className="flex items-center gap-3">
-                                <div className="w-9 h-10 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
-                                  {student.photoUrl ? (
-                                    <img
-                                      src={student.photoUrl}
-                                      alt={student.fullName}
-                                      className="w-full h-full object-cover"
-                                    />
-                                  ) : (
-                                    <User className="w-4 h-4 text-slate-400" />
-                                  )}
+                                <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 text-[#0b235a] flex items-center justify-center font-black text-xs shrink-0">
+                                  {student.fullName
+                                    .split(/\s+/)
+                                    .filter(Boolean)
+                                    .slice(0, 2)
+                                    .map((part) => part[0]?.toUpperCase() || '')
+                                    .join('') || 'ST'}
                                 </div>
                                 <span className="font-extrabold text-[#0b235a]">
                                   {student.fullName}
@@ -856,6 +862,22 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                     </table>
                   </div>
                 )}
+
+                {hasMoreHistory && onLoadMoreHistory && (
+                  <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+                    <span className="tabular-nums">
+                      Loaded {tgAllRequests.length} most recent assigned requests
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingMoreHistory}
+                      onClick={onLoadMoreHistory}
+                      className="px-3.5 py-1.5 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[#0b235a] font-extrabold disabled:opacity-50"
+                    >
+                      {loadingMoreHistory ? 'Loading Archive…' : 'Load Older Records'}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -888,15 +910,14 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
             <div className="p-6 space-y-5 text-xs sm:text-sm max-h-[82vh] overflow-y-auto">
               <div className="flex items-start gap-4">
                 <div className="w-24 h-28 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden shrink-0 flex items-center justify-center">
-                  {activeVaultStudent.photoUrl ? (
-                    <img
-                      src={activeVaultStudent.photoUrl}
-                      alt={activeVaultStudent.fullName}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <User className="w-8 h-8 text-slate-400" />
-                  )}
+                  <StudentPhoto
+                    photoVersionId={activeVaultStudent.photoVersionId}
+                    legacyPhotoUrl={activeVaultStudent.photoUrl}
+                    alt={activeVaultStudent.fullName}
+                    className="w-full h-full"
+                    imgClassName="w-full h-full object-cover"
+                    placeholderLabel="Photo Pending"
+                  />
                 </div>
                 <div className="space-y-1 flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1008,10 +1029,12 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
             <div className="p-6 space-y-4 text-xs sm:text-sm">
               <div className="flex items-start gap-4">
                 <div className="w-20 h-24 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden shrink-0">
-                  <img
-                    src={inspectPassTarget.photoUrl}
+                  <StudentPhoto
+                    photoVersionId={inspectPassTarget.photoVersionId}
+                    legacyPhotoUrl={inspectPassTarget.photoUrl}
                     alt={inspectPassTarget.studentName}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full"
+                    imgClassName="w-full h-full object-cover"
                   />
                 </div>
                 <div className="space-y-1 flex-1">

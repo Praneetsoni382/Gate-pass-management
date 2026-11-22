@@ -22,12 +22,16 @@ import {
   getDocs,
   query,
   where,
+  orderBy,
   limit,
+  startAfter,
   writeBatch,
   serverTimestamp,
   onSnapshot,
   Unsubscribe,
   DocumentReference,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import {
   auth,
@@ -55,6 +59,15 @@ import {
 import { buildAuditEventDoc } from './auditService';
 import { batchService } from './batchService';
 import { pushService } from './pushService';
+import {
+  CapturedPhotoAsset,
+  PHOTO_VERSIONS_COL,
+  buildPhotoVersionPayload,
+  clearPhotoCache,
+  estimateBase64ByteLength,
+  isValidJpegDataUrl,
+  seedPhotoCache,
+} from './photoService';
 import {
   generateStudentLoginId,
   generateTGLoginId,
@@ -173,6 +186,30 @@ function mapUserDoc(data: Record<string, unknown>, uid: string): UserAccount {
     inviteId: data.inviteId as string | undefined,
     createdAt: timestampToMillis(data.createdAt),
     updatedAt: timestampToMillis(data.updatedAt),
+  };
+}
+
+function mapStudentProfileDoc(d: Record<string, unknown>, id: string): StudentProfile {
+  return {
+    uid: (d.uid as string) || id,
+    loginId: d.loginId as string,
+    fullName: d.fullName as string,
+    contactNumber: d.contactNumber as string,
+    branch: d.branch as string,
+    batchId: d.batchId as string,
+    batchName: d.batchName as string,
+    assignedTgUid: d.assignedTgUid as string,
+    assignedTgName: d.assignedTgName as string,
+    parentContact: d.parentContact as string,
+    photoVersionId: typeof d.photoVersionId === 'string' ? d.photoVersionId : undefined,
+    photoUpdatedAt: d.photoUpdatedAt ? timestampToMillis(d.photoUpdatedAt) : undefined,
+    photoUrl: typeof d.photoUrl === 'string' ? d.photoUrl : undefined,
+    photoPath: typeof d.photoPath === 'string' ? d.photoPath : undefined,
+    recoveryEmail: (d.recoveryEmail as string) || '',
+    recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
+    profileCompletedAt: timestampToMillis(d.profileCompletedAt),
+    createdAt: timestampToMillis(d.createdAt),
+    updatedAt: timestampToMillis(d.updatedAt),
   };
 }
 
@@ -453,6 +490,7 @@ export const authService = {
   },
 
   async logout(): Promise<void> {
+    clearPhotoCache();
     await pushService.unregisterCurrentDeviceOnLogout().catch(() => {});
     await signOut(auth).catch(() => {});
   },
@@ -540,26 +578,7 @@ export const authService = {
           callback(null);
           return;
         }
-        const d = snap.data();
-        callback({
-          uid: d.uid,
-          loginId: d.loginId,
-          fullName: d.fullName,
-          contactNumber: d.contactNumber,
-          branch: d.branch,
-          batchId: d.batchId,
-          batchName: d.batchName,
-          assignedTgUid: d.assignedTgUid,
-          assignedTgName: d.assignedTgName,
-          parentContact: d.parentContact,
-          photoUrl: d.photoUrl,
-          photoPath: d.photoPath || '',
-          recoveryEmail: d.recoveryEmail || '',
-          recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
-          profileCompletedAt: timestampToMillis(d.profileCompletedAt),
-          createdAt: timestampToMillis(d.createdAt),
-          updatedAt: timestampToMillis(d.updatedAt),
-        });
+        callback(mapStudentProfileDoc(snap.data(), snap.id));
       },
       (error) => {
         logFirestoreError(error, OperationType.GET, `${STUDENT_PROFILES_COL}/${uid}`);
@@ -846,14 +865,41 @@ export const authService = {
   },
 
   async finalizeStudentProfileWithVerifiedEmail(
-    profile: StudentProfile & { recoveryEmail: string }
+    profile: Omit<StudentProfile, 'photoUrl' | 'photoPath'> & {
+      recoveryEmail: string;
+      photoAsset?: CapturedPhotoAsset;
+      photoUrl?: string;
+      photoPath?: string;
+    }
   ): Promise<void> {
     const cleanRecoveryEmail = profile.recoveryEmail.trim().toLowerCase();
     const cleanName = profile.fullName.trim().slice(0, 100) || 'Student';
     const profileRef = doc(db, STUDENT_PROFILES_COL, profile.uid);
     const userRef = doc(db, USERS_COL, profile.uid);
 
+    const resolvedAsset: CapturedPhotoAsset | null =
+      profile.photoAsset ||
+      (isValidJpegDataUrl(profile.photoUrl)
+        ? {
+            dataUrl: profile.photoUrl,
+            contentType: 'image/jpeg',
+            imageSizeBytes: estimateBase64ByteLength(profile.photoUrl),
+            width: 320,
+            height: 320,
+          }
+        : null);
+
+    if (!resolvedAsset) {
+      throw new Error('A valid captured live JPEG photograph is required to finalize registration.');
+    }
+
+    const { versionId, payload: photoVersionPayload } = buildPhotoVersionPayload(
+      profile.uid,
+      resolvedAsset
+    );
+
     const batch = writeBatch(db);
+    batch.set(doc(db, PHOTO_VERSIONS_COL, versionId), photoVersionPayload);
     batch.set(profileRef, {
       uid: profile.uid,
       loginId: profile.loginId,
@@ -865,8 +911,8 @@ export const authService = {
       assignedTgUid: profile.assignedTgUid,
       assignedTgName: profile.assignedTgName.slice(0, 100),
       parentContact: profile.parentContact.trim(),
-      photoUrl: profile.photoUrl,
-      photoPath: profile.photoPath || '',
+      photoVersionId: versionId,
+      photoUpdatedAt: serverTimestamp(),
       recoveryEmail: cleanRecoveryEmail,
       recoveryEmailVerified: true,
       profileCompletedAt: serverTimestamp(),
@@ -898,6 +944,7 @@ export const authService = {
         branch: profile.branch.trim().slice(0, 100),
         batch: profile.batchName.trim().slice(0, 60),
         tg: profile.assignedTgName.trim().slice(0, 100),
+        photoVersionId: versionId,
         immutable: true,
       },
     });
@@ -906,6 +953,7 @@ export const authService = {
 
     try {
       await batch.commit();
+      seedPhotoCache(versionId, resolvedAsset.dataUrl);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${STUDENT_PROFILES_COL}/${profile.uid}`);
     }
@@ -1202,7 +1250,7 @@ export const authService = {
   subscribeTGDirectory(
     callback: (tgs: TGProfile[]) => void
   ): Unsubscribe {
-    const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(2000));
+    const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(500));
     return onSnapshot(
       q,
       (snapshot) => {
@@ -1232,7 +1280,7 @@ export const authService = {
     const q = query(
       collection(db, USERS_COL),
       where('role', 'in', ['HOD', 'TG', 'STUDENT']),
-      limit(5000)
+      limit(1500)
     );
     return onSnapshot(
       q,
@@ -1250,7 +1298,7 @@ export const authService = {
     callback: (invites: AccountInvite[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      query(collection(db, INVITES_COL), limit(5000)),
+      query(collection(db, INVITES_COL), limit(1500)),
       (snapshot) => {
         const list: AccountInvite[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1283,30 +1331,11 @@ export const authService = {
     callback: (profiles: StudentProfile[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      query(collection(db, STUDENT_PROFILES_COL), limit(5000)),
+      query(collection(db, STUDENT_PROFILES_COL), limit(1500)),
       (snapshot) => {
-        const list: StudentProfile[] = snapshot.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            uid: d.uid,
-            loginId: d.loginId,
-            fullName: d.fullName,
-            contactNumber: d.contactNumber,
-            branch: d.branch,
-            batchId: d.batchId,
-            batchName: d.batchName,
-            assignedTgUid: d.assignedTgUid,
-            assignedTgName: d.assignedTgName,
-            parentContact: d.parentContact,
-            photoUrl: d.photoUrl,
-            photoPath: d.photoPath || '',
-            recoveryEmail: d.recoveryEmail || '',
-            recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
-            profileCompletedAt: timestampToMillis(d.profileCompletedAt),
-            createdAt: timestampToMillis(d.createdAt),
-            updatedAt: timestampToMillis(d.updatedAt),
-          };
-        });
+        const list: StudentProfile[] = snapshot.docs.map((docSnap) =>
+          mapStudentProfileDoc(docSnap.data(), docSnap.id)
+        );
         callback(list);
       },
       (error) => {
@@ -1319,7 +1348,7 @@ export const authService = {
     callback: (profiles: TGProfile[]) => void
   ): Unsubscribe {
     return onSnapshot(
-      query(collection(db, TG_PROFILES_COL), limit(2000)),
+      query(collection(db, TG_PROFILES_COL), limit(500)),
       (snapshot) => {
         const list: TGProfile[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -1372,39 +1401,53 @@ export const authService = {
     const q = query(
       collection(db, STUDENT_PROFILES_COL),
       where('assignedTgUid', '==', tgUid),
-      limit(2000)
+      limit(500)
     );
     return onSnapshot(
       q,
       (snapshot) => {
-        const list: StudentProfile[] = snapshot.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            uid: d.uid,
-            loginId: d.loginId,
-            fullName: d.fullName,
-            contactNumber: d.contactNumber,
-            branch: d.branch,
-            batchId: d.batchId,
-            batchName: d.batchName,
-            assignedTgUid: d.assignedTgUid,
-            assignedTgName: d.assignedTgName,
-            parentContact: d.parentContact,
-            photoUrl: d.photoUrl,
-            photoPath: d.photoPath || '',
-            recoveryEmail: d.recoveryEmail || '',
-            recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
-            profileCompletedAt: timestampToMillis(d.profileCompletedAt),
-            createdAt: timestampToMillis(d.createdAt),
-            updatedAt: timestampToMillis(d.updatedAt),
-          };
-        });
+        const list: StudentProfile[] = snapshot.docs.map((docSnap) =>
+          mapStudentProfileDoc(docSnap.data(), docSnap.id)
+        );
         callback(list);
       },
       (error) => {
         logFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
       }
     );
+  },
+
+  async fetchStudentProfilesPage(params: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    assignedTgUid?: string;
+  }): Promise<{
+    profiles: StudentProfile[];
+    nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+    hasMore: boolean;
+  }> {
+    const pageSize = Math.min(Math.max(params.pageSize || 50, 10), 200);
+    const colRef = collection(db, STUDENT_PROFILES_COL);
+    const constraints = params.assignedTgUid
+      ? [where('assignedTgUid', '==', params.assignedTgUid), orderBy('fullName', 'asc')]
+      : [orderBy('fullName', 'asc')];
+
+    const q = params.cursor
+      ? query(colRef, ...constraints, startAfter(params.cursor), limit(pageSize))
+      : query(colRef, ...constraints, limit(pageSize));
+
+    try {
+      const snap = await getDocs(q);
+      const profiles = snap.docs.map((docSnap) => mapStudentProfileDoc(docSnap.data(), docSnap.id));
+      const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      return {
+        profiles,
+        nextCursor,
+        hasMore: snap.docs.length === pageSize,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
+    }
   },
 
   async getExistingProvisionedLookup(): Promise<{
@@ -2067,14 +2110,16 @@ export const authService = {
       const profileRef = doc(db, STUDENT_PROFILES_COL, targetUid);
       const lockRef = doc(db, 'studentRequestLocks', targetUid);
       try {
-        const [profileSnap, lockSnap, reqSnap] = await Promise.all([
+        const [profileSnap, lockSnap, reqSnap, photoSnap] = await Promise.all([
           getDoc(profileRef),
           getDoc(lockRef),
           getDocs(query(collection(db, 'gatePassRequests'), where('studentUid', '==', targetUid))),
+          getDocs(query(collection(db, PHOTO_VERSIONS_COL), where('studentUid', '==', targetUid))),
         ]);
         if (profileSnap.exists()) refsToDelete.set(profileRef.path, profileRef);
         if (lockSnap.exists()) refsToDelete.set(lockRef.path, lockRef);
         reqSnap.docs.forEach((d) => refsToDelete.set(d.ref.path, d.ref));
+        photoSnap.docs.forEach((d) => refsToDelete.set(d.ref.path, d.ref));
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, `gatePassRequests/${targetUid}`);
       }
@@ -2356,16 +2401,20 @@ export const authService = {
     const uidList = Array.from(verifiedStudentUids);
     const purgedRequestIds = new Set<string>();
 
-    // Query every gatePassRequest belonging to any student in this batch (chunks of 30 for Firestore `in`)
+    // Query every gatePassRequest and studentPhotoVersion belonging to any student in this batch (chunks of 30 for Firestore `in`)
     try {
       for (let i = 0; i < uidList.length; i += 30) {
         const chunk = uidList.slice(i, i + 30);
-        const reqSnap = await getDocs(
-          query(collection(db, 'gatePassRequests'), where('studentUid', 'in', chunk))
-        );
+        const [reqSnap, photoSnap] = await Promise.all([
+          getDocs(query(collection(db, 'gatePassRequests'), where('studentUid', 'in', chunk))),
+          getDocs(query(collection(db, PHOTO_VERSIONS_COL), where('studentUid', 'in', chunk))),
+        ]);
         reqSnap.docs.forEach((d) => {
           refsToDelete.set(d.ref.path, d.ref);
           purgedRequestIds.add(d.id);
+        });
+        photoSnap.docs.forEach((d) => {
+          refsToDelete.set(d.ref.path, d.ref);
         });
       }
 

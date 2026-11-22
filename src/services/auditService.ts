@@ -1,14 +1,18 @@
 import {
   collection,
   doc,
+  getDocs,
   setDoc,
   query,
   where,
   orderBy,
   limit,
+  startAfter,
   onSnapshot,
   serverTimestamp,
   Unsubscribe,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import {
   db,
@@ -23,6 +27,7 @@ import { AuditEvent, UserRole, GatePassStatus } from '../types';
 const AUDIT_COLLECTION = 'gatePassAuditEvents';
 
 export function buildAuditEventDoc(event: {
+  deterministicId?: string;
   requestId?: string;
   actorUid: string;
   actorRole: UserRole;
@@ -33,7 +38,7 @@ export function buildAuditEventDoc(event: {
   metadata?: Record<string, unknown>;
 }) {
   const randomPart = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
-  const id = `audit_${Date.now()}_${randomPart}`.slice(0, 120);
+  const id = (event.deterministicId || `audit_${Date.now()}_${randomPart}`).slice(0, 120);
 
   const payload: Record<string, unknown> = {
     id,
@@ -54,8 +59,24 @@ export function buildAuditEventDoc(event: {
   return { id, payload };
 }
 
+function mapAuditDoc(data: DocumentData, id: string): AuditEvent {
+  return {
+    id: (data.id as string) || id,
+    requestId: data.requestId as string | undefined,
+    actorUid: data.actorUid as string,
+    actorRole: data.actorRole as AuditEvent['actorRole'],
+    actorName: data.actorName as string,
+    action: data.action as AuditEvent['action'],
+    fromStatus: data.fromStatus as AuditEvent['fromStatus'],
+    toStatus: data.toStatus as AuditEvent['toStatus'],
+    timestamp: timestampToMillis(data.timestamp),
+    metadata: data.metadata as Record<string, unknown> | undefined,
+  };
+}
+
 export const auditService = {
   async logEvent(event: {
+    deterministicId?: string;
     requestId?: string;
     actorUid: string;
     actorRole: UserRole;
@@ -82,27 +103,13 @@ export const auditService = {
     const colRef = collection(db, AUDIT_COLLECTION);
     const q =
       role === 'HOD'
-        ? query(colRef, orderBy('timestamp', 'desc'), limit(200))
-        : query(colRef, where('actorUid', '==', uid), orderBy('timestamp', 'desc'), limit(100));
+        ? query(colRef, orderBy('timestamp', 'desc'), limit(100))
+        : query(colRef, where('actorUid', '==', uid), orderBy('timestamp', 'desc'), limit(50));
 
     return onSnapshot(
       q,
       (snapshot) => {
-        const events: AuditEvent[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: data.id || d.id,
-            requestId: data.requestId,
-            actorUid: data.actorUid,
-            actorRole: data.actorRole,
-            actorName: data.actorName,
-            action: data.action,
-            fromStatus: data.fromStatus,
-            toStatus: data.toStatus,
-            timestamp: timestampToMillis(data.timestamp),
-            metadata: data.metadata,
-          };
-        });
+        const events = snapshot.docs.map((d) => mapAuditDoc(d.data(), d.id));
         events.sort((a, b) => b.timestamp - a.timestamp);
         callback(events);
       },
@@ -110,5 +117,40 @@ export const auditService = {
         logFirestoreError(error, OperationType.LIST, AUDIT_COLLECTION);
       }
     );
+  },
+
+  async fetchAuditLogsPage(params: {
+    role: UserRole;
+    uid: string;
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  }): Promise<{
+    logs: AuditEvent[];
+    nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+    hasMore: boolean;
+  }> {
+    const pageSize = Math.min(Math.max(params.pageSize || 50, 10), 100);
+    const colRef = collection(db, AUDIT_COLLECTION);
+    const constraints =
+      params.role === 'HOD'
+        ? [orderBy('timestamp', 'desc')]
+        : [where('actorUid', '==', params.uid), orderBy('timestamp', 'desc')];
+
+    const q = params.cursor
+      ? query(colRef, ...constraints, startAfter(params.cursor), limit(pageSize))
+      : query(colRef, ...constraints, limit(pageSize));
+
+    try {
+      const snap = await getDocs(q);
+      const logs = snap.docs.map((d) => mapAuditDoc(d.data(), d.id));
+      const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      return {
+        logs,
+        nextCursor,
+        hasMore: snap.docs.length === pageSize,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, AUDIT_COLLECTION);
+    }
   },
 };

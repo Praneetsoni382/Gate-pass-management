@@ -2,14 +2,18 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   query,
   where,
   orderBy,
   limit,
+  startAfter,
   runTransaction,
   serverTimestamp,
   onSnapshot,
   Unsubscribe,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import {
   db,
@@ -21,13 +25,20 @@ import {
 import { GatePassRequest, UserRole } from '../types';
 import { buildAuditEventDoc } from './auditService';
 import { pushService } from './pushService';
+import {
+  getEstimatedServerNow,
+  hasSyncedServerClock,
+  recordServerClockSample,
+  syncServerTimeOffset,
+} from '../utils/serverTime';
 
 const REQUESTS_COL = 'gatePassRequests';
 const LOCKS_COL = 'studentRequestLocks';
 const PROFILES_COL = 'studentProfiles';
 const TG_DIR_COL = 'tgDirectory';
 const AUDIT_COL = 'gatePassAuditEvents';
-const PASS_VALIDITY_MS = 30 * 60 * 1000;
+export const PASS_VALIDITY_MS = 30 * 60 * 1000;
+export const EXPIRY_SAFETY_BUFFER_MS = 6000;
 
 export function generateUniqueGatePassNo(year = new Date().getFullYear()): string {
   const bytes = new Uint8Array(4);
@@ -37,6 +48,54 @@ export function generateUniqueGatePassNo(year = new Date().getFullYear()): strin
     .join('')
     .toUpperCase();
   return `GP${year}-${hex}`;
+}
+
+export function isPassLogicallyExpired(
+  req: Pick<GatePassRequest, 'status' | 'passActivatedAt' | 'expiresAt'>,
+  nowMs = getEstimatedServerNow(),
+  bufferMs = 0
+): boolean {
+  if (req.status !== 'APPROVED_ACTIVE') return false;
+  const expiresAt =
+    typeof req.expiresAt === 'number' && req.expiresAt > 0
+      ? req.expiresAt
+      : typeof req.passActivatedAt === 'number' && req.passActivatedAt > 0
+      ? req.passActivatedAt + PASS_VALIDITY_MS
+      : 0;
+  if (!expiresAt) return false;
+  return nowMs >= expiresAt + bufferMs;
+}
+
+export function getRoleExpiryStaggerMs(role: UserRole): number {
+  return role === 'STUDENT' ? 6000 : role === 'TG' ? 9500 : 13000;
+}
+
+export function getNextExpiryTriggerDelayMs(
+  requests: Pick<GatePassRequest, 'status' | 'passActivatedAt' | 'expiresAt'>[],
+  role: UserRole,
+  nowMs = getEstimatedServerNow(),
+  jitterMs = 0
+): number | null {
+  let earliestTargetAt: number | null = null;
+  const stagger = getRoleExpiryStaggerMs(role) + Math.max(0, jitterMs);
+
+  for (const req of requests) {
+    if (req.status !== 'APPROVED_ACTIVE') continue;
+    const expiresAt =
+      typeof req.expiresAt === 'number' && req.expiresAt > 0
+        ? req.expiresAt
+        : typeof req.passActivatedAt === 'number' && req.passActivatedAt > 0
+        ? req.passActivatedAt + PASS_VALIDITY_MS
+        : 0;
+    if (!expiresAt) continue;
+    const triggerAt = expiresAt + stagger;
+    if (earliestTargetAt === null || triggerAt < earliestTargetAt) {
+      earliestTargetAt = triggerAt;
+    }
+  }
+
+  if (earliestTargetAt === null) return null;
+  return Math.max(0, earliestTargetAt - nowMs);
 }
 
 function dispatchNotificationReliably(
@@ -73,7 +132,8 @@ function mapRequestDoc(data: Record<string, unknown>, id: string): GatePassReque
     branch: data.branch as string,
     academicBatch: data.academicBatch as string,
     parentContact: data.parentContact as string,
-    photoUrl: data.photoUrl as string,
+    photoVersionId: typeof data.photoVersionId === 'string' ? data.photoVersionId : undefined,
+    photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : undefined,
     reason: data.reason as string,
     status: data.status as GatePassRequest['status'],
     createdAt: timestampToMillis(data.createdAt),
@@ -122,12 +182,12 @@ export const passService = {
         callback(list);
       };
 
+      // Active approval & active-pass queue is never silently truncated so no active pass is missed
       const activeQ = query(
         colRef,
-        where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE']),
-        limit(250)
+        where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE'])
       );
-      const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(300));
+      const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(100));
 
       const unsubActive = onSnapshot(
         activeQ,
@@ -165,8 +225,8 @@ export const passService = {
 
     const q =
       role === 'TG'
-        ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(200))
-        : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(50));
+        ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(100))
+        : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(30));
 
     return onSnapshot(
       q,
@@ -181,6 +241,43 @@ export const passService = {
     );
   },
 
+  async fetchHistoryPage(params: {
+    role: UserRole;
+    uid: string;
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  }): Promise<{
+    requests: GatePassRequest[];
+    nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+    hasMore: boolean;
+  }> {
+    const pageSize = Math.min(Math.max(params.pageSize || 25, 10), 100);
+    const colRef = collection(db, REQUESTS_COL);
+    const baseConstraints =
+      params.role === 'HOD'
+        ? [orderBy('createdAt', 'desc')]
+        : params.role === 'TG'
+        ? [where('tgUid', '==', params.uid), orderBy('createdAt', 'desc')]
+        : [where('studentUid', '==', params.uid), orderBy('createdAt', 'desc')];
+
+    const q = params.cursor
+      ? query(colRef, ...baseConstraints, startAfter(params.cursor), limit(pageSize))
+      : query(colRef, ...baseConstraints, limit(pageSize));
+
+    try {
+      const snap = await getDocs(q);
+      const requests = snap.docs.map((d) => mapRequestDoc(d.data(), d.id));
+      const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      return {
+        requests,
+        nextCursor,
+        hasMore: snap.docs.length === pageSize,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+    }
+  },
+
   async createRequest(data: {
     studentUid: string;
     studentName: string;
@@ -188,7 +285,8 @@ export const passService = {
     branch: string;
     academicBatch: string;
     parentContact: string;
-    photoUrl: string;
+    photoVersionId?: string;
+    photoUrl?: string;
     reason: string;
     tgUid: string;
     tgName: string;
@@ -213,11 +311,12 @@ export const passService = {
       const lock = initialLockSnap.data();
       const lockStatus = lock.status as string;
       const activatedMs = lock.passActivatedAt ? timestampToMillis(lock.passActivatedAt) : 0;
+      const estimatedNow = getEstimatedServerNow();
 
       if (
         lockStatus === 'APPROVED_ACTIVE' &&
         activatedMs > 0 &&
-        Date.now() >= activatedMs + PASS_VALIDITY_MS + 4000
+        estimatedNow >= activatedMs + PASS_VALIDITY_MS + EXPIRY_SAFETY_BUFFER_MS
       ) {
         try {
           await this.expirePass(
@@ -237,7 +336,7 @@ export const passService = {
       } else if (
         lockStatus === 'APPROVED_ACTIVE' &&
         activatedMs > 0 &&
-        Date.now() >= activatedMs + PASS_VALIDITY_MS
+        estimatedNow >= activatedMs + PASS_VALIDITY_MS
       ) {
         return {
           success: false,
@@ -290,7 +389,7 @@ export const passService = {
           );
         }
 
-        const year = new Date().getFullYear();
+        const year = new Date(getEstimatedServerNow()).getFullYear();
         let candidateNo = generateUniqueGatePassNo(year);
         let reqRef = doc(db, REQUESTS_COL, candidateNo);
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -303,8 +402,13 @@ export const passService = {
         const tgDirData = tgDirSnap.data() as Record<string, unknown>;
         const authoritativeStudentName = String(stuProfile.fullName || '').slice(0, 100);
         const authoritativeTgName = String(tgDirData.fullName || stuProfile.assignedTgName || '').slice(0, 100);
+        const authoritativePhotoVersionId =
+          typeof stuProfile.photoVersionId === 'string' && stuProfile.photoVersionId.trim()
+            ? stuProfile.photoVersionId.trim()
+            : '';
+        const legacyPhotoUrl = String(stuProfile.photoUrl || '');
 
-        const reqPayload = {
+        const reqPayload: Record<string, unknown> = {
           id: candidateNo,
           gatePassNo: candidateNo,
           studentUid: data.studentUid,
@@ -313,7 +417,9 @@ export const passService = {
           branch: String(stuProfile.branch || '').slice(0, 100),
           academicBatch: String(stuProfile.batchName || '').slice(0, 60),
           parentContact: String(stuProfile.parentContact || '').slice(0, 15),
-          photoUrl: String(stuProfile.photoUrl || ''),
+          ...(authoritativePhotoVersionId
+            ? { photoVersionId: authoritativePhotoVersionId }
+            : { photoUrl: legacyPhotoUrl }),
           reason: cleanReason,
           status: 'PENDING_TG' as const,
           tgUid: assignedTgUid,
@@ -339,15 +445,15 @@ export const passService = {
           actorName: authoritativeStudentName || 'Student',
           action: 'REQUEST_CREATED',
           toStatus: 'PENDING_TG',
-          metadata: { reason: reqPayload.reason, assignedTg: reqPayload.tgName },
+          metadata: { reason: cleanReason, assignedTg: authoritativeTgName },
         });
         tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
         createdPassNo = candidateNo;
         createdRequestPayload = {
-          ...reqPayload,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          ...(reqPayload as Omit<GatePassRequest, 'createdAt' | 'updatedAt'>),
+          createdAt: getEstimatedServerNow(),
+          updatedAt: getEstimatedServerNow(),
         };
       });
     } catch (error) {
@@ -400,11 +506,7 @@ export const passService = {
           updatedAt: serverTimestamp(),
         });
 
-        if (
-          lockSnap.exists() &&
-          lockSnap.data()?.activeRequestId === requestId &&
-          lockSnap.data()?.status === 'PENDING_TG'
-        ) {
+        if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
           tx.update(lockRef, {
             status: 'PENDING_HOD',
             updatedAt: serverTimestamp(),
@@ -464,11 +566,7 @@ export const passService = {
           updatedAt: serverTimestamp(),
         });
 
-        if (
-          lockSnap.exists() &&
-          lockSnap.data()?.activeRequestId === requestId &&
-          lockSnap.data()?.status === 'PENDING_HOD'
-        ) {
+        if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
           tx.update(lockRef, {
             status: 'APPROVED_ACTIVE',
             passActivatedAt: serverTimestamp(),
@@ -488,6 +586,14 @@ export const passService = {
         });
         tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
       });
+
+      const refreshed = await getDoc(reqRef).catch(() => null);
+      if (refreshed?.exists()) {
+        const activatedMs = timestampToMillis(refreshed.data()?.passActivatedAt);
+        if (activatedMs > 0) {
+          recordServerClockSample(activatedMs);
+        }
+      }
     } catch (error) {
       if (error instanceof RequestRejectedError) {
         throw error;
@@ -504,11 +610,16 @@ export const passService = {
     actorUid: string,
     actorRole: UserRole,
     actorName: string
-  ): Promise<void> {
+  ): Promise<boolean> {
+    if (!hasSyncedServerClock()) {
+      await syncServerTimeOffset();
+    }
     const reqRef = doc(db, REQUESTS_COL, requestId);
     const lockRef = doc(db, LOCKS_COL, studentUid);
+    const cleanExpireActorName = (actorName || '').trim().slice(0, 100) || 'Portal User';
 
-    try {
+    const runExpireTx = async (deterministicAuditId: string): Promise<boolean> => {
+      let txTransitioned = false;
       await runTransaction(db, async (tx) => {
         const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
 
@@ -522,7 +633,7 @@ export const passService = {
         }
 
         const activatedMs = timestampToMillis(activatedTs);
-        if (Date.now() < activatedMs + PASS_VALIDITY_MS + 4000) {
+        if (getEstimatedServerNow() < activatedMs + PASS_VALIDITY_MS + EXPIRY_SAFETY_BUFFER_MS) {
           return;
         }
 
@@ -531,17 +642,12 @@ export const passService = {
           updatedAt: serverTimestamp(),
         });
 
-        if (
-          lockSnap.exists() &&
-          lockSnap.data()?.activeRequestId === requestId &&
-          lockSnap.data()?.status === 'APPROVED_ACTIVE'
-        ) {
+        if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
           tx.delete(lockRef);
         }
 
-        const cleanExpireActorName =
-          (actorName || '').trim().slice(0, 100) || 'Portal User';
         const audit = buildAuditEventDoc({
+          deterministicId: deterministicAuditId,
           requestId,
           actorUid,
           actorRole,
@@ -551,9 +657,68 @@ export const passService = {
           toStatus: 'EXPIRED',
         });
         tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+        txTransitioned = true;
       });
+      return txTransitioned;
+    };
+
+    try {
+      return await runExpireTx(`audit_expire_${requestId}`);
     } catch (error) {
+      const errCode =
+        error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+      if (errCode === 'permission-denied') {
+        try {
+          const rand = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
+          return await runExpireTx(`audit_expire_${requestId}_${rand}`);
+        } catch (retryErr) {
+          handleFirestoreError(retryErr, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+        }
+      }
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
+  },
+
+  async reconcileExpiredPasses(params: {
+    requests: GatePassRequest[];
+    actorUid: string;
+    actorRole: UserRole;
+    actorName: string;
+    staggerMs?: number;
+    maxBatch?: number;
+  }): Promise<{ expiredIds: string[]; failedIds: string[] }> {
+    if (!hasSyncedServerClock()) {
+      await syncServerTimeOffset();
+    }
+    const bufferMs =
+      typeof params.staggerMs === 'number'
+        ? params.staggerMs
+        : getRoleExpiryStaggerMs(params.actorRole);
+    const now = getEstimatedServerNow();
+    const candidates = params.requests
+      .filter((r) => isPassLogicallyExpired(r, now, bufferMs))
+      .slice(0, params.maxBatch || 15);
+
+    const expiredIds: string[] = [];
+    const failedIds: string[] = [];
+
+    for (const req of candidates) {
+      try {
+        const transitioned = await this.expirePass(
+          req.id,
+          req.studentUid,
+          params.actorUid,
+          params.actorRole,
+          params.actorName
+        );
+        if (transitioned) {
+          expiredIds.push(req.id);
+        }
+      } catch {
+        failedIds.push(req.id);
+      }
+    }
+
+    return { expiredIds, failedIds };
   },
 };

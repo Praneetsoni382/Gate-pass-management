@@ -25,6 +25,7 @@ import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
+import { StudentPhoto } from '../common/StudentPhoto';
 
 interface StudentsManagementViewProps {
   batches: AcademicBatch[];
@@ -47,6 +48,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
 }) => {
   const [selectedBatchId, setSelectedBatchId] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [pageSize, setPageSize] = useState(50);
   const [activeVaultStudent, setActiveVaultStudent] = useState<StudentVaultRecord | null>(null);
   const [isImportOpen, setIsImportOpen] = useState(false);
 
@@ -139,6 +141,11 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     });
   }, [allStudentRecords, selectedBatch, searchQuery]);
 
+  const visibleStudents = useMemo(
+    () => filteredStudents.slice(0, pageSize),
+    [filteredStudents, pageSize]
+  );
+
   const openVault = (student: StudentVaultRecord) => {
     setActiveVaultStudent(student);
     setPurgeConfirmTarget(null);
@@ -220,7 +227,10 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           <select
             id="student-batch-select"
             value={effectiveBatchId}
-            onChange={(e) => setSelectedBatchId(e.target.value)}
+            onChange={(e) => {
+              setSelectedBatchId(e.target.value);
+              setPageSize(50);
+            }}
             className="w-full text-sm px-3.5 py-2.5 border border-slate-300 rounded-xl bg-white font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
           >
             <option value="ALL">
@@ -240,13 +250,16 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPageSize(50);
+              }}
               placeholder="Search student name, branch, or login ID…"
               className="w-full text-sm font-medium pl-10 pr-3.5 py-2.5 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
           <div className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
-            Showing {filteredStudents.length} student(s)
+            Showing {visibleStudents.length} of {filteredStudents.length} student(s)
           </div>
           <button
             type="button"
@@ -347,7 +360,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
-                {filteredStudents.map((student) => (
+                {visibleStudents.map((student) => (
                   <tr key={student.uid} className="hover:bg-[#f8faff] transition-colors">
                     <td className="px-4 py-3.5 font-extrabold text-[#0b235a]">
                       {student.fullName}
@@ -411,6 +424,21 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                 ))}
               </tbody>
             </table>
+
+            {filteredStudents.length > visibleStudents.length && (
+              <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+                <span className="tabular-nums">
+                  Showing {visibleStudents.length} of {filteredStudents.length} students
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPageSize((prev) => prev + 50)}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold"
+                >
+                  Load 50 More
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -496,17 +524,16 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
             <div className="p-6 space-y-6 overflow-y-auto max-h-[78vh] text-sm">
               {/* Identity + Photo */}
               <div className="flex flex-col sm:flex-row gap-4 items-start pb-5 border-b border-slate-200">
-                {activeVaultStudent.photoUrl ? (
-                  <img
-                    src={activeVaultStudent.photoUrl}
+                <div className="w-20 h-24 rounded-xl border border-slate-300 overflow-hidden bg-slate-100 shrink-0">
+                  <StudentPhoto
+                    photoVersionId={activeVaultStudent.photoVersionId}
+                    legacyPhotoUrl={activeVaultStudent.photoUrl}
                     alt={activeVaultStudent.fullName}
-                    className="w-20 h-24 object-cover rounded-xl border border-slate-300 shrink-0"
+                    className="w-full h-full"
+                    imgClassName="w-full h-full object-cover"
+                    placeholderLabel="Photo Pending"
                   />
-                ) : (
-                  <div className="w-20 h-24 rounded-xl border border-slate-200 bg-slate-100 flex items-center justify-center text-center text-xs font-bold text-slate-500 p-2 shrink-0">
-                    Photo Pending
-                  </div>
-                )}
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 flex-1 w-full">
                   <div>

@@ -1501,15 +1501,18 @@ function escapeEmailHtml(value: string): string {
         }
       }
 
-      // Clean up any server-only recoveryChallenges & notification records bound to this purged UID
-      const challengeSnap = await adminRes.db
-        .collection('recoveryChallenges')
-        .where('uid', '==', targetUid)
-        .get();
-      if (!challengeSnap.empty) {
-        const batch = adminRes.db.batch();
-        challengeSnap.docs.forEach((docSnap) => batch.delete(docSnap.ref));
-        await batch.commit();
+      // Clean up any server-only recoveryChallenges, photo versions & notification records bound to this purged UID
+      const [challengeSnap, photoVerSnap] = await Promise.all([
+        adminRes.db.collection('recoveryChallenges').where('uid', '==', targetUid).get(),
+        adminRes.db.collection('studentPhotoVersions').where('studentUid', '==', targetUid).get(),
+      ]);
+      const extraDeleteRefs = [...challengeSnap.docs, ...photoVerSnap.docs];
+      if (extraDeleteRefs.length > 0) {
+        for (let i = 0; i < extraDeleteRefs.length; i += 400) {
+          const batch = adminRes.db.batch();
+          extraDeleteRefs.slice(i, i + 400).forEach((docSnap) => batch.delete(docSnap.ref));
+          await batch.commit();
+        }
       }
       await purgeUserNotificationRecords(adminRes.db, targetUid).catch(() => 0);
 
@@ -1789,14 +1792,16 @@ function escapeEmailHtml(value: string): string {
 
       const finalUids = Array.from(verifiedStudentUids);
 
-      // Collect any remaining recoveryChallenges and gatePassRequests for verified student UIDs
+      // Collect any remaining recoveryChallenges, studentPhotoVersions, and gatePassRequests for verified student UIDs
       for (let i = 0; i < finalUids.length; i += 30) {
         const uidChunk = finalUids.slice(i, i + 30);
-        const [challengesSnap, reqsSnap] = await Promise.all([
+        const [challengesSnap, photoVersSnap, reqsSnap] = await Promise.all([
           adminRes.db.collection('recoveryChallenges').where('uid', 'in', uidChunk).get(),
+          adminRes.db.collection('studentPhotoVersions').where('studentUid', 'in', uidChunk).get(),
           adminRes.db.collection('gatePassRequests').where('studentUid', 'in', uidChunk).get(),
         ]);
         challengesSnap.docs.forEach((d) => refsToDelete.set(d.ref.path, d.ref));
+        photoVersSnap.docs.forEach((d) => refsToDelete.set(d.ref.path, d.ref));
         reqsSnap.docs.forEach((d) => {
           refsToDelete.set(d.ref.path, d.ref);
           deletedRequestIds.add(d.id);
@@ -2727,7 +2732,11 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, runtime: process.env.VERCEL ? 'vercel' : 'node' });
+    res.json({ ok: true, runtime: process.env.VERCEL ? 'vercel' : 'node', serverNowMs: Date.now() });
+  });
+
+  app.get('/api/server-time', (_req: Request, res: Response) => {
+    res.json({ ok: true, serverNowMs: Date.now() });
   });
 
   app.use('/api/recovery', createRecoveryRouter());

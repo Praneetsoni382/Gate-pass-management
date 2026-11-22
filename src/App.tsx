@@ -1,6 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { X } from 'lucide-react';
-import { formatIST, getRemainingSeconds } from './utils/date';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
+import { formatIST } from './utils/date';
+import { getEstimatedServerNow, hasSyncedServerClock, syncServerTimeOffset } from './utils/serverTime';
 import { getHodRequestDisplayStatus } from './utils/historyFilters';
 import { formatUserErrorMessage } from './utils/errorMessage';
 import {
@@ -15,7 +17,12 @@ import {
   ForegroundToastItem,
 } from './types';
 import { authService, FIXED_HOD_EMAIL } from './services/authService';
-import { passService } from './services/passService';
+import {
+  passService,
+  getNextExpiryTriggerDelayMs,
+  getRoleExpiryStaggerMs,
+  isPassLogicallyExpired,
+} from './services/passService';
 import { batchService } from './services/batchService';
 import { auditService } from './services/auditService';
 import { notificationService } from './services/notificationService';
@@ -25,6 +32,7 @@ import {
   isValidSafeInternalPath,
   pushService,
 } from './services/pushService';
+import { StudentPhoto } from './components/common/StudentPhoto';
 
 import { LoginPage } from './pages/LoginPage';
 import { CreateRequestModal } from './components/student/CreateRequestModal';
@@ -60,7 +68,20 @@ export default function App() {
   const [studentProfile, setStudentProfile] = useState<StudentProfile | null>(null);
   const [tgProfile, setTgProfile] = useState<TGProfile | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditEvent[]>([]);
-  const [currentTime, setCurrentTime] = useState<string>(formatIST(Date.now()));
+  const [extraHistoryRequests, setExtraHistoryRequests] = useState<GatePassRequest[]>([]);
+  const [hasMoreHistory, setHasMoreHistory] = useState(true);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
+  const historyCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+
+  const [extraAuditLogs, setExtraAuditLogs] = useState<AuditEvent[]>([]);
+  const [hasMoreLogs, setHasMoreLogs] = useState(true);
+  const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
+  const auditCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+
+  const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
+  const [currentTime, setCurrentTime] = useState<string>(formatIST(getEstimatedServerNow()));
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -173,10 +194,37 @@ export default function App() {
     }
   }, [pendingRecoveryVerify, pendingPasswordRecovery]);
 
-  // ── Clock tick ────────────────────────────────────────────────────────────
+  // ── Server clock sync, visibility resume & UI clock tick ───────────────────
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(formatIST(Date.now())), 1000);
-    return () => clearInterval(timer);
+    void syncServerTimeOffset(true);
+    setCurrentTime(formatIST(getEstimatedServerNow()));
+
+    const handleVisibility = () => {
+      const visible = document.visibilityState === 'visible';
+      setIsTabVisible(visible);
+      if (visible) {
+        void syncServerTimeOffset(true).then(() => {
+          setCurrentTime(formatIST(getEstimatedServerNow()));
+        });
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        setCurrentTime(formatIST(getEstimatedServerNow()));
+      }
+    }, 1000);
+
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
   }, []);
 
   // ── Firebase Auth listener ────────────────────────────────────────────────
@@ -200,6 +248,15 @@ export default function App() {
 
   // ── Realtime Firestore listeners (attached ONLY when authenticated) ───────
   useEffect(() => {
+    setExtraHistoryRequests([]);
+    historyCursorRef.current = null;
+    setHasMoreHistory(true);
+    setExtraAuditLogs([]);
+    auditCursorRef.current = null;
+    setHasMoreLogs(true);
+    expiringIdsRef.current.clear();
+    expiryBackoffRef.current.clear();
+
     if (!authReady || !currentUser) {
       setRequests([]);
       setBatches([]);
@@ -433,56 +490,202 @@ export default function App() {
     setJustCompletedProfile(false);
   };
 
-  // ── Auto-expire active passes after 30 minutes (server-validated, role-staggered) ──
-  useEffect(() => {
-    if (!currentUser || requests.length === 0) return;
+  const mergedRequests = useMemo(() => {
+    if (extraHistoryRequests.length === 0) return requests;
+    const map = new Map<string, GatePassRequest>();
+    for (const r of extraHistoryRequests) map.set(r.id, r);
+    for (const r of requests) map.set(r.id, r);
+    return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }, [requests, extraHistoryRequests]);
 
-    const roleOffsetMs =
-      currentUser.role === 'STUDENT' ? 5000 : currentUser.role === 'TG' ? 8500 : 12000;
+  const mergedAuditLogs = useMemo(() => {
+    if (extraAuditLogs.length === 0) return auditLogs;
+    const map = new Map<string, AuditEvent>();
+    for (const ev of extraAuditLogs) map.set(ev.id, ev);
+    for (const ev of auditLogs) map.set(ev.id, ev);
+    return Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
+  }, [auditLogs, extraAuditLogs]);
+
+  const handleLoadMoreHistory = useCallback(async () => {
+    if (!currentUser || loadingMoreHistory || !hasMoreHistory) return;
+    setLoadingMoreHistory(true);
+    try {
+      let cursor = historyCursorRef.current;
+      let page = await passService.fetchHistoryPage({
+        role: currentUser.role,
+        uid: currentUser.uid,
+        pageSize: cursor ? 50 : 100,
+        cursor,
+      });
+      if (!cursor && page.hasMore && page.nextCursor) {
+        cursor = page.nextCursor;
+        page = await passService.fetchHistoryPage({
+          role: currentUser.role,
+          uid: currentUser.uid,
+          pageSize: 50,
+          cursor,
+        });
+      }
+      historyCursorRef.current = page.nextCursor;
+      setHasMoreHistory(page.hasMore);
+      if (page.requests.length > 0) {
+        setExtraHistoryRequests((prev) => {
+          const map = new Map<string, GatePassRequest>();
+          for (const r of prev) map.set(r.id, r);
+          for (const r of page.requests) map.set(r.id, r);
+          return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+        });
+      }
+    } catch (err) {
+      setActionError(formatUserErrorMessage(err, 'Unable to load older gate pass history.'));
+    } finally {
+      setLoadingMoreHistory(false);
+    }
+  }, [currentUser, loadingMoreHistory, hasMoreHistory]);
+
+  const handleLoadMoreAuditLogs = useCallback(async () => {
+    if (!currentUser || loadingMoreLogs || !hasMoreLogs) return;
+    setLoadingMoreLogs(true);
+    try {
+      let cursor = auditCursorRef.current;
+      const liveCap = currentUser.role === 'HOD' ? 100 : 50;
+      let page = await auditService.fetchAuditLogsPage({
+        role: currentUser.role,
+        uid: currentUser.uid,
+        pageSize: cursor ? 50 : liveCap,
+        cursor,
+      });
+      if (!cursor && page.hasMore && page.nextCursor) {
+        cursor = page.nextCursor;
+        page = await auditService.fetchAuditLogsPage({
+          role: currentUser.role,
+          uid: currentUser.uid,
+          pageSize: 50,
+          cursor,
+        });
+      }
+      auditCursorRef.current = page.nextCursor;
+      setHasMoreLogs(page.hasMore);
+      if (page.logs.length > 0) {
+        setExtraAuditLogs((prev) => {
+          const map = new Map<string, AuditEvent>();
+          for (const ev of prev) map.set(ev.id, ev);
+          for (const ev of page.logs) map.set(ev.id, ev);
+          return Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
+        });
+      }
+    } catch (err) {
+      setActionError(formatUserErrorMessage(err, 'Unable to load older audit events.'));
+    } finally {
+      setLoadingMoreLogs(false);
+    }
+  }, [currentUser, loadingMoreLogs, hasMoreLogs]);
+
+  // ── Event-driven auto-expiration (server-time synced, role-staggered, visibility-aware) ──
+  useEffect(() => {
+    if (!currentUser || !isTabVisible || mergedRequests.length === 0) return;
+
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
     const jitterBytes = new Uint16Array(1);
     crypto.getRandomValues(jitterBytes);
     const jitterMs = jitterBytes[0] % 2500;
+    const roleStaggerMs = getRoleExpiryStaggerMs(currentUser.role);
+    const effectiveBufferMs = roleStaggerMs + jitterMs;
 
-    const checkExpiry = async () => {
-      const now = Date.now();
-      for (const req of requests) {
-        const backoff = expiryBackoffRef.current.get(req.id);
-        if (backoff && (backoff.attempts >= 3 || now < backoff.nextRetryAt)) {
+    const scheduleOrReconcile = async () => {
+      if (cancelled || !isTabVisible) return;
+      if (!hasSyncedServerClock()) {
+        await syncServerTimeOffset();
+        if (cancelled || !isTabVisible) return;
+      }
+
+      const now = getEstimatedServerNow();
+      const eligibleNow: GatePassRequest[] = [];
+      const futureCandidates: GatePassRequest[] = [];
+      let earliestBackoffDelayMs: number | null = null;
+
+      for (const req of mergedRequests) {
+        if (req.status !== 'APPROVED_ACTIVE' || expiringIdsRef.current.has(req.id)) {
           continue;
         }
-        if (
-          req.status === 'APPROVED_ACTIVE' &&
-          req.expiresAt &&
-          now >= req.expiresAt + roleOffsetMs + jitterMs &&
-          !expiringIdsRef.current.has(req.id)
-        ) {
-          expiringIdsRef.current.add(req.id);
-          try {
-            await passService.expirePass(
-              req.id,
-              req.studentUid,
-              currentUser.uid,
-              currentUser.role,
-              currentUser.displayName
-            );
-            expiryBackoffRef.current.delete(req.id);
-          } catch {
-            // Back off 60s if server clock hasn't crossed 30m yet (e.g. client clock skew)
-            const prevAttempts = backoff?.attempts ?? 0;
-            expiryBackoffRef.current.set(req.id, {
-              attempts: prevAttempts + 1,
-              nextRetryAt: Date.now() + 60_000,
-            });
-          } finally {
-            expiringIdsRef.current.delete(req.id);
+        const backoff = expiryBackoffRef.current.get(req.id);
+        if (backoff) {
+          if (backoff.attempts >= 3) continue;
+          if (now < backoff.nextRetryAt) {
+            const waitMs = backoff.nextRetryAt - now;
+            if (earliestBackoffDelayMs === null || waitMs < earliestBackoffDelayMs) {
+              earliestBackoffDelayMs = waitMs;
+            }
+            continue;
           }
         }
+        if (isPassLogicallyExpired(req, now, effectiveBufferMs)) {
+          eligibleNow.push(req);
+        } else {
+          futureCandidates.push(req);
+        }
+      }
+
+      if (eligibleNow.length > 0) {
+        for (const r of eligibleNow) expiringIdsRef.current.add(r.id);
+        try {
+          const result = await passService.reconcileExpiredPasses({
+            requests: eligibleNow,
+            actorUid: currentUser.uid,
+            actorRole: currentUser.role,
+            actorName: currentUser.displayName,
+            staggerMs: effectiveBufferMs,
+            maxBatch: 15,
+          });
+          const retryAt = Date.now() + 60_000;
+          for (const id of result.expiredIds) {
+            expiryBackoffRef.current.delete(id);
+          }
+          for (const id of result.failedIds) {
+            const prev = expiryBackoffRef.current.get(id)?.attempts ?? 0;
+            expiryBackoffRef.current.set(id, {
+              attempts: prev + 1,
+              nextRetryAt: retryAt,
+            });
+          }
+        } finally {
+          for (const r of eligibleNow) expiringIdsRef.current.delete(r.id);
+        }
+      }
+
+      if (cancelled) return;
+
+      const nextExpiryDelay = getNextExpiryTriggerDelayMs(
+        futureCandidates,
+        currentUser.role,
+        getEstimatedServerNow(),
+        jitterMs
+      );
+
+      let nextWakeMs: number | null = nextExpiryDelay;
+      if (earliestBackoffDelayMs !== null) {
+        nextWakeMs =
+          nextWakeMs === null ? earliestBackoffDelayMs : Math.min(nextWakeMs, earliestBackoffDelayMs);
+      }
+
+      if (nextWakeMs !== null) {
+        timerId = setTimeout(() => {
+          void scheduleOrReconcile();
+        }, Math.min(Math.max(nextWakeMs, 250), 3_600_000));
       }
     };
 
-    const interval = setInterval(checkExpiry, 4000);
-    return () => clearInterval(interval);
-  }, [requests, currentUser]);
+    void scheduleOrReconcile();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    };
+  }, [mergedRequests, currentUser, isTabVisible]);
 
   // ── Auth handlers ────────────────────────────────────────────────────────
   const handleLoginSuccess = (user: UserAccount) => {
@@ -672,7 +875,7 @@ export default function App() {
     assignedTgUid: tgs[0]?.uid || '',
     assignedTgName: tgs[0]?.fullName || 'Not Assigned',
     parentContact: '—',
-    photoUrl: '/assets/gatepass-reference.jpg',
+    photoUrl: undefined,
     photoPath: '',
     recoveryEmail: currentUser.recoveryEmail || '',
     recoveryEmailVerified: Boolean(currentUser.recoveryEmailVerified),
@@ -680,28 +883,26 @@ export default function App() {
     createdAt: currentUser.createdAt,
   };
 
-  const studentRequests = requests.filter((r) => r.studentUid === currentUser.uid);
+  const studentRequests = mergedRequests.filter((r) => r.studentUid === currentUser.uid);
   const activeStudentPass = studentRequests.find(
-    (r) =>
-      r.status === 'APPROVED_ACTIVE' &&
-      (!r.expiresAt || getRemainingSeconds(r.expiresAt) > 0)
+    (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r)
   );
   const latestStudentRequest = studentRequests[0];
 
-  const tgAllRequests = requests.filter((r) => r.tgUid === currentUser.uid);
+  const tgAllRequests = mergedRequests.filter((r) => r.tgUid === currentUser.uid);
   const tgPendingRequests = tgAllRequests.filter((r) => r.status === 'PENDING_TG');
 
-  // HOD KPIs
+  // HOD KPIs (driven from full active queue + recent/loaded records)
   const totalStudents = allUsers.filter((u) => u.role === 'STUDENT').length;
   const totalTGs = allUsers.filter((u) => u.role === 'TG' && u.accountStatus === 'ACTIVE').length;
-  const pendingTgRequests = requests.filter((r) => r.status === 'PENDING_TG');
-  const pendingHodRequests = requests.filter((r) => r.status === 'PENDING_HOD');
+  const pendingTgRequests = mergedRequests.filter((r) => r.status === 'PENDING_TG');
+  const pendingHodRequests = mergedRequests.filter((r) => r.status === 'PENDING_HOD');
   const pendingTgCount = pendingTgRequests.length;
   const pendingHodCount = pendingHodRequests.length;
-  const approvedTodayCount = requests.filter(
+  const approvedTodayCount = mergedRequests.filter(
     (r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED'
   ).length;
-  const expiredOrPastCount = requests.filter((r) => r.status === 'EXPIRED').length;
+  const expiredOrPastCount = mergedRequests.filter((r) => r.status === 'EXPIRED').length;
   const staleHodUsers = allUsers.filter(
     (u) => u.role === 'HOD' && u.loginId.toLowerCase() !== FIXED_HOD_EMAIL
   );
@@ -760,7 +961,7 @@ export default function App() {
           expiredOrPastCount={expiredOrPastCount}
           pendingHodRequests={pendingHodRequests}
           pendingTgRequests={pendingTgRequests}
-          allRequests={requests}
+          allRequests={mergedRequests}
           busyId={busyId}
           onInspectPass={setInspectPassTarget}
           batches={batches}
@@ -769,7 +970,13 @@ export default function App() {
           allStudentProfiles={allStudentProfiles}
           allTgProfiles={allTgProfiles}
           tgs={tgs}
-          auditLogs={auditLogs}
+          auditLogs={mergedAuditLogs}
+          hasMoreHistory={hasMoreHistory}
+          loadingMoreHistory={loadingMoreHistory}
+          onLoadMoreHistory={handleLoadMoreHistory}
+          hasMoreLogs={hasMoreLogs}
+          loadingMoreLogs={loadingMoreLogs}
+          onLoadMoreLogs={handleLoadMoreAuditLogs}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
         />
@@ -807,6 +1014,9 @@ export default function App() {
           busyId={busyId}
           highlightedRequestId={highlightedRequestId}
           onTgApprove={handleTgApprove}
+          hasMoreHistory={hasMoreHistory}
+          loadingMoreHistory={loadingMoreHistory}
+          onLoadMoreHistory={handleLoadMoreHistory}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
         />
@@ -828,7 +1038,7 @@ export default function App() {
         allUsers={allUsers}
         invites={allInvites}
         studentProfiles={allStudentProfiles}
-        allRequests={requests}
+        allRequests={mergedRequests}
       />
       <ProfileSetupModal
         isOpen={isProfileModalOpen && !currentUser.profileCompleted}
@@ -872,10 +1082,11 @@ export default function App() {
             <div className="p-6 space-y-5 text-xs">
               <div className="flex items-start gap-4">
                 <div className="w-24 h-28 bg-slate-100 rounded-xl border border-slate-300 overflow-hidden shrink-0">
-                  <img
-                    src={inspectPassTarget.photoUrl}
+                  <StudentPhoto
+                    photoVersionId={inspectPassTarget.photoVersionId}
+                    legacyPhotoUrl={inspectPassTarget.photoUrl}
                     alt={inspectPassTarget.studentName}
-                    className="w-full h-full object-cover"
+                    imgClassName="w-full h-full object-cover"
                   />
                 </div>
                 <div className="space-y-1.5 flex-1">
