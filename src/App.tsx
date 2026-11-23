@@ -1,8 +1,14 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { X } from 'lucide-react';
 import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
-import { formatIST } from './utils/date';
-import { getEstimatedServerNow, hasSyncedServerClock, syncServerTimeOffset } from './utils/serverTime';
+import { formatIST, formatISTWithSeconds } from './utils/date';
+import {
+  getEstimatedServerNow,
+  hasSyncedServerClock,
+  isServerClockStale,
+  subscribeServerClockSync,
+  syncServerTimeOffset,
+} from './utils/serverTime';
 import { getHodRequestDisplayStatus } from './utils/historyFilters';
 import { formatUserErrorMessage } from './utils/errorMessage';
 import {
@@ -87,7 +93,10 @@ export default function App() {
   const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
   );
-  const [currentTime, setCurrentTime] = useState<string>(formatIST(getEstimatedServerNow()));
+  const [serverNowMs, setServerNowMs] = useState<number>(() => getEstimatedServerNow());
+  const [currentTime, setCurrentTime] = useState<string>(() =>
+    formatISTWithSeconds(getEstimatedServerNow())
+  );
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -229,36 +238,69 @@ export default function App() {
     }
   }, [pendingRecoveryVerify, pendingPasswordRecovery, pendingHodEmailVerify]);
 
-  // ── Server clock sync, visibility resume & UI clock tick ───────────────────
+  // ── Continuous Backend Server IST Synchronization & UI Clock Tick ──────────
   useEffect(() => {
+    const refreshEstimatedClock = () => {
+      const estNow = getEstimatedServerNow();
+      setServerNowMs(estNow);
+      setCurrentTime(formatISTWithSeconds(estNow));
+    };
+
+    const unsubClockSync = subscribeServerClockSync(refreshEstimatedClock);
     void syncServerTimeOffset(true);
-    setCurrentTime(formatIST(getEstimatedServerNow()));
+    refreshEstimatedClock();
+
+    const triggerResync = () => {
+      expiryBackoffRef.current.clear();
+      void syncServerTimeOffset(true);
+    };
 
     const handleVisibility = () => {
       const visible = document.visibilityState === 'visible';
       setIsTabVisible(visible);
       pendingRequestAlertService.handleVisibilityChange(visible);
       if (visible) {
-        void syncServerTimeOffset(true).then(() => {
-          setCurrentTime(formatIST(getEstimatedServerNow()));
-        });
+        triggerResync();
       }
     };
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibility);
     }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', triggerResync);
+      window.addEventListener('online', triggerResync);
+    }
 
-    const timer = setInterval(() => {
+    let lastWallTickMs = Date.now();
+    const tickTimer = setInterval(() => {
+      const wallNow = Date.now();
+      const wallJump = Math.abs(wallNow - lastWallTickMs);
+      lastWallTickMs = wallNow;
+      if (wallJump > 5000) {
+        void syncServerTimeOffset(true);
+      }
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        setCurrentTime(formatIST(getEstimatedServerNow()));
+        refreshEstimatedClock();
       }
     }, 1000);
 
+    const periodicResyncTimer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void syncServerTimeOffset(true);
+      }
+    }, 60_000);
+
     return () => {
-      clearInterval(timer);
+      unsubClockSync();
+      clearInterval(tickTimer);
+      clearInterval(periodicResyncTimer);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibility);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', triggerResync);
+        window.removeEventListener('online', triggerResync);
       }
     };
   }, []);
@@ -640,7 +682,8 @@ export default function App() {
       } else if (
         currentUser.role === 'STUDENT' &&
         req.studentUid === currentUser.uid &&
-        req.status === 'APPROVED_ACTIVE'
+        req.status === 'APPROVED_ACTIVE' &&
+        !isPassLogicallyExpired(req, getEstimatedServerNow())
       ) {
         toastItem = {
           id: `HOD_APPROVED_${req.id}`,
@@ -811,9 +854,18 @@ export default function App() {
 
     const scheduleOrReconcile = async () => {
       if (cancelled || !isTabVisible) return;
-      if (!hasSyncedServerClock()) {
-        await syncServerTimeOffset();
+      if (!hasSyncedServerClock() || isServerClockStale(60_000)) {
+        await syncServerTimeOffset(isServerClockStale(60_000));
         if (cancelled || !isTabVisible) return;
+      }
+
+      const activeIds = new Set(
+        mergedRequests.filter((r) => r.status === 'APPROVED_ACTIVE').map((r) => r.id)
+      );
+      for (const id of expiryBackoffRef.current.keys()) {
+        if (!activeIds.has(id)) {
+          expiryBackoffRef.current.delete(id);
+        }
       }
 
       const now = getEstimatedServerNow();
@@ -826,15 +878,12 @@ export default function App() {
           continue;
         }
         const backoff = expiryBackoffRef.current.get(req.id);
-        if (backoff) {
-          if (backoff.attempts >= 3) continue;
-          if (now < backoff.nextRetryAt) {
-            const waitMs = backoff.nextRetryAt - now;
-            if (earliestBackoffDelayMs === null || waitMs < earliestBackoffDelayMs) {
-              earliestBackoffDelayMs = waitMs;
-            }
-            continue;
+        if (backoff && now < backoff.nextRetryAt) {
+          const waitMs = backoff.nextRetryAt - now;
+          if (earliestBackoffDelayMs === null || waitMs < earliestBackoffDelayMs) {
+            earliestBackoffDelayMs = waitMs;
           }
+          continue;
         }
         if (isPassLogicallyExpired(req, now, effectiveBufferMs)) {
           eligibleNow.push(req);
@@ -854,16 +903,21 @@ export default function App() {
             staggerMs: effectiveBufferMs,
             maxBatch: 15,
           });
-          const retryAt = Date.now() + 60_000;
+          const postSyncNow = getEstimatedServerNow();
           for (const id of result.expiredIds) {
             expiryBackoffRef.current.delete(id);
           }
           for (const id of result.failedIds) {
             const prev = expiryBackoffRef.current.get(id)?.attempts ?? 0;
+            const retryDelayMs = 30_000 * Math.pow(2, Math.min(prev, 3));
+            const nextRetryAt = postSyncNow + retryDelayMs;
             expiryBackoffRef.current.set(id, {
               attempts: prev + 1,
-              nextRetryAt: retryAt,
+              nextRetryAt,
             });
+            if (earliestBackoffDelayMs === null || retryDelayMs < earliestBackoffDelayMs) {
+              earliestBackoffDelayMs = retryDelayMs;
+            }
           }
         } finally {
           for (const r of eligibleNow) expiringIdsRef.current.delete(r.id);
@@ -1102,7 +1156,7 @@ export default function App() {
 
   const studentRequests = mergedRequests.filter((r) => r.studentUid === currentUser.uid);
   const activeStudentPass = studentRequests.find(
-    (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r)
+    (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r, serverNowMs)
   );
   const latestStudentRequest = studentRequests[0];
 
@@ -1119,7 +1173,9 @@ export default function App() {
   const approvedTodayCount = mergedRequests.filter(
     (r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED'
   ).length;
-  const expiredOrPastCount = mergedRequests.filter((r) => r.status === 'EXPIRED').length;
+  const expiredOrPastCount = mergedRequests.filter(
+    (r) => r.status === 'EXPIRED' || isPassLogicallyExpired(r, serverNowMs)
+  ).length;
   const staleHodUsers = allUsers.filter(
     (u) => u.role === 'HOD' && u.loginId.toLowerCase() !== FIXED_HOD_EMAIL
   );
@@ -1229,6 +1285,7 @@ export default function App() {
         <StudentDashboardShell
           currentUser={currentUser}
           currentTime={currentTime}
+          serverNowMs={serverNowMs}
           actionError={actionError}
           onDismissActionError={() => setActionError(null)}
           onLogout={handleLogout}
@@ -1387,7 +1444,7 @@ export default function App() {
                     Current Status
                   </span>
                   <span className="font-extrabold text-[#0b235a]">
-                    {getHodRequestDisplayStatus(inspectPassTarget).label}
+                    {getHodRequestDisplayStatus(inspectPassTarget, serverNowMs).label}
                   </span>
                 </div>
                 <div>

@@ -1,4 +1,20 @@
 import { GatePassRequest } from '../types';
+import { getEstimatedServerNow } from './serverTime';
+
+function isLogicallyExpiredByServerClock(
+  req: GatePassRequest,
+  nowMs = getEstimatedServerNow()
+): boolean {
+  if (req.status === 'EXPIRED') return true;
+  if (req.status !== 'APPROVED_ACTIVE') return false;
+  const expiresAt =
+    typeof req.expiresAt === 'number' && req.expiresAt > 0
+      ? req.expiresAt
+      : typeof req.passActivatedAt === 'number' && req.passActivatedAt > 0
+      ? req.passActivatedAt + 30 * 60 * 1000
+      : 0;
+  return expiresAt > 0 && nowMs >= expiresAt;
+}
 
 export type HodHistoryStatusFilter =
   | 'ALL'
@@ -88,7 +104,18 @@ export interface HistoryStatusMeta {
   tone: 'amber' | 'sky' | 'emerald' | 'slate' | 'rose';
 }
 
-export function getHodRequestDisplayStatus(req: GatePassRequest): HistoryStatusMeta {
+export function getHodRequestDisplayStatus(
+  req: GatePassRequest,
+  nowMs = getEstimatedServerNow()
+): HistoryStatusMeta {
+  if (isLogicallyExpiredByServerClock(req, nowMs)) {
+    return {
+      label: req.hodDecision === 'APPROVED' ? 'HOD Approved · Expired' : 'Expired',
+      detail: '30m Validity Elapsed',
+      tone: 'slate',
+    };
+  }
+
   switch (req.status) {
     case 'PENDING_TG':
       return {
@@ -137,7 +164,8 @@ export function getHodRequestDisplayStatus(req: GatePassRequest): HistoryStatusM
 
 export function matchesHodHistoryStatus(
   req: GatePassRequest,
-  status: HodHistoryStatusFilter
+  status: HodHistoryStatusFilter,
+  nowMs = getEstimatedServerNow()
 ): boolean {
   switch (status) {
     case 'ALL':
@@ -152,9 +180,9 @@ export function matchesHodHistoryStatus(
         req.hodDecision === 'APPROVED'
       );
     case 'ACTIVE':
-      return req.status === 'APPROVED_ACTIVE';
+      return req.status === 'APPROVED_ACTIVE' && !isLogicallyExpiredByServerClock(req, nowMs);
     case 'EXPIRED':
-      return req.status === 'EXPIRED';
+      return isLogicallyExpiredByServerClock(req, nowMs);
     default:
       return true;
   }
@@ -165,6 +193,7 @@ export function filterHodHistoryRequests(
   filters: HodHistoryFilters
 ): GatePassRequest[] {
   const q = filters.studentName.trim().toLowerCase();
+  const nowMs = getEstimatedServerNow();
   return requests.filter((req) => {
     if (q && !req.studentName.toLowerCase().includes(q)) return false;
     if (filters.branch && filters.branch !== 'ALL' && req.branch !== filters.branch) {
@@ -176,14 +205,25 @@ export function filterHodHistoryRequests(
     if (!matchesISTDateRange(req.createdAt, filters.dateFrom, filters.dateTo)) {
       return false;
     }
-    if (!matchesHodHistoryStatus(req, filters.status)) {
+    if (!matchesHodHistoryStatus(req, filters.status, nowMs)) {
       return false;
     }
     return true;
   });
 }
 
-export function getTgRequestDisplayStatus(req: GatePassRequest): HistoryStatusMeta {
+export function getTgRequestDisplayStatus(
+  req: GatePassRequest,
+  nowMs = getEstimatedServerNow()
+): HistoryStatusMeta {
+  if (isLogicallyExpiredByServerClock(req, nowMs)) {
+    return {
+      label: req.hodDecision === 'APPROVED' ? 'HOD Approved' : 'Expired',
+      detail: 'Pass Expired',
+      tone: 'slate',
+    };
+  }
+
   switch (req.status) {
     case 'PENDING_TG':
       return {

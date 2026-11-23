@@ -20,6 +20,23 @@ export function formatIST(dateInput?: number | Date | null): string {
   }).format(date);
 }
 
+export function formatISTWithSeconds(dateInput?: number | Date | null): string {
+  if (!dateInput) return '—';
+  const date = typeof dateInput === 'number' ? new Date(dateInput) : dateInput;
+  if (isNaN(date.getTime())) return '—';
+
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  }).format(date);
+}
+
 export function formatTimeOnlyIST(dateInput?: number | Date | null): string {
   if (!dateInput) return '—';
   const date = typeof dateInput === 'number' ? new Date(dateInput) : dateInput;

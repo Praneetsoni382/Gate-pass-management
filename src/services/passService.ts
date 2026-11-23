@@ -28,6 +28,7 @@ import { pushService } from './pushService';
 import {
   getEstimatedServerNow,
   hasSyncedServerClock,
+  isServerClockStale,
   recordServerClockSample,
   syncServerTimeOffset,
 } from '../utils/serverTime';
@@ -39,6 +40,42 @@ const TG_DIR_COL = 'tgDirectory';
 const AUDIT_COL = 'gatePassAuditEvents';
 export const PASS_VALIDITY_MS = 30 * 60 * 1000;
 export const EXPIRY_SAFETY_BUFFER_MS = 6000;
+const inFlightExpireMap = new Map<string, Promise<boolean>>();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function isRetryableFirestoreExpiryError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    code === 'aborted' ||
+    msg.includes('permission-denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('aborted') ||
+    msg.includes('contention')
+  );
+}
+
+function isNetworkOfflineError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('unavailable') ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('network')
+  );
+}
 
 export function generateUniqueGatePassNo(year = new Date().getFullYear()): string {
   const bytes = new Uint8Array(4);
@@ -67,7 +104,7 @@ export function isPassLogicallyExpired(
 }
 
 export function getRoleExpiryStaggerMs(role: UserRole): number {
-  return role === 'STUDENT' ? 6000 : role === 'TG' ? 9500 : 13000;
+  return role === 'STUDENT' ? 2500 : role === 'TG' ? 6500 : 10500;
 }
 
 export function getNextExpiryTriggerDelayMs(
@@ -308,41 +345,135 @@ export const passService = {
     }
 
     if (initialLockSnap.exists()) {
-      const lock = initialLockSnap.data();
-      const lockStatus = lock.status as string;
-      const activatedMs = lock.passActivatedAt ? timestampToMillis(lock.passActivatedAt) : 0;
-      const estimatedNow = getEstimatedServerNow();
+      await syncServerTimeOffset(true);
 
-      if (
-        lockStatus === 'APPROVED_ACTIVE' &&
-        activatedMs > 0 &&
-        estimatedNow >= activatedMs + PASS_VALIDITY_MS + EXPIRY_SAFETY_BUFFER_MS
-      ) {
+      const lock = initialLockSnap.data();
+      let lockStatus = String(lock.status || '');
+      const activeRequestId =
+        typeof lock.activeRequestId === 'string' ? lock.activeRequestId.trim() : '';
+      let activatedMs = lock.passActivatedAt ? timestampToMillis(lock.passActivatedAt) : 0;
+
+      if (activeRequestId && (!activatedMs || lockStatus !== 'APPROVED_ACTIVE')) {
+        try {
+          const activeReqSnap = await getDoc(doc(db, REQUESTS_COL, activeRequestId));
+          if (activeReqSnap.exists()) {
+            const reqData = activeReqSnap.data();
+            if (typeof reqData?.status === 'string') {
+              lockStatus = reqData.status;
+            }
+            if (!activatedMs && reqData?.passActivatedAt) {
+              activatedMs = timestampToMillis(reqData.passActivatedAt);
+            }
+          }
+        } catch {
+          // Proceed with lock snapshot metadata if fallback read fails
+        }
+      }
+
+      if (lockStatus === 'EXPIRED' && activeRequestId) {
         try {
           await this.expirePass(
-            lock.activeRequestId,
+            activeRequestId,
             data.studentUid,
             data.studentUid,
             'STUDENT',
-            data.studentName
+            data.studentName,
+            { safetyBufferMs: 1000 }
           );
-        } catch {
+          const verifyLockSnap = await getDoc(lockRef);
+          if (verifyLockSnap.exists()) {
+            return {
+              success: false,
+              error:
+                'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
+            };
+          }
+        } catch (err) {
+          if (isNetworkOfflineError(err)) {
+            return {
+              success: false,
+              error:
+                'Unable to reach the server right now. Check your internet connection and try again.',
+            };
+          }
           return {
             success: false,
             error:
               'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
           };
         }
-      } else if (
-        lockStatus === 'APPROVED_ACTIVE' &&
-        activatedMs > 0 &&
-        estimatedNow >= activatedMs + PASS_VALIDITY_MS
-      ) {
-        return {
-          success: false,
-          error:
-            'Your previous gate pass is finalizing expiration on the server. Please wait 5 seconds and submit again.',
-        };
+      } else if (lockStatus === 'APPROVED_ACTIVE' && activatedMs > 0) {
+        const expiresAtMs = activatedMs + PASS_VALIDITY_MS;
+        let estimatedNow = getEstimatedServerNow();
+
+        if (estimatedNow < expiresAtMs) {
+          return {
+            success: false,
+            error:
+              'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.',
+          };
+        }
+
+        // Wait any tiny sub-2s Firestore server clock propagation margin automatically
+        const waitMs = expiresAtMs + 1500 - estimatedNow;
+        if (waitMs > 0 && waitMs <= 3000) {
+          await sleep(waitMs);
+          estimatedNow = getEstimatedServerNow();
+        }
+
+        let lastExpireErr: unknown = null;
+        let cleared = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await this.expirePass(
+              activeRequestId,
+              data.studentUid,
+              data.studentUid,
+              'STUDENT',
+              data.studentName,
+              { safetyBufferMs: 1000 }
+            );
+            const verifyLockSnap = await getDoc(lockRef);
+            if (!verifyLockSnap.exists()) {
+              cleared = true;
+              break;
+            }
+          } catch (err) {
+            lastExpireErr = err;
+            if (isNetworkOfflineError(err)) {
+              return {
+                success: false,
+                error:
+                  'Unable to reach the server right now. Check your internet connection and try again.',
+              };
+            }
+            if (!isRetryableFirestoreExpiryError(err) || attempt === 2) {
+              break;
+            }
+          }
+          await sleep(1500);
+          await syncServerTimeOffset(true);
+        }
+
+        if (!cleared) {
+          const finalLockSnap = await getDoc(lockRef).catch(() => null);
+          if (finalLockSnap && !finalLockSnap.exists()) {
+            cleared = true;
+          } else {
+            if (lastExpireErr && isNetworkOfflineError(lastExpireErr)) {
+              return {
+                success: false,
+                error:
+                  'Unable to reach the server right now. Check your internet connection and try again.',
+              };
+            }
+            return {
+              success: false,
+              error:
+                'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
+            };
+          }
+        }
       } else {
         return {
           success: false,
@@ -609,73 +740,117 @@ export const passService = {
     studentUid: string,
     actorUid: string,
     actorRole: UserRole,
-    actorName: string
+    actorName: string,
+    options?: { safetyBufferMs?: number }
   ): Promise<boolean> {
-    if (!hasSyncedServerClock()) {
-      await syncServerTimeOffset();
+    const existingInFlight = inFlightExpireMap.get(requestId);
+    if (existingInFlight) {
+      return existingInFlight;
     }
-    const reqRef = doc(db, REQUESTS_COL, requestId);
-    const lockRef = doc(db, LOCKS_COL, studentUid);
-    const cleanExpireActorName = (actorName || '').trim().slice(0, 100) || 'Portal User';
 
-    const runExpireTx = async (deterministicAuditId: string): Promise<boolean> => {
-      let txTransitioned = false;
-      await runTransaction(db, async (tx) => {
-        const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
-
-        if (!reqSnap.exists() || reqSnap.data()?.status !== 'APPROVED_ACTIVE') {
-          return;
-        }
-
-        const activatedTs = reqSnap.data()?.passActivatedAt;
-        if (!activatedTs) {
-          return;
-        }
-
-        const activatedMs = timestampToMillis(activatedTs);
-        if (getEstimatedServerNow() < activatedMs + PASS_VALIDITY_MS + EXPIRY_SAFETY_BUFFER_MS) {
-          return;
-        }
-
-        tx.update(reqRef, {
-          status: 'EXPIRED',
-          updatedAt: serverTimestamp(),
-        });
-
-        if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
-          tx.delete(lockRef);
-        }
-
-        const audit = buildAuditEventDoc({
-          deterministicId: deterministicAuditId,
-          requestId,
-          actorUid,
-          actorRole,
-          actorName: cleanExpireActorName,
-          action: 'PASS_EXPIRED',
-          fromStatus: 'APPROVED_ACTIVE',
-          toStatus: 'EXPIRED',
-        });
-        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-        txTransitioned = true;
-      });
-      return txTransitioned;
-    };
-
-    try {
-      return await runExpireTx(`audit_expire_${requestId}`);
-    } catch (error) {
-      const errCode =
-        error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
-      if (errCode === 'permission-denied') {
-        try {
-          const rand = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
-          return await runExpireTx(`audit_expire_${requestId}_${rand}`);
-        } catch (retryErr) {
-          handleFirestoreError(retryErr, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
-        }
+    const expirePromise = (async () => {
+      if (!hasSyncedServerClock() || isServerClockStale(60_000)) {
+        await syncServerTimeOffset(isServerClockStale(60_000));
       }
-      handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+
+      const effectiveBufferMs =
+        typeof options?.safetyBufferMs === 'number'
+          ? Math.max(0, options.safetyBufferMs)
+          : EXPIRY_SAFETY_BUFFER_MS;
+      const reqRef = doc(db, REQUESTS_COL, requestId);
+      const lockRef = doc(db, LOCKS_COL, studentUid);
+      const cleanExpireActorName = (actorName || '').trim().slice(0, 100) || 'Portal User';
+
+      const runExpireTx = async (deterministicAuditId: string): Promise<boolean> => {
+        let txTransitioned = false;
+        await runTransaction(db, async (tx) => {
+          const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
+
+          if (reqSnap.exists() && reqSnap.data()?.status === 'EXPIRED') {
+            // Reclaim orphaned lock if request is already EXPIRED on the backend
+            if (
+              lockSnap.exists() &&
+              lockSnap.data()?.activeRequestId === requestId &&
+              lockSnap.data()?.status === 'APPROVED_ACTIVE'
+            ) {
+              const lockActivatedTs =
+                lockSnap.data()?.passActivatedAt || reqSnap.data()?.passActivatedAt;
+              if (
+                lockActivatedTs &&
+                getEstimatedServerNow() >=
+                  timestampToMillis(lockActivatedTs) + PASS_VALIDITY_MS + effectiveBufferMs
+              ) {
+                tx.delete(lockRef);
+                txTransitioned = true;
+              }
+            }
+            return;
+          }
+
+          if (!reqSnap.exists() || reqSnap.data()?.status !== 'APPROVED_ACTIVE') {
+            return;
+          }
+
+          const activatedTs = reqSnap.data()?.passActivatedAt;
+          if (!activatedTs) {
+            return;
+          }
+
+          const activatedMs = timestampToMillis(activatedTs);
+          if (getEstimatedServerNow() < activatedMs + PASS_VALIDITY_MS + effectiveBufferMs) {
+            return;
+          }
+
+          tx.update(reqRef, {
+            status: 'EXPIRED',
+            updatedAt: serverTimestamp(),
+          });
+
+          if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
+            tx.delete(lockRef);
+          }
+
+          const audit = buildAuditEventDoc({
+            deterministicId: deterministicAuditId,
+            requestId,
+            actorUid,
+            actorRole,
+            actorName: cleanExpireActorName,
+            action: 'PASS_EXPIRED',
+            fromStatus: 'APPROVED_ACTIVE',
+            toStatus: 'EXPIRED',
+          });
+          tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+          txTransitioned = true;
+        });
+        return txTransitioned;
+      };
+
+      try {
+        return await runExpireTx(`audit_expire_${requestId}`);
+      } catch (error) {
+        const errCode =
+          error && typeof error === 'object' && 'code' in error
+            ? String((error as { code?: unknown }).code)
+            : '';
+        if (errCode === 'permission-denied') {
+          await syncServerTimeOffset(true);
+          try {
+            const rand = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
+            return await runExpireTx(`audit_expire_${requestId}_${rand}`);
+          } catch (retryErr) {
+            handleFirestoreError(retryErr, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+          }
+        }
+        handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+      }
+    })();
+
+    inFlightExpireMap.set(requestId, expirePromise);
+    try {
+      return await expirePromise;
+    } finally {
+      inFlightExpireMap.delete(requestId);
     }
   },
 
@@ -687,8 +862,8 @@ export const passService = {
     staggerMs?: number;
     maxBatch?: number;
   }): Promise<{ expiredIds: string[]; failedIds: string[] }> {
-    if (!hasSyncedServerClock()) {
-      await syncServerTimeOffset();
+    if (!hasSyncedServerClock() || isServerClockStale(60_000)) {
+      await syncServerTimeOffset(isServerClockStale(60_000));
     }
     const bufferMs =
       typeof params.staggerMs === 'number'
@@ -709,7 +884,8 @@ export const passService = {
           req.studentUid,
           params.actorUid,
           params.actorRole,
-          params.actorName
+          params.actorName,
+          { safetyBufferMs: Math.min(EXPIRY_SAFETY_BUFFER_MS, Math.max(1000, bufferMs)) }
         );
         if (transitioned) {
           expiredIds.push(req.id);

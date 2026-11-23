@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import { GatePassRequest, StudentProfile, UserAccount } from '../../types';
 import { formatIST } from '../../utils/date';
+import { getEstimatedServerNow } from '../../utils/serverTime';
+import { isPassLogicallyExpired } from '../../services/passService';
 import { DigitalGatePassView } from '../pass/DigitalGatePassView';
 import { StudentPhoto } from '../common/StudentPhoto';
 
@@ -28,6 +30,7 @@ type RequestFilter = 'ALL' | 'PENDING' | 'APPROVED' | 'PAST';
 interface StudentDashboardShellProps {
   currentUser: UserAccount;
   currentTime: string;
+  serverNowMs?: number;
   actionError: string | null;
   onDismissActionError: () => void;
   onLogout: () => void;
@@ -47,6 +50,7 @@ interface StudentDashboardShellProps {
 export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
   currentUser,
   currentTime,
+  serverNowMs,
   actionError,
   onDismissActionError,
   onLogout,
@@ -66,6 +70,7 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
   const [expandedReqId, setExpandedReqId] = useState<string | null>(
     studentRequests[0]?.id || null
   );
+  const effectiveNowMs = serverNowMs ?? getEstimatedServerNow();
 
   const hasPendingRequest = Boolean(
     latestStudentRequest &&
@@ -82,8 +87,11 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
   );
 
   const approvedCount = useMemo(
-    () => studentRequests.filter((r) => r.status === 'APPROVED_ACTIVE').length,
-    [studentRequests]
+    () =>
+      studentRequests.filter(
+        (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r, effectiveNowMs)
+      ).length,
+    [studentRequests, effectiveNowMs]
   );
 
   const pastCount = useMemo(
@@ -91,10 +99,11 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
       studentRequests.filter(
         (r) =>
           r.status === 'EXPIRED' ||
+          isPassLogicallyExpired(r, effectiveNowMs) ||
           r.status === 'REJECTED_TG' ||
           r.status === 'REJECTED_HOD'
       ).length,
-    [studentRequests]
+    [studentRequests, effectiveNowMs]
   );
 
   const filteredRequests = useMemo(() => {
@@ -105,15 +114,18 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
       );
     }
     if (requestFilter === 'APPROVED') {
-      return studentRequests.filter((r) => r.status === 'APPROVED_ACTIVE');
+      return studentRequests.filter(
+        (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r, effectiveNowMs)
+      );
     }
     return studentRequests.filter(
       (r) =>
         r.status === 'EXPIRED' ||
+        isPassLogicallyExpired(r, effectiveNowMs) ||
         r.status === 'REJECTED_TG' ||
         r.status === 'REJECTED_HOD'
     );
-  }, [studentRequests, requestFilter]);
+  }, [studentRequests, requestFilter, effectiveNowMs]);
 
   const handleRequestAction = () => {
     if (!studentProfile) {
@@ -605,6 +617,13 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                   <div className="space-y-3">
                     {filteredRequests.map((req) => {
                       const isExpanded = expandedReqId === req.id;
+                      const isExpiredPass =
+                        req.status === 'EXPIRED' || isPassLogicallyExpired(req, effectiveNowMs);
+                      const isActivePass =
+                        req.status === 'APPROVED_ACTIVE' && !isExpiredPass;
+                      const effectiveStatusLabel = isExpiredPass
+                        ? 'EXPIRED'
+                        : req.status.replace('_', ' ');
                       const tgDone =
                         req.status === 'PENDING_HOD' ||
                         req.status === 'APPROVED_ACTIVE' ||
@@ -634,18 +653,18 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                                 </span>
                                 <span
                                   className={`text-[10px] sm:text-[11px] px-2.5 py-0.5 rounded-full font-extrabold uppercase ${
-                                    req.status === 'APPROVED_ACTIVE'
+                                    isActivePass
                                       ? 'bg-emerald-100 text-emerald-800'
                                       : req.status === 'PENDING_TG'
                                       ? 'bg-amber-100 text-amber-800'
                                       : req.status === 'PENDING_HOD'
                                       ? 'bg-blue-100 text-blue-800'
-                                      : req.status === 'EXPIRED'
+                                      : isExpiredPass
                                       ? 'bg-slate-200 text-slate-700'
                                       : 'bg-rose-100 text-rose-800'
                                   }`}
                                 >
-                                  {req.status.replace('_', ' ')}
+                                  {effectiveStatusLabel}
                                 </span>
                               </div>
                               <p className="text-xs sm:text-sm text-slate-800 font-bold">
@@ -701,9 +720,12 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                                 {req.hodDecidedAt && (
                                   <span>HOD Decision: {formatIST(req.hodDecidedAt)}</span>
                                 )}
+                                {isExpiredPass && req.expiresAt && (
+                                  <span>Expired (IST): {formatIST(req.expiresAt)}</span>
+                                )}
                               </div>
 
-                              {req.status === 'APPROVED_ACTIVE' && (
+                              {isActivePass && (
                                 <button
                                   type="button"
                                   onClick={() => onChangeStudentTab('ACTIVE_PASS')}

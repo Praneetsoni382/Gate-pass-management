@@ -3302,7 +3302,13 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/server-time', (_req: Request, res: Response) => {
-    res.json({ ok: true, serverNowMs: Date.now() });
+    const serverNowMs = Date.now();
+    res.json({
+      ok: true,
+      serverNowMs,
+      timezone: 'Asia/Kolkata',
+      istOffsetMinutes: 330,
+    });
   });
 
   app.use('/api/recovery', createRecoveryRouter());

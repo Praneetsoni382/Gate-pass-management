@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { GatePassRequest } from '../../types';
 import { formatIST, formatTimeOnlyIST, formatCountdown, getRemainingSeconds } from '../../utils/date';
+import { subscribeServerClockSync } from '../../utils/serverTime';
 import { StudentPhoto } from '../common/StudentPhoto';
 
 interface DigitalGatePassViewProps {
@@ -21,15 +22,20 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({ pass, 
   const [remainingSec, setRemainingSec] = useState<number>(() => getRemainingSeconds(pass.expiresAt));
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (pass.expiresAt) {
-        setRemainingSec(getRemainingSeconds(pass.expiresAt));
-      }
-    }, 1000);
-    return () => clearInterval(timer);
+    const refreshRemaining = () => {
+      setRemainingSec(getRemainingSeconds(pass.expiresAt));
+    };
+    refreshRemaining();
+    const unsubSync = subscribeServerClockSync(refreshRemaining);
+    const timer = setInterval(refreshRemaining, 1000);
+    return () => {
+      clearInterval(timer);
+      unsubSync();
+    };
   }, [pass.expiresAt]);
 
-  const isExpired = pass.status === 'EXPIRED' || (pass.expiresAt && remainingSec <= 0);
+  const isExpired =
+    pass.status === 'EXPIRED' || (typeof pass.expiresAt === 'number' && remainingSec <= 0);
 
   return (
     <div className="flex flex-col items-center">

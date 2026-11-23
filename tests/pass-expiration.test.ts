@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockRunTransaction = vi.fn();
+const mockGetDoc = vi.fn();
 
 vi.mock('firebase/firestore', async (importOriginal) => {
   const actual = await importOriginal<typeof import('firebase/firestore')>();
   return {
     ...actual,
     runTransaction: (...args: unknown[]) => mockRunTransaction(...args),
+    getDoc: (...args: unknown[]) => mockGetDoc(...args),
     doc: (...args: unknown[]) => ({ path: args.slice(1).join('/') }),
     serverTimestamp: () => 'SERVER_TS',
   };
@@ -23,9 +25,15 @@ import {
 import {
   getEstimatedServerNow,
   getServerTimeOffsetMs,
+  isServerClockStale,
   recordServerClockSample,
   resetServerTimeSyncForTests,
 } from '../src/utils/serverTime';
+import {
+  getHodRequestDisplayStatus,
+  getTgRequestDisplayStatus,
+  matchesHodHistoryStatus,
+} from '../src/utils/historyFilters';
 import { GatePassRequest } from '../src/types';
 
 function makePass(overrides: Partial<GatePassRequest>): GatePassRequest {
@@ -55,6 +63,7 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
   beforeEach(() => {
     resetServerTimeSyncForTests();
     mockRunTransaction.mockReset();
+    mockGetDoc.mockReset();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-04-01T10:00:00.000Z'));
   });
@@ -187,5 +196,128 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
     expect(deletes).toEqual(['studentRequestLocks/stu_exp_1']);
     expect(writes.some((w) => w.path === 'gatePassAuditEvents/audit_expire_GP2026-EXP1')).toBe(true);
     expect(writes.some((w) => w.path === 'gatePassRequests/GP2026-EXP1' && w.data?.status === 'EXPIRED')).toBe(true);
+  });
+
+  it('flags clock staleness on backward OS clock jumps and treats expired APPROVED_ACTIVE passes as expired in display filters', () => {
+    const serverNow = Date.now();
+    recordServerClockSample(serverNow, 0);
+    expect(isServerClockStale(60_000)).toBe(false);
+
+    // Simulate manual OS clock rollback of 10 minutes
+    vi.setSystemTime(new Date(serverNow - 10 * 60_000));
+    expect(isServerClockStale(60_000)).toBe(true);
+
+    const logicallyExpired = makePass({
+      status: 'APPROVED_ACTIVE',
+      hodDecision: 'APPROVED',
+      passActivatedAt: serverNow - PASS_VALIDITY_MS - 5000,
+      expiresAt: serverNow - 5000,
+    });
+    expect(getHodRequestDisplayStatus(logicallyExpired, serverNow).label).toBe('HOD Approved · Expired');
+    expect(getTgRequestDisplayStatus(logicallyExpired, serverNow).detail).toBe('Pass Expired');
+    expect(matchesHodHistoryStatus(logicallyExpired, 'ACTIVE', serverNow)).toBe(false);
+    expect(matchesHodHistoryStatus(logicallyExpired, 'EXPIRED', serverNow)).toBe(true);
+  });
+
+  it('reclaims orphaned lock when request is already EXPIRED and creates new request cleanly', async () => {
+    const now = Date.now();
+    recordServerClockSample(now, 0);
+
+    let lockExists = true;
+    const writes: Array<{ path: string; data?: Record<string, unknown> }> = [];
+    const deletes: string[] = [];
+
+    mockGetDoc.mockImplementation(async (ref: { path: string }) => {
+      if (ref.path === 'studentRequestLocks/stu_orphan_1') {
+        return {
+          exists: () => lockExists,
+          data: () => ({
+            studentUid: 'stu_orphan_1',
+            activeRequestId: 'GP2026-OLD1',
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: { toMillis: () => now - PASS_VALIDITY_MS - 20_000 },
+          }),
+        };
+      }
+      return { exists: () => false, data: () => ({}) };
+    });
+
+    mockRunTransaction.mockImplementation(async (_db, fn) => {
+      const tx = {
+        get: async (ref: { path: string }) => {
+          if (ref.path === 'gatePassRequests/GP2026-OLD1') {
+            return {
+              exists: () => true,
+              data: () => ({
+                status: 'EXPIRED',
+                passActivatedAt: { toMillis: () => now - PASS_VALIDITY_MS - 20_000 },
+              }),
+            };
+          }
+          if (ref.path === 'studentRequestLocks/stu_orphan_1') {
+            return {
+              exists: () => lockExists,
+              data: () => ({
+                studentUid: 'stu_orphan_1',
+                activeRequestId: 'GP2026-OLD1',
+                status: 'APPROVED_ACTIVE',
+                passActivatedAt: { toMillis: () => now - PASS_VALIDITY_MS - 20_000 },
+              }),
+            };
+          }
+          if (ref.path === 'studentProfiles/stu_orphan_1') {
+            return {
+              exists: () => true,
+              data: () => ({
+                fullName: 'Aarav Patel',
+                loginId: 'aarav1234@sistec.com',
+                branch: 'CSE',
+                batchName: '2025-29',
+                parentContact: '9876543210',
+                assignedTgUid: 'tg_1',
+                assignedTgName: 'Prof. Sharma',
+              }),
+            };
+          }
+          if (ref.path === 'tgDirectory/tg_1') {
+            return {
+              exists: () => true,
+              data: () => ({ active: true, fullName: 'Prof. Sharma' }),
+            };
+          }
+          return { exists: () => false, data: () => ({}) };
+        },
+        update: (ref: { path: string }, data: Record<string, unknown>) => {
+          writes.push({ path: ref.path, data });
+        },
+        delete: (ref: { path: string }) => {
+          if (ref.path === 'studentRequestLocks/stu_orphan_1') {
+            lockExists = false;
+          }
+          deletes.push(ref.path);
+        },
+        set: (ref: { path: string }, data: Record<string, unknown>) => {
+          writes.push({ path: ref.path, data });
+        },
+      };
+      await fn(tx);
+    });
+
+    const result = await passService.createRequest({
+      studentUid: 'stu_orphan_1',
+      studentName: 'Aarav Patel',
+      studentLoginId: 'aarav1234@sistec.com',
+      branch: 'CSE',
+      academicBatch: '2025-29',
+      parentContact: '9876543210',
+      reason: 'Medical emergency checkup',
+      tgUid: 'tg_1',
+      tgName: 'Prof. Sharma',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.request?.status).toBe('PENDING_TG');
+    expect(deletes).toContain('studentRequestLocks/stu_orphan_1');
+    expect(writes.some((w) => w.data?.status === 'PENDING_TG')).toBe(true);
   });
 });

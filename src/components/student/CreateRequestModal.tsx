@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, Send, AlertCircle, FileText, CheckCircle2 } from 'lucide-react';
 import { StudentProfile, GatePassRequest } from '../../types';
 import { passService } from '../../services/passService';
@@ -20,6 +20,12 @@ export const CreateRequestModal: React.FC<CreateRequestModalProps> = ({
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setError(null);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
