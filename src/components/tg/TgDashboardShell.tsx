@@ -56,6 +56,7 @@ interface TgDashboardShellProps {
   onLoadMoreHistory?: () => void;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
+  pendingAlertControl?: React.ReactNode;
 }
 
 const DEFAULT_TG_HISTORY_FILTERS: TgHistoryFilters = {
@@ -92,6 +93,7 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
   onLoadMoreHistory,
   notificationBell,
   notificationBanner,
+  pendingAlertControl,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
@@ -357,6 +359,7 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
         {/* Scrollable Content Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-7 space-y-6 max-w-[1440px] w-full mx-auto">
           {notificationBanner}
+          {pendingAlertControl}
 
           {actionError && (
             <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-sm font-semibold flex items-center justify-between gap-2 no-print">

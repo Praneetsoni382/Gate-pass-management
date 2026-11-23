@@ -32,6 +32,10 @@ import {
   isValidSafeInternalPath,
   pushService,
 } from './services/pushService';
+import {
+  pendingRequestAlertService,
+  PendingRequestAlertSnapshot,
+} from './services/pendingRequestAlertService';
 import { StudentPhoto } from './components/common/StudentPhoto';
 
 import { LoginPage } from './pages/LoginPage';
@@ -50,6 +54,7 @@ import { TGOnboardingModal } from './components/auth/TGOnboardingModal';
 import { ResetPasswordScreen } from './components/auth/ResetPasswordScreen';
 import { NotificationBellInbox } from './components/notifications/NotificationBellInbox';
 import { NotificationEnableBanner } from './components/notifications/NotificationEnableBanner';
+import { PendingSoundAlertControl } from './components/notifications/PendingSoundAlertControl';
 import { ForegroundToastContainer } from './components/notifications/ForegroundToastContainer';
 
 export default function App() {
@@ -117,6 +122,9 @@ export default function App() {
   const [justCompletedProfile, setJustCompletedProfile] = useState(false);
   const [foregroundToasts, setForegroundToasts] = useState<ForegroundToastItem[]>([]);
   const [highlightedRequestId, setHighlightedRequestId] = useState<string | null>(null);
+  const [alertSnapshot, setAlertSnapshot] = useState<PendingRequestAlertSnapshot>(() =>
+    pendingRequestAlertService.getSnapshot()
+  );
   const pendingDeepLinkRef = useRef<string | null>(
     typeof window !== 'undefined' &&
       window.location.search &&
@@ -226,6 +234,7 @@ export default function App() {
     const handleVisibility = () => {
       const visible = document.visibilityState === 'visible';
       setIsTabVisible(visible);
+      pendingRequestAlertService.handleVisibilityChange(visible);
       if (visible) {
         void syncServerTimeOffset(true).then(() => {
           setCurrentTime(formatIST(getEstimatedServerNow()));
@@ -522,6 +531,37 @@ export default function App() {
     return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
   }, [requests, extraHistoryRequests]);
 
+  // ── Continuous Audible Pending Alert Engine (Reuses existing Firestore snapshots) ──
+  useEffect(() => {
+    const unsub = pendingRequestAlertService.subscribe(setAlertSnapshot);
+    return () => {
+      unsub();
+      pendingRequestAlertService.cleanup();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !currentUser) {
+      pendingRequestAlertService.cleanup();
+      return;
+    }
+    const isOperational =
+      currentUser.role === 'HOD' ||
+      (!currentUser.mustChangePassword && currentUser.profileCompleted);
+    if (!isOperational || (currentUser.role !== 'TG' && currentUser.role !== 'HOD')) {
+      pendingRequestAlertService.cleanup();
+      return;
+    }
+    pendingRequestAlertService.syncRequests(mergedRequests, currentUser.role, currentUser.uid);
+  }, [
+    authReady,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.mustChangePassword,
+    currentUser?.profileCompleted,
+    mergedRequests,
+  ]);
+
   const mergedAuditLogs = useMemo(() => {
     if (extraAuditLogs.length === 0) return auditLogs;
     const map = new Map<string, AuditEvent>();
@@ -721,6 +761,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    pendingRequestAlertService.cleanup();
     try {
       await authService.logout();
     } finally {
@@ -960,6 +1001,32 @@ export default function App() {
     />
   );
 
+  const renderPendingAlertControl = (roleLabel: 'TG' | 'HOD') => (
+    <PendingSoundAlertControl
+      snapshot={alertSnapshot}
+      roleLabel={roleLabel}
+      showJumpToPending={
+        roleLabel === 'TG'
+          ? tgSection !== 'PENDING'
+          : hodSection !== 'HOME' || hodHomeTab !== 'PENDING_APPROVAL'
+      }
+      onJumpToPending={() => {
+        if (roleLabel === 'TG') {
+          setTgSection('PENDING');
+        } else {
+          setHodSection('HOME');
+          setHodHomeTab('PENDING_APPROVAL');
+        }
+      }}
+      onEnableSound={() => pendingRequestAlertService.enableSound()}
+      onToggleMute={() => pendingRequestAlertService.toggleMute()}
+      onPlayTestBeep={() => pendingRequestAlertService.playTestBeep()}
+      onVolumeChange={(v) => pendingRequestAlertService.setVolume(v)}
+      onSilenceTemporarily={(ms) => pendingRequestAlertService.silenceTemporarily(ms)}
+      onClearSilence={() => pendingRequestAlertService.clearSilence()}
+    />
+  );
+
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
       {currentUser.role === 'HOD' ? (
@@ -1003,6 +1070,7 @@ export default function App() {
           onLoadMoreLogs={handleLoadMoreAuditLogs}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
+          pendingAlertControl={renderPendingAlertControl('HOD')}
           onOpenEditProfile={() => setIsHodProfileModalOpen(true)}
         />
       ) : currentUser.role === 'STUDENT' ? (
@@ -1044,6 +1112,7 @@ export default function App() {
           onLoadMoreHistory={handleLoadMoreHistory}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
+          pendingAlertControl={renderPendingAlertControl('TG')}
         />
       )}
 

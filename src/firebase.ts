@@ -10,6 +10,8 @@ import {
 import {
   getFirestore,
   Timestamp,
+  doc,
+  getDocFromServer,
 } from 'firebase/firestore';
 import { getFunctions } from 'firebase/functions';
 import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
@@ -20,6 +22,20 @@ export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
 // Initialize Firestore targeting the provisioned named database
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  void testConnection();
+}
 
 // Initialize Auth with explicit device-local persistence (IndexedDB -> browser persistence fallback)
 // so returning users on this device enter directly into their own active session

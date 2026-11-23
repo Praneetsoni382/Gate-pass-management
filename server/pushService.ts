@@ -11,7 +11,7 @@ import {
   loadAppletConfig,
   resolveAuthoritativeHod,
   verifyAuthoritativeHodCaller,
-} from './adminFirebase.js';
+} from './adminFirebase.ts';
 
 function sendPushError(
   res: Response,
