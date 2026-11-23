@@ -248,6 +248,7 @@ export class PendingRequestAlertService {
   private audioStateListener: (() => void) | null = null;
   private audioSupported: boolean;
   private audioUnlocked = false;
+  private unlockInFlight = false;
 
   private soundEnabled = false;
   private muted = false;
@@ -462,54 +463,102 @@ export class PendingRequestAlertService {
     }
 
     // Call resume() synchronously before any await so Safari/iOS & Chrome treat it as user-gesture initiated
-    let resumePromise: Promise<void> | null = null;
-    if (ctx.state !== 'running') {
-      try {
-        resumePromise = Promise.resolve(ctx.resume());
-      } catch (err) {
+    this.unlockInFlight = true;
+    try {
+      let resumePromise: Promise<void> | null = null;
+      if (ctx.state !== 'running') {
+        try {
+          resumePromise = Promise.resolve(ctx.resume());
+        } catch (err) {
+          this.audioUnlocked = false;
+          this.lastError =
+            err instanceof Error
+              ? `Browser blocked audio activation: ${err.message}`
+              : 'Browser blocked audio playback.';
+          this.emit();
+          return false;
+        }
+      }
+
+      if (resumePromise) {
+        try {
+          await resumePromise;
+        } catch (err) {
+          this.audioUnlocked = false;
+          this.lastError =
+            err instanceof Error
+              ? `Unable to start notification audio: ${err.message}`
+              : 'Browser blocked notification audio.';
+          this.emit();
+          return false;
+        }
+      }
+
+      const currentState = this.audioContext?.state;
+      if (currentState !== 'running') {
         this.audioUnlocked = false;
         this.lastError =
-          err instanceof Error
-            ? `Browser blocked audio activation: ${err.message}`
-            : 'Browser blocked audio playback.';
+          'Browser audio context did not enter running state. Click Enable Notification Sound again.';
         this.emit();
         return false;
       }
+
+      this.audioUnlocked = true;
+      this.lastError = null;
+
+      // Play a short confirmation test chime
+      this.playNotificationChime('test');
+
+      // Start continuous loop immediately if actionable requests are already pending
+      this.reconcileLoop(false);
+      this.emit();
+      return true;
+    } finally {
+      this.unlockInFlight = false;
+    }
+  }
+
+  /**
+   * Unlocks a suspended AudioContext after page reload when the user already
+   * enabled sound previously on this device and interacts anywhere on the page.
+   */
+  async tryAutoUnlockFromGesture(): Promise<boolean> {
+    if (
+      !this.soundEnabled ||
+      this.audioUnlocked ||
+      !this.audioSupported ||
+      (this.sessionRole !== 'TG' && this.sessionRole !== 'HOD')
+    ) {
+      return false;
     }
 
-    if (resumePromise) {
-      try {
-        await resumePromise;
-      } catch (err) {
-        this.audioUnlocked = false;
-        this.lastError =
-          err instanceof Error
-            ? `Unable to start notification audio: ${err.message}`
-            : 'Browser blocked notification audio.';
-        this.emit();
-        return false;
-      }
-    }
-
-    const currentState = this.audioContext?.state;
-    if (currentState !== 'running') {
-      this.audioUnlocked = false;
-      this.lastError =
-        'Browser audio context did not enter running state. Click Enable Notification Sound again.';
+    const ctx = this.ensureAudioContext();
+    if (!ctx) {
+      this.audioSupported = false;
       this.emit();
       return false;
     }
 
-    this.audioUnlocked = true;
-    this.lastError = null;
-
-    // Play a short confirmation test chime
-    this.playNotificationChime('test');
-
-    // Start continuous loop immediately if actionable requests are already pending
-    this.reconcileLoop(false);
-    this.emit();
-    return true;
+    this.unlockInFlight = true;
+    try {
+      if (ctx.state !== 'running') {
+        await Promise.resolve(ctx.resume());
+      }
+      if (this.audioContext?.state !== 'running') {
+        return false;
+      }
+      this.audioUnlocked = true;
+      this.lastError = null;
+      if (this.pendingIds.size > 0) {
+        this.reconcileLoop(true);
+      }
+      this.emit();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.unlockInFlight = false;
+    }
   }
 
   playTestBeep(): boolean {
@@ -698,7 +747,7 @@ export class PendingRequestAlertService {
         this.audioUnlocked = running;
         if (!running) {
           this.stopBeepLoop();
-        } else if (this.pendingIds.size > 0) {
+        } else if (!this.unlockInFlight && this.pendingIds.size > 0) {
           this.reconcileLoop(false);
         }
         this.emit();
@@ -803,18 +852,19 @@ export class PendingRequestAlertService {
     }
 
     try {
-      const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+      const baseTime = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+      const now = Math.max(0, baseTime) + 0.015;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
 
-      // Noticeable, pleasant dual-tone sine chime (A5 -> D6 for alerts; G5 -> C6 for test)
+      // Noticeable, pleasant dual-tone triangle chime (A5 -> D6 for alerts; G5 -> C6 for test)
       const firstFreq = kind === 'test' ? 783.99 : 880.0;
       const secondFreq = kind === 'test' ? 1046.5 : 1174.66;
-      const toneSplit = 0.11;
-      const totalDuration = 0.28;
-      const peakGain = Math.max(0.015, Math.min(0.32, this.volume * 0.28));
+      const toneSplit = 0.14;
+      const totalDuration = 0.34;
+      const peakGain = Math.max(0.03, Math.min(0.55, this.volume * 0.45));
 
-      osc.type = 'sine';
+      osc.type = 'triangle';
       if (typeof osc.frequency.setValueAtTime === 'function') {
         osc.frequency.setValueAtTime(firstFreq, now);
         osc.frequency.setValueAtTime(secondFreq, now + toneSplit);
@@ -829,7 +879,7 @@ export class PendingRequestAlertService {
         typeof gain.gain.exponentialRampToValueAtTime === 'function'
       ) {
         gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(peakGain, now + 0.015);
+        gain.gain.linearRampToValueAtTime(peakGain, now + 0.02);
         gain.gain.setValueAtTime(peakGain, now + toneSplit);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + totalDuration);
       } else {

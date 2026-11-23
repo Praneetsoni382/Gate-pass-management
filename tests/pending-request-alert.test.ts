@@ -446,4 +446,34 @@ describe('Continuous Audible Pending Request Alert Service', () => {
     expect(unsupportedService.getSnapshot().lastError).toMatch(/unavailable/i);
     unsupportedService.cleanup();
   });
+
+  it('automatically unlocks suspended audio on first user gesture after reload when sound was previously enabled', async () => {
+    await prefMemory.store.save('tg_reload', {
+      enabled: true,
+      muted: false,
+      volume: 0.75,
+      intervalMs: DEFAULT_ALERT_INTERVAL_MS,
+    });
+
+    service.configureSession('tg_reload', 'TG');
+    await Promise.resolve(); // allow async preference load
+    service.syncRequests(
+      [makeRequest({ id: 'reload_req', tgUid: 'tg_reload', status: 'PENDING_TG' })],
+      'TG',
+      'tg_reload'
+    );
+
+    expect(service.getSnapshot().soundEnabled).toBe(true);
+    expect(service.getSnapshot().audioUnlocked).toBe(false);
+    expect(service.getSnapshot().isBeeping).toBe(false);
+
+    const unlocked = await service.tryAutoUnlockFromGesture();
+    expect(unlocked).toBe(true);
+    expect(service.getSnapshot().audioUnlocked).toBe(true);
+    expect(service.getSnapshot().isBeeping).toBe(true);
+    expect(audioContexts[0].oscillatorCount).toBe(1);
+
+    vi.advanceTimersByTime(DEFAULT_ALERT_INTERVAL_MS);
+    expect(audioContexts[0].oscillatorCount).toBe(2);
+  });
 });

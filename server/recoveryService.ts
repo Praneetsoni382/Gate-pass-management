@@ -17,9 +17,9 @@ import {
   loadAppletConfig,
   resolveAuthoritativeHod,
   verifyAuthoritativeHodCaller,
-} from './adminFirebase.ts';
-import type { SharedRateLimitScope } from './adminFirebase.ts';
-import { createPushRouter, purgeUserNotificationRecords } from './pushService.ts';
+} from './adminFirebase.js';
+import type { SharedRateLimitScope } from './adminFirebase.js';
+import { createPushRouter, purgeUserNotificationRecords } from './pushService.js';
 
 export { FIXED_HOD_EMAIL, loadAppletConfig };
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;

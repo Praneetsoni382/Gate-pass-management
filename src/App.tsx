@@ -117,6 +117,7 @@ export default function App() {
   // Session-only dismissal: always re-appears on every fresh visit / sign-in until user enables notifications
   const [pushBannerDismissed, setPushBannerDismissed] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [pushRegistered, setPushRegistered] = useState(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
   const [pushActivatedSuccess, setPushActivatedSuccess] = useState(false);
   const [justCompletedProfile, setJustCompletedProfile] = useState(false);
@@ -125,6 +126,8 @@ export default function App() {
   const [alertSnapshot, setAlertSnapshot] = useState<PendingRequestAlertSnapshot>(() =>
     pendingRequestAlertService.getSnapshot()
   );
+  const knownRequestStatusesRef = useRef<Map<string, string>>(new Map());
+  const sessionActivatedAtRef = useRef<number>(Date.now());
   const pendingDeepLinkRef = useRef<string | null>(
     typeof window !== 'undefined' &&
       window.location.search &&
@@ -395,6 +398,7 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !currentUser) {
       setForegroundToasts([]);
+      setPushRegistered(false);
       setPushStatusMessage(null);
       return;
     }
@@ -422,12 +426,15 @@ export default function App() {
         const res = await pushService.syncDevicePushToken({ requestPermission: false });
         if (!cancelled) {
           setPushPermission(getBrowserPermissionState());
+          setPushRegistered(res.ok);
           if (!res.ok && res.message) {
             setPushStatusMessage(res.message);
           } else if (res.ok) {
             setPushStatusMessage(null);
           }
         }
+      } else {
+        setPushRegistered(false);
       }
 
       if (supported) {
@@ -495,12 +502,17 @@ export default function App() {
 
   const handleEnablePushNotifications = async () => {
     if (!currentUser) return;
+    // Synchronously unlock Web Audio inside the same user gesture for TG & HOD authorities
+    if (currentUser.role === 'TG' || currentUser.role === 'HOD') {
+      void pendingRequestAlertService.enableSound();
+    }
     setPushBusy(true);
     setPushStatusMessage(null);
     setPushActivatedSuccess(false);
     try {
       const res = await pushService.syncDevicePushToken({ requestPermission: true });
       setPushPermission(getBrowserPermissionState());
+      setPushRegistered(res.ok);
       if (res.ok) {
         setPushBannerDismissed(true);
         setJustCompletedProfile(false);
@@ -560,6 +572,145 @@ export default function App() {
     currentUser?.mustChangePassword,
     currentUser?.profileCompleted,
     mergedRequests,
+  ]);
+
+  // Unlock suspended AudioContext automatically on the first user tap/key after reload if previously enabled
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!currentUser || (currentUser.role !== 'TG' && currentUser.role !== 'HOD')) return;
+    if (!alertSnapshot.soundEnabled || alertSnapshot.audioUnlocked) return;
+
+    const handleGesture = () => {
+      void pendingRequestAlertService.tryAutoUnlockFromGesture();
+    };
+    window.addEventListener('pointerdown', handleGesture, { passive: true });
+    window.addEventListener('keydown', handleGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleGesture);
+      window.removeEventListener('keydown', handleGesture);
+    };
+  }, [currentUser?.role, alertSnapshot.soundEnabled, alertSnapshot.audioUnlocked]);
+
+  // Reset live transition baseline when authenticated session changes
+  useEffect(() => {
+    knownRequestStatusesRef.current.clear();
+    sessionActivatedAtRef.current = Date.now();
+  }, [currentUser?.uid, currentUser?.role, currentUser?.profileCompleted, currentUser?.mustChangePassword]);
+
+  // Fallback live foreground & browser notifications from Firestore snapshot transitions when FCM push is offline/unconfigured
+  useEffect(() => {
+    if (!authReady || !currentUser) return;
+    const isOperational =
+      currentUser.role === 'HOD' ||
+      (!currentUser.mustChangePassword && currentUser.profileCompleted);
+    if (!isOperational) return;
+
+    const known = knownRequestStatusesRef.current;
+    const liveCutoffMs = sessionActivatedAtRef.current - 5000;
+
+    for (const req of mergedRequests) {
+      const prevStatus = known.get(req.id);
+      known.set(req.id, req.status);
+      if (prevStatus === req.status) continue;
+
+      const latestActivityMs = Math.max(req.updatedAt || 0, req.createdAt || 0);
+      if (latestActivityMs < liveCutoffMs) continue;
+
+      let toastItem: ForegroundToastItem | null = null;
+      if (currentUser.role === 'TG' && req.tgUid === currentUser.uid && req.status === 'PENDING_TG') {
+        toastItem = {
+          id: `GATE_PASS_CREATED_${req.id}`,
+          title: `New Gate Pass Request (${req.gatePassNo})`,
+          body: `${req.studentName} (${req.branch}) requested a gate pass: "${req.reason}"`,
+          safeInternalUrl: `/?section=PENDING&requestId=${encodeURIComponent(req.id)}`,
+          eventType: 'GATE_PASS_CREATED',
+          requestId: req.id,
+          receivedAt: Date.now(),
+        };
+      } else if (currentUser.role === 'HOD' && req.status === 'PENDING_HOD') {
+        toastItem = {
+          id: `TG_APPROVED_${req.id}`,
+          title: `Gate Pass Pending HOD Approval (${req.gatePassNo})`,
+          body: `TG ${req.tgName || 'Teacher Guardian'} approved ${req.studentName}'s gate pass request.`,
+          safeInternalUrl: `/?section=HOME&tab=PENDING_APPROVAL&requestId=${encodeURIComponent(req.id)}`,
+          eventType: 'TG_APPROVED',
+          requestId: req.id,
+          receivedAt: Date.now(),
+        };
+      } else if (
+        currentUser.role === 'STUDENT' &&
+        req.studentUid === currentUser.uid &&
+        req.status === 'APPROVED_ACTIVE'
+      ) {
+        toastItem = {
+          id: `HOD_APPROVED_${req.id}`,
+          title: `Gate Pass Approved & Active (${req.gatePassNo})`,
+          body: 'Approved by HOD. Your digital gate pass is active for 30 minutes.',
+          safeInternalUrl: `/?tab=ACTIVE_PASS&requestId=${encodeURIComponent(req.id)}`,
+          eventType: 'HOD_APPROVED',
+          requestId: req.id,
+          receivedAt: Date.now(),
+        };
+      }
+
+      if (!toastItem) continue;
+
+      // Only emit fallback toast/browser notification when FCM did not already register/deliver
+      if (!pushRegistered) {
+        const currentToast = toastItem;
+        setForegroundToasts((prev) => {
+          if (prev.some((t) => t.id === currentToast.id)) return prev;
+          return [currentToast, ...prev].slice(0, 3);
+        });
+        setTimeout(() => {
+          setForegroundToasts((prev) => prev.filter((t) => t.id !== currentToast.id));
+        }, 8000);
+
+        if (
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          const showFallbackBrowserNotification = async () => {
+            try {
+              if ('serviceWorker' in navigator) {
+                const reg = await navigator.serviceWorker.getRegistration('/');
+                if (reg && typeof reg.showNotification === 'function') {
+                  await reg.showNotification(currentToast.title, {
+                    body: currentToast.body,
+                    icon: '/assets/sistec-logo.png',
+                    badge: '/assets/sistec-logo.png',
+                    tag: currentToast.id,
+                    data: { safeInternalUrl: currentToast.safeInternalUrl },
+                  });
+                  return;
+                }
+              }
+            } catch {
+              // Fallback to standard Notification constructor below
+            }
+            try {
+              new Notification(currentToast.title, {
+                body: currentToast.body,
+                icon: '/assets/sistec-logo.png',
+                tag: currentToast.id,
+              });
+            } catch {
+              // Ignore browsers disallowing window.Notification constructor
+            }
+          };
+          void showFallbackBrowserNotification();
+        }
+      }
+    }
+  }, [
+    authReady,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.mustChangePassword,
+    currentUser?.profileCompleted,
+    mergedRequests,
+    pushRegistered,
   ]);
 
   const mergedAuditLogs = useMemo(() => {
@@ -762,6 +913,7 @@ export default function App() {
 
   const handleLogout = async () => {
     pendingRequestAlertService.cleanup();
+    setPushRegistered(false);
     try {
       await authService.logout();
     } finally {

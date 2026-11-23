@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { createApiApp } from './server/recoveryService.ts';
 
 function loadLocalEnvFiles(): void {
   for (const filename of ['.env', '.env.local']) {
@@ -35,6 +34,9 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 async function startServer() {
+  const { register } = await import('tsx/esm/api');
+  register();
+  const { createApiApp } = await import('./server/recoveryService.js');
   const app = createApiApp();
 
   if (!IS_PRODUCTION) {

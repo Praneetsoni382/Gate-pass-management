@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Express } from 'express';
-import { createApiApp } from '../server/recoveryService.ts';
+import { createApiApp } from '../server/recoveryService.js';
 
 let cachedApp: Express | null = null;
 let cachedInitError: Error | null = null;

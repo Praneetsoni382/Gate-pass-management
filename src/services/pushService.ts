@@ -178,6 +178,7 @@ export async function isBrowserPushSupported(): Promise<boolean> {
 export interface PushPublicConfig {
   vapidKey: string;
   vapidKeyConfigured: boolean;
+  diagnostic?: string;
 }
 
 let cachedPushConfig: PushPublicConfig | null = null;
@@ -197,11 +198,13 @@ export async function getPushPublicConfig(): Promise<PushPublicConfig> {
       const data = (await resp.json()) as {
         vapidKey?: string;
         vapidKeyConfigured?: boolean;
+        diagnostic?: string;
       };
       const mergedVapid = (data.vapidKey || clientEnvVapid || '').trim();
       cachedPushConfig = {
         vapidKey: mergedVapid,
         vapidKeyConfigured: Boolean(mergedVapid),
+        diagnostic: !mergedVapid && data.diagnostic ? String(data.diagnostic) : undefined,
       };
       return cachedPushConfig;
     }
@@ -212,6 +215,9 @@ export async function getPushPublicConfig(): Promise<PushPublicConfig> {
   cachedPushConfig = {
     vapidKey: clientEnvVapid,
     vapidKeyConfigured: Boolean(clientEnvVapid),
+    diagnostic: !clientEnvVapid
+      ? 'Public Web Push VAPID key is not configured (set VITE_FIREBASE_VAPID_KEY or FIREBASE_WEB_VAPID_KEY).'
+      : undefined,
   };
   return cachedPushConfig;
 }
@@ -292,7 +298,8 @@ export const pushService = {
         ok: false,
         status: 'MISSING_VAPID_KEY',
         message:
-          'Device push alerts are not enabled by the system right now. In-app notifications remain active.',
+          config.diagnostic ||
+          'Web Push VAPID key is not configured yet. Real-time in-app alerts remain active while the dashboard is open.',
       };
     }
 
@@ -301,7 +308,7 @@ export const pushService = {
         ok: false,
         status: 'MISSING_VAPID_KEY',
         message:
-          'Device push notification configuration is currently unavailable. In-app notifications remain active.',
+          'Public Web Push VAPID key format is invalid (expected ~87-char Base64URL key starting with "B").',
       };
     }
 
