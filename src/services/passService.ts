@@ -42,26 +42,6 @@ export const PASS_VALIDITY_MS = 30 * 60 * 1000;
 export const EXPIRY_SAFETY_BUFFER_MS = 6000;
 const inFlightExpireMap = new Map<string, Promise<boolean>>();
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
-}
-
-function isRetryableFirestoreExpiryError(error: unknown): boolean {
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code?: unknown }).code || '')
-      : '';
-  const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
-  return (
-    code === 'permission-denied' ||
-    code === 'aborted' ||
-    msg.includes('permission-denied') ||
-    msg.includes('missing or insufficient permissions') ||
-    msg.includes('aborted') ||
-    msg.includes('contention')
-  );
-}
-
 function isNetworkOfflineError(error: unknown): boolean {
   const code =
     error && typeof error === 'object' && 'code' in error
@@ -145,7 +125,7 @@ function dispatchNotificationReliably(
         const res = await pushService.dispatchGatePassEventNotification(requestId, eventType);
         if (res.ok) return;
       } catch {
-        // Retry once on transient network/server failures
+        // Retry once on transient failures
       }
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 800));
@@ -219,7 +199,6 @@ export const passService = {
         callback(list);
       };
 
-      // Active approval & active-pass queue is never silently truncated so no active pass is missed
       const activeQ = query(
         colRef,
         where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE'])
@@ -366,7 +345,7 @@ export const passService = {
             }
           }
         } catch {
-          // Proceed with lock snapshot metadata if fallback read fails
+          // Proceed
         }
       }
 
@@ -380,31 +359,17 @@ export const passService = {
             data.studentName,
             { safetyBufferMs: 1000 }
           );
-          const verifyLockSnap = await getDoc(lockRef);
-          if (verifyLockSnap.exists()) {
-            return {
-              success: false,
-              error:
-                'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
-            };
-          }
         } catch (err) {
           if (isNetworkOfflineError(err)) {
             return {
               success: false,
-              error:
-                'Unable to reach the server right now. Check your internet connection and try again.',
+              error: 'Unable to reach the server right now. Check your internet connection and try again.',
             };
           }
-          return {
-            success: false,
-            error:
-              'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
-          };
         }
       } else if (lockStatus === 'APPROVED_ACTIVE' && activatedMs > 0) {
         const expiresAtMs = activatedMs + PASS_VALIDITY_MS;
-        let estimatedNow = getEstimatedServerNow();
+        const estimatedNow = getEstimatedServerNow();
 
         if (estimatedNow < expiresAtMs) {
           return {
@@ -414,63 +379,20 @@ export const passService = {
           };
         }
 
-        // Wait any tiny sub-2s Firestore server clock propagation margin automatically
-        const waitMs = expiresAtMs + 1500 - estimatedNow;
-        if (waitMs > 0 && waitMs <= 3000) {
-          await sleep(waitMs);
-          estimatedNow = getEstimatedServerNow();
-        }
-
-        let lastExpireErr: unknown = null;
-        let cleared = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            await this.expirePass(
-              activeRequestId,
-              data.studentUid,
-              data.studentUid,
-              'STUDENT',
-              data.studentName,
-              { safetyBufferMs: 1000 }
-            );
-            const verifyLockSnap = await getDoc(lockRef);
-            if (!verifyLockSnap.exists()) {
-              cleared = true;
-              break;
-            }
-          } catch (err) {
-            lastExpireErr = err;
-            if (isNetworkOfflineError(err)) {
-              return {
-                success: false,
-                error:
-                  'Unable to reach the server right now. Check your internet connection and try again.',
-              };
-            }
-            if (!isRetryableFirestoreExpiryError(err) || attempt === 2) {
-              break;
-            }
-          }
-          await sleep(1500);
-          await syncServerTimeOffset(true);
-        }
-
-        if (!cleared) {
-          const finalLockSnap = await getDoc(lockRef).catch(() => null);
-          if (finalLockSnap && !finalLockSnap.exists()) {
-            cleared = true;
-          } else {
-            if (lastExpireErr && isNetworkOfflineError(lastExpireErr)) {
-              return {
-                success: false,
-                error:
-                  'Unable to reach the server right now. Check your internet connection and try again.',
-              };
-            }
+        try {
+          await this.expirePass(
+            activeRequestId,
+            data.studentUid,
+            data.studentUid,
+            'STUDENT',
+            data.studentName,
+            { safetyBufferMs: 1000 }
+          );
+        } catch (err) {
+          if (isNetworkOfflineError(err)) {
             return {
               success: false,
-              error:
-                'Your previous gate pass is finalizing expiration on the server. Please wait a few seconds and submit again.',
+              error: 'Unable to reach the server right now. Check your internet connection and try again.',
             };
           }
         }
@@ -484,10 +406,13 @@ export const passService = {
     }
 
     let createdPassNo = '';
+    let createdAuditId = '';
+    let transactionStage = 'starting request transaction';
     let createdRequestPayload: GatePassRequest | undefined;
 
     try {
       await runTransaction(db, async (tx) => {
+        transactionStage = 'reading student profile and request lock';
         const profileRef = doc(db, PROFILES_COL, data.studentUid);
         const [lockSnap, profileSnap] = await Promise.all([
           tx.get(lockRef),
@@ -506,6 +431,7 @@ export const passService = {
           throw new RequestRejectedError('No assigned Teacher Guardian found on your profile.');
         }
 
+        transactionStage = 'reading assigned Teacher Guardian directory entry';
         const tgDirRef = doc(db, TG_DIR_COL, assignedTgUid);
         const tgDirSnap = await tx.get(tgDirRef);
         if (!tgDirSnap.exists() || tgDirSnap.data()?.active !== true) {
@@ -520,6 +446,7 @@ export const passService = {
           );
         }
 
+        transactionStage = 'checking generated gate pass document ID';
         const year = new Date(getEstimatedServerNow()).getFullYear();
         let candidateNo = generateUniqueGatePassNo(year);
         let reqRef = doc(db, REQUESTS_COL, candidateNo);
@@ -533,9 +460,15 @@ export const passService = {
         const tgDirData = tgDirSnap.data() as Record<string, unknown>;
         const authoritativeStudentName = String(stuProfile.fullName || '').slice(0, 100);
         const authoritativeTgName = String(tgDirData.fullName || stuProfile.assignedTgName || '').slice(0, 100);
-        const authoritativePhotoVersionId =
-          typeof stuProfile.photoVersionId === 'string' && stuProfile.photoVersionId.trim()
+        const candidatePhotoVersionId =
+          typeof stuProfile.photoVersionId === 'string'
             ? stuProfile.photoVersionId.trim()
+            : '';
+        // Keep the client-side fallback contract identical to firestore.rules:
+        // only a non-empty, valid Firestore document ID is a usable photo version.
+        const authoritativePhotoVersionId =
+          candidatePhotoVersionId && /^[a-zA-Z0-9_-]{1,128}$/.test(candidatePhotoVersionId)
+            ? candidatePhotoVersionId
             : '';
         const legacyPhotoUrl = String(stuProfile.photoUrl || '');
 
@@ -559,6 +492,10 @@ export const passService = {
           updatedAt: serverTimestamp(),
         };
 
+        // Firestore evaluates the security rules for all three writes at commit.
+        // Keep the stage and all document paths in the error context because a
+        // permission-denied response does not identify which write was rejected.
+        transactionStage = 'committing gate pass request, student lock, and audit event';
         tx.set(reqRef, reqPayload);
         tx.set(lockRef, {
           studentUid: data.studentUid,
@@ -578,6 +515,7 @@ export const passService = {
           toStatus: 'PENDING_TG',
           metadata: { reason: cleanReason, assignedTg: authoritativeTgName },
         });
+        createdAuditId = audit.id;
         tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
         createdPassNo = candidateNo;
@@ -591,10 +529,25 @@ export const passService = {
       if (error instanceof RequestRejectedError) {
         return { success: false, error: error.message };
       }
+      const transactionPaths = [
+        `${REQUESTS_COL}/${createdPassNo || 'generated-during-transaction'}`,
+        `${LOCKS_COL}/${data.studentUid}`,
+        `${AUDIT_COL}/${createdAuditId || 'generated-during-transaction'}`,
+      ].join(', ');
+      console.error('[GatePass Request] Atomic transaction failed.', {
+        stage: transactionStage,
+        affectedPaths: transactionPaths,
+        firebaseCode:
+          error && typeof error === 'object' && 'code' in error
+            ? String((error as { code?: unknown }).code || '')
+            : undefined,
+        // Keep the original SDK error so its stack/code remain inspectable.
+        originalError: error,
+      });
       handleFirestoreError(
         error,
         OperationType.CREATE,
-        `${REQUESTS_COL}/${createdPassNo || 'new'}`
+        `atomic transaction [stage=${transactionStage}; writes=${transactionPaths}]`
       );
     }
 
@@ -630,17 +583,18 @@ export const passService = {
           throw new RequestRejectedError('You are not the assigned TG for this request.');
         }
 
+        const now = serverTimestamp();
         tx.update(reqRef, {
           status: 'PENDING_HOD',
           tgDecision: 'APPROVED',
-          tgDecidedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+          tgDecidedAt: now,
+          updatedAt: now,
         });
 
         if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
           tx.update(lockRef, {
             status: 'PENDING_HOD',
-            updatedAt: serverTimestamp(),
+            updatedAt: now,
           });
         }
 
@@ -687,21 +641,22 @@ export const passService = {
         }
 
         const cleanHodName = (hodName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+        const now = serverTimestamp();
         tx.update(reqRef, {
           status: 'APPROVED_ACTIVE',
           hodUid,
           hodName: cleanHodName,
           hodDecision: 'APPROVED',
-          hodDecidedAt: serverTimestamp(),
-          passActivatedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+          hodDecidedAt: now,
+          passActivatedAt: now,
+          updatedAt: now,
         });
 
         if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
           tx.update(lockRef, {
             status: 'APPROVED_ACTIVE',
-            passActivatedAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+            passActivatedAt: now,
+            updatedAt: now,
           });
         }
 
@@ -768,21 +723,9 @@ export const passService = {
 
           if (reqSnap.exists() && reqSnap.data()?.status === 'EXPIRED') {
             // Reclaim orphaned lock if request is already EXPIRED on the backend
-            if (
-              lockSnap.exists() &&
-              lockSnap.data()?.activeRequestId === requestId &&
-              lockSnap.data()?.status === 'APPROVED_ACTIVE'
-            ) {
-              const lockActivatedTs =
-                lockSnap.data()?.passActivatedAt || reqSnap.data()?.passActivatedAt;
-              if (
-                lockActivatedTs &&
-                getEstimatedServerNow() >=
-                  timestampToMillis(lockActivatedTs) + PASS_VALIDITY_MS + effectiveBufferMs
-              ) {
-                tx.delete(lockRef);
-                txTransitioned = true;
-              }
+            if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
+              tx.delete(lockRef);
+              txTransitioned = true;
             }
             return;
           }
@@ -839,10 +782,12 @@ export const passService = {
             const rand = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
             return await runExpireTx(`audit_expire_${requestId}_${rand}`);
           } catch (retryErr) {
-            handleFirestoreError(retryErr, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+            logFirestoreError(retryErr, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+            return false;
           }
         }
-        handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+        logFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+        return false;
       }
     })();
 
@@ -878,19 +823,17 @@ export const passService = {
     const failedIds: string[] = [];
 
     for (const req of candidates) {
-      try {
-        const transitioned = await this.expirePass(
-          req.id,
-          req.studentUid,
-          params.actorUid,
-          params.actorRole,
-          params.actorName,
-          { safetyBufferMs: Math.min(EXPIRY_SAFETY_BUFFER_MS, Math.max(1000, bufferMs)) }
-        );
-        if (transitioned) {
-          expiredIds.push(req.id);
-        }
-      } catch {
+      const ok = await this.expirePass(
+        req.id,
+        req.studentUid,
+        params.actorUid,
+        params.actorRole,
+        params.actorName,
+        { safetyBufferMs: Math.min(EXPIRY_SAFETY_BUFFER_MS, Math.max(1000, bufferMs)) }
+      );
+      if (ok) {
+        expiredIds.push(req.id);
+      } else {
         failedIds.push(req.id);
       }
     }

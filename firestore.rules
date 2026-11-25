@@ -981,6 +981,10 @@ service cloud.firestore {
               && get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.status == 'APPROVED_ACTIVE'
               && ('passActivatedAt' in get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data)
               && request.time >= get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.passActivatedAt + duration.value(30, 'm')
+            ) || (
+              // Orphaned lock: its request is already EXPIRED, so the lock no longer guards anything
+              exists(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId))
+              && get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.status == 'EXPIRED'
             )
           )
           && (

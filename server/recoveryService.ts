@@ -3250,7 +3250,6 @@ export function createApiApp(): express.Express {
   // Baseline security headers for API responses & local Express serving
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
     const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
@@ -3258,6 +3257,7 @@ export function createApiApp(): express.Express {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     if ((req.path || '').startsWith('/api/')) {
+      res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Cache-Control', 'no-store');
     }
     next();
