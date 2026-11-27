@@ -664,7 +664,7 @@ export function LoginPage({
                     <div className="space-y-1.5">
                       <label className="flex items-center gap-1.5 text-[11px] font-extrabold text-white uppercase tracking-wider">
                         <Mail className="w-3.5 h-3.5 text-white" />
-                        <span>Institutional Login ID / HOD Email</span>
+                        <span>Institutional Login ID / Email</span>
                       </label>
                       <input
                         type="email"
@@ -674,7 +674,7 @@ export function LoginPage({
                           setLoginId(e.target.value);
                           setError(null);
                         }}
-                        placeholder="e.g. rahul5a2k@sistec.com or amit9x4b@tg.com"
+                        placeholder="e.g. rahul5a2k@sistec.com or issued email"
                         className="w-full px-4 py-2.5 border border-[#4572cc]/70 rounded-full text-sm font-medium bg-[#0d2763]/90 focus:bg-[#11317a] text-white placeholder:text-blue-200/60 focus:outline-none focus:ring-2 focus:ring-[#60a5fa]/45 focus:border-[#60a5fa] transition-all duration-200"
                       />
                     </div>

@@ -16,15 +16,17 @@ admins/{uid} ──────────────────────�
 users/{uid} ◄─── invites/{inviteId} (HOD-provisioned roster metadata)
   ├── role == 'STUDENT' ──► studentProfiles/{uid} (Immutable after Email Link verification)
   ├── role == 'TG'      ──► tgDirectory/{uid} & tgProfiles/{uid} (Immutable after Email Link verification)
+  ├── role == 'GUARD'   ──► gateScans/{scanId} (Append-only QR verification logs)
   ├── recoveryRateLimits/{limitId}     (Backend-only rate-limit counters)
   └── gatePassRequests/{gatePassNo} ◄──► studentRequestLocks/{studentUid} (1:1 active lock)
            │
-           └──► gatePassAuditEvents/{eventId} (append-only trail)
+           ├──► gatePassAuditEvents/{eventId} (append-only trail)
+           └──► gateScans/{scanId} (immutable Guard scan verifications)
 ```
 
 ---
 
-## Collections Reference (12 Collections)
+## Collections Reference (Core & Guard Verification)
 
 ### 1. `users/{uid}`
 Authoritative user account and RBAC role record.
@@ -55,14 +57,18 @@ Private Student profile (`contactNumber`, `parentContact`, `branch`, `batchId`, 
 Concurrency lock enforcing at most one unresolved gate pass request or active pass per student.
 
 ### 9. `gatePassRequests/{requestId}`
-Approve-only workflow (`PENDING_TG` → `PENDING_HOD` → `APPROVED_ACTIVE` → `EXPIRED`).
+Approve-only workflow (`PENDING_TG` → `PENDING_HOD` → `APPROVED_ACTIVE` → `EXPIRED`). HOD final approval atomically writes a once-set, immutable 32-char hex `qrNonce` (`^[a-f0-9]{32}$`) used in QR payload `GP1.<requestId>.<qrNonce>`.
 
 ### 10. `gatePassAuditEvents/{eventId}`
-Append-only audit trail (`update`/`delete` denied). Includes recovery audit actions:
-`RECOVERY_EMAIL_VERIFIED`, `PASSWORD_RESET_REQUESTED`, `PASSWORD_RESET_EMAIL_SENT`, `PASSWORD_RESET_COMPLETED`, `INVALID_RECOVERY_ATTEMPT`.
+Append-only audit trail (`update`/`delete` denied). Includes recovery and Guard lifecycle audit actions:
+`RECOVERY_EMAIL_VERIFIED`, `PASSWORD_RESET_REQUESTED`, `PASSWORD_RESET_EMAIL_SENT`, `PASSWORD_RESET_COMPLETED`, `INVALID_RECOVERY_ATTEMPT`, `GUARD_CREATED`, `GUARD_STATUS_CHANGED`, `GUARD_PASSWORD_RESET`.
 
 ### 11. `recoveryRateLimits/{limitId}` *(Backend-Only)*
-Sliding/fixed window counters for `FORGOT_PASSWORD`. Client read/write completely denied (`allow read, write: if false;`).
+Sliding/fixed window counters for `FORGOT_PASSWORD`, `GUARD_PASSWORD_RESET`, and other admin/recovery operations. Client read/write completely denied (`allow read, write: if false;`).
 
 ### 12. `recoveryChallenges/{challengeId}` *(Backend-Only)*
 Single-use, short-lived (15m) password recovery challenges bound to a verified personal recovery email (`recoveryEmail`). Client read/write completely denied (`allow read, write: if false;`).
+
+### 13. `gateScans/{scanId}` *(Guard Verification Log)*
+Immutable scan verification log (`requestId`, `guardUid`, `guardName`, `result: 'VERIFIED' | 'REJECTED'`, `reason`, `scannedAt`).
+- **Access:** Active `GUARD` may `create` (`guardUid == request.auth.uid && scannedAt == request.time`); `HOD` may `get` and `list`; `update` and `delete` permanently denied (`if false`).

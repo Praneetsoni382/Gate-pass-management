@@ -67,6 +67,46 @@ export function generateUniqueGatePassNo(year = new Date().getFullYear()): strin
   return `GP${year}-${hex}`;
 }
 
+export function generateQrNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export const QR_PAYLOAD_REGEX = /^GP1\.([A-Za-z0-9_-]{1,128})\.([a-f0-9]{32})$/;
+
+export function buildGatePassQrPayload(requestId: string, qrNonce: string): string {
+  return `GP1.${requestId}.${qrNonce}`;
+}
+
+export function parseGatePassQrPayload(
+  rawText: string
+): { valid: true; requestId: string; qrNonce: string } | { valid: false; reason: string } {
+  const trimmed = String(rawText || '').trim();
+  const match = QR_PAYLOAD_REGEX.exec(trimmed);
+  if (!match) {
+    return { valid: false, reason: 'Invalid or unrecognized QR code format.' };
+  }
+  return {
+    valid: true,
+    requestId: match[1],
+    qrNonce: match[2],
+  };
+}
+
+export function constantTimeHexEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || a.length === 0) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export function isPassLogicallyExpired(
   req: Pick<GatePassRequest, 'status' | 'passActivatedAt' | 'expiresAt'>,
   nowMs = getEstimatedServerNow(),
@@ -167,6 +207,7 @@ function mapRequestDoc(data: Record<string, unknown>, id: string): GatePassReque
     hodRejectionReason: data.hodRejectionReason as string | undefined,
     passActivatedAt,
     expiresAt,
+    qrNonce: typeof data.qrNonce === 'string' ? data.qrNonce : undefined,
   };
 }
 
@@ -323,6 +364,8 @@ export const passService = {
       handleFirestoreError(error, OperationType.GET, `${LOCKS_COL}/${data.studentUid}`);
     }
 
+    let attemptedAutoExpire = false;
+
     if (initialLockSnap.exists()) {
       await syncServerTimeOffset(true);
 
@@ -350,6 +393,7 @@ export const passService = {
       }
 
       if (lockStatus === 'EXPIRED' && activeRequestId) {
+        attemptedAutoExpire = true;
         try {
           await this.expirePass(
             activeRequestId,
@@ -379,6 +423,14 @@ export const passService = {
           };
         }
 
+        // If the student clicked Submit immediately at 30:00.000–30:01.500, wait out
+        // the brief server clock-skew margin so Firestore `request.time >= passActivatedAt + 30m` succeeds.
+        const remainingSafetyMs = expiresAtMs + 1500 - estimatedNow;
+        if (remainingSafetyMs > 0 && remainingSafetyMs <= 1500) {
+          await new Promise((r) => setTimeout(r, remainingSafetyMs));
+        }
+
+        attemptedAutoExpire = true;
         try {
           await this.expirePass(
             activeRequestId,
@@ -442,7 +494,9 @@ export const passService = {
 
         if (lockSnap.exists()) {
           throw new RequestRejectedError(
-            'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.'
+            attemptedAutoExpire
+              ? 'Your previous gate pass is finishing expiration on the server. Please tap Submit again in 2 seconds.'
+              : 'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.'
           );
         }
 
@@ -641,6 +695,7 @@ export const passService = {
         }
 
         const cleanHodName = (hodName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+        const qrNonce = generateQrNonce();
         const now = serverTimestamp();
         tx.update(reqRef, {
           status: 'APPROVED_ACTIVE',
@@ -649,6 +704,7 @@ export const passService = {
           hodDecision: 'APPROVED',
           hodDecidedAt: now,
           passActivatedAt: now,
+          qrNonce,
           updatedAt: now,
         });
 
@@ -778,6 +834,7 @@ export const passService = {
             : '';
         if (errCode === 'permission-denied') {
           await syncServerTimeOffset(true);
+          await new Promise((r) => setTimeout(r, 1200));
           try {
             const rand = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
             return await runExpireTx(`audit_expire_${requestId}_${rand}`);
@@ -839,5 +896,16 @@ export const passService = {
     }
 
     return { expiredIds, failedIds };
+  },
+
+  async getPassByIdForGuard(requestId: string): Promise<GatePassRequest | null> {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) {
+      return null;
+    }
+    const snap = await getDoc(doc(db, REQUESTS_COL, requestId));
+    if (!snap.exists()) {
+      return null;
+    }
+    return mapRequestDoc(snap.data(), snap.id);
   },
 };

@@ -56,10 +56,13 @@ import {
   TGProfile,
   TGDirectoryEntry,
   AcademicBatch,
+  createGuardSchema,
+  changePasswordSchema,
 } from '../types';
 import { buildAuditEventDoc } from './auditService';
 import { batchService } from './batchService';
 import { pushService } from './pushService';
+import { clearGuardScanSessionCache } from './guardScanService';
 import {
   CapturedPhotoAsset,
   PHOTO_VERSIONS_COL,
@@ -185,6 +188,7 @@ function mapUserDoc(data: Record<string, unknown>, uid: string): UserAccount {
     recoveryEmail: data.recoveryEmail as string | undefined,
     recoveryEmailVerified: Boolean(data.recoveryEmailVerified),
     inviteId: data.inviteId as string | undefined,
+    createdBy: typeof data.createdBy === 'string' ? data.createdBy : undefined,
     createdAt: timestampToMillis(data.createdAt),
     updatedAt: timestampToMillis(data.updatedAt),
   };
@@ -826,6 +830,7 @@ export const authService = {
 
   async logout(): Promise<void> {
     clearPhotoCache();
+    clearGuardScanSessionCache();
     await pushService.unregisterCurrentDeviceOnLogout().catch(() => {});
     await signOut(auth).catch(() => {});
   },
@@ -1614,7 +1619,7 @@ export const authService = {
   ): Unsubscribe {
     const q = query(
       collection(db, USERS_COL),
-      where('role', 'in', ['HOD', 'TG', 'STUDENT']),
+      where('role', 'in', ['HOD', 'TG', 'STUDENT', 'GUARD']),
       limit(1500)
     );
     return onSnapshot(
@@ -3305,6 +3310,192 @@ export const authService = {
       authDeletedCount,
       authDeleted: finalUidList.length === 0 ? true : authDeleted,
       authNotice,
+    };
+  },
+
+  async createGuardAccountByHOD(params: {
+    fullName: string;
+    email: string;
+    password: string;
+  }): Promise<{ uid: string; email: string; fullName: string }> {
+    const hodSession = await requireActiveHodSession();
+    const parsed = createGuardSchema.safeParse({
+      fullName: params.fullName,
+      email: params.email,
+      password: params.password,
+    });
+    if (!parsed.success) {
+      throw new Error(parsed.error.errors[0]?.message || 'Invalid guard account details.');
+    }
+
+    const cleanFullName = parsed.data.fullName.trim();
+    const cleanEmail = parsed.data.email.trim().toLowerCase();
+
+    if (cleanEmail === hodSession.email || cleanEmail === FIXED_HOD_EMAIL) {
+      throw new Error('Guard email cannot be the HOD administrator email.');
+    }
+
+    const existingSnap = await getDocs(
+      query(collection(db, USERS_COL), where('loginId', '==', cleanEmail), limit(1))
+    );
+    if (!existingSnap.empty) {
+      throw new Error('This email address is already registered to another account.');
+    }
+
+    const secondaryAuth = getProvisioningAuth();
+    let createdAuthUser: User | null = null;
+    try {
+      let cred;
+      try {
+        cred = await createUserWithEmailAndPassword(
+          secondaryAuth,
+          cleanEmail,
+          parsed.data.password
+        );
+      } catch (authErr: unknown) {
+        const code = (authErr as { code?: string })?.code || '';
+        if (code === 'auth/email-already-in-use') {
+          throw new Error('This email address is already registered to another account.');
+        }
+        throw authErr;
+      }
+
+      createdAuthUser = cred.user;
+      await updateProfile(cred.user, { displayName: cleanFullName }).catch(() => {});
+
+      const guardUid = cred.user.uid;
+      const batch = writeBatch(db);
+      batch.set(doc(db, USERS_COL, guardUid), {
+        uid: guardUid,
+        loginId: cleanEmail,
+        role: 'GUARD',
+        displayName: cleanFullName,
+        accountStatus: 'ACTIVE',
+        profileCompleted: true,
+        mustChangePassword: false,
+        createdBy: hodSession.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const audit = buildAuditEventDoc({
+        requestId: guardUid,
+        actorUid: hodSession.uid,
+        actorRole: 'HOD',
+        actorName: hodSession.displayName,
+        action: 'GUARD_CREATED',
+        metadata: {
+          guardUid,
+          guardName: cleanFullName,
+          guardEmail: cleanEmail,
+        },
+      });
+      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+
+      try {
+        await batch.commit();
+      } catch (dbErr) {
+        await deleteUser(cred.user).catch(() => {});
+        handleFirestoreError(dbErr, OperationType.CREATE, `${USERS_COL}/${guardUid}`);
+      }
+
+      return { uid: guardUid, email: cleanEmail, fullName: cleanFullName };
+    } finally {
+      if (createdAuthUser || secondaryAuth.currentUser) {
+        await signOut(secondaryAuth).catch(() => {});
+      }
+    }
+  },
+
+  async toggleGuardAccountStatusByHOD(params: {
+    guardUid: string;
+    guardName: string;
+    nextStatus: 'ACTIVE' | 'DISABLED';
+  }): Promise<void> {
+    const hodSession = await requireActiveHodSession();
+    const guardUid = params.guardUid.trim();
+    if (!guardUid || guardUid === hodSession.uid) {
+      throw new Error('Invalid security guard account.');
+    }
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, USERS_COL, guardUid), {
+      accountStatus: params.nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+
+    const audit = buildAuditEventDoc({
+      requestId: guardUid,
+      actorUid: hodSession.uid,
+      actorRole: 'HOD',
+      actorName: hodSession.displayName,
+      action: 'GUARD_STATUS_CHANGED',
+      metadata: {
+        guardUid,
+        guardName: params.guardName.trim().slice(0, 100),
+        nextStatus: params.nextStatus,
+      },
+    });
+    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
+
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `${USERS_COL}/${guardUid}`);
+    }
+  },
+
+  async resetGuardPasswordByHOD(params: {
+    guardUid: string;
+    newPassword: string;
+  }): Promise<{ success: boolean; email: string }> {
+    await requireActiveHodSession();
+    const parsedPwd = changePasswordSchema.safeParse({
+      newPassword: params.newPassword,
+      confirmPassword: params.newPassword,
+    });
+    if (!parsedPwd.success) {
+      throw new Error(
+        parsedPwd.error.errors[0]?.message ||
+          'New password does not meet security requirements.'
+      );
+    }
+
+    const idToken = await auth.currentUser!.getIdToken();
+    const resp = await fetch('/api/recovery/hod-reset-guard-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        guardUid: params.guardUid,
+        newPassword: params.newPassword,
+      }),
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      success?: boolean;
+      email?: string;
+      code?: string;
+      error?: string;
+      missingConfig?: string[];
+    };
+
+    if (!resp.ok) {
+      if (resp.status === 503 && data.code) {
+        throw new BackendConfigurationError(
+          String(data.code),
+          String(data.error || 'Server password reset is not configured.'),
+          Array.isArray(data.missingConfig) ? data.missingConfig : []
+        );
+      }
+      throw new Error(String(data.error || 'Failed to reset guard password.'));
+    }
+
+    return {
+      success: Boolean(data.success),
+      email: String(data.email || ''),
     };
   },
 };

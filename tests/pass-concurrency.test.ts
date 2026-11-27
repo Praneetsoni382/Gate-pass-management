@@ -63,6 +63,7 @@ describe('Concurrency, ID Uniqueness, Bounded Queries & Transaction Contracts', 
     expect(appText).toContain('getNextExpiryTriggerDelayMs');
     expect(appText).toContain('reconcileExpiredPasses');
     expect(appText).toContain('visibilitychange');
+    expect(appText).toContain('reconcileInFlightRef');
     expect(appText).not.toContain('setInterval(checkExpiry, 4000)');
   });
 
@@ -73,6 +74,7 @@ describe('Concurrency, ID Uniqueness, Bounded Queries & Transaction Contracts', 
     expect(pushServiceText).toContain('enforceSharedRateLimit');
     expect(pushServiceText).toContain("'PUSH_REGISTER'");
     expect(pushServiceText).toContain("'PUSH_DISPATCH'");
+    expect(pushServiceText).toContain('dispatchLimit');
     expect(pushServiceText).toContain('deliveryState');
     expect(pushServiceText).toContain('deliveredDeviceIds');
 

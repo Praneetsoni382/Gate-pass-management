@@ -443,7 +443,8 @@ function buildAuditDoc(params: {
     | 'INVALID_RECOVERY_ATTEMPT'
     | 'HOD_PASSWORD_RESET'
     | 'HOD_PROFILE_UPDATED'
-    | 'HOD_EMAIL_CHANGED';
+    | 'HOD_EMAIL_CHANGED'
+    | 'GUARD_PASSWORD_RESET';
   requestId?: string;
   metadata?: Record<string, unknown>;
 }) {
@@ -2027,6 +2028,117 @@ function escapeEmailHtml(value: string): string {
         'CONFIRM_RESET_FAILED',
         'Failed to complete password reset.',
         'POST /api/recovery/confirm-reset',
+        err
+      );
+    }
+  });
+
+  // 4E. HOD-only Guard password reset (available when Firebase Admin SDK is configured)
+  router.post('/hod-reset-guard-password', async (req: Request, res: Response) => {
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      res.status(401).json({ error: 'Missing Authorization Bearer ID token.' });
+      return;
+    }
+
+    const adminRes = getAdminServices();
+    if (!adminRes.ok) {
+      res.status(503).json({
+        code: adminRes.code,
+        error: adminRes.message,
+        missingConfig: adminRes.missingConfig,
+      });
+      return;
+    }
+
+    const resetGuardSchema = z
+      .object({
+        guardUid: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+        newPassword: strongPasswordSchema,
+      })
+      .strict();
+
+    const parsed = resetGuardSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error:
+          parsed.error.errors[0]?.message ||
+          'Provide a valid guard UID and strong password (8+ chars, uppercase, digit, special character).',
+      });
+      return;
+    }
+
+    try {
+      const decoded = await adminRes.adminAuth.verifyIdToken(idToken);
+      const hodAuth = await verifyAuthoritativeHodCaller(adminRes, decoded);
+      if (!hodAuth.ok) {
+        res.status(hodAuth.status).json({ error: hodAuth.error });
+        return;
+      }
+
+      const { guardUid, newPassword } = parsed.data;
+      if (guardUid === hodAuth.uid) {
+        res.status(400).json({ error: 'Use HOD self-service reset for your own account.' });
+        return;
+      }
+
+      const allowed = await enforceFirestoreRateLimit(
+        adminRes.db,
+        `guard_pwd_${hodAuth.uid}`,
+        'GUARD_PASSWORD_RESET',
+        20
+      );
+      if (!allowed) {
+        res.status(429).json({
+          error: 'Too many guard password reset requests. Please wait 15 minutes and try again.',
+        });
+        return;
+      }
+
+      const guardRef = adminRes.db.collection('users').doc(guardUid);
+      const guardSnap = await guardRef.get();
+      if (!guardSnap.exists || guardSnap.data()?.role !== 'GUARD') {
+        res.status(404).json({ error: 'Target security guard account was not found.' });
+        return;
+      }
+
+      const guardEmail = String(guardSnap.data()?.loginId || '').trim().toLowerCase();
+      const guardName = String(guardSnap.data()?.displayName || 'Security Guard').trim();
+
+      await adminRes.adminAuth.updateUser(guardUid, { password: newPassword });
+      await adminRes.adminAuth.revokeRefreshTokens(guardUid);
+
+      const audit = buildAuditDoc({
+        actorUid: hodAuth.uid,
+        actorRole: 'HOD',
+        actorName: hodAuth.displayName,
+        action: 'GUARD_PASSWORD_RESET',
+        requestId: guardUid,
+        metadata: {
+          guardUid,
+          guardName,
+          guardEmail,
+          tokensRevoked: true,
+        },
+      });
+
+      const batch = adminRes.db.batch();
+      batch.update(guardRef, { updatedAt: FieldValue.serverTimestamp() });
+      batch.set(adminRes.db.collection('gatePassAuditEvents').doc(audit.id), audit.payload);
+      await batch.commit();
+
+      res.json({
+        success: true,
+        email: guardEmail,
+      });
+    } catch (err) {
+      sendSafeRecoveryError(
+        res,
+        500,
+        'GUARD_PASSWORD_RESET_FAILED',
+        'Failed to reset guard password.',
+        'POST /api/recovery/hod-reset-guard-password',
         err
       );
     }

@@ -13,6 +13,7 @@ import { getHodRequestDisplayStatus } from './utils/historyFilters';
 import { formatUserErrorMessage } from './utils/errorMessage';
 import {
   GatePassRequest,
+  GateScanRecord,
   UserAccount,
   AccountInvite,
   StudentProfile,
@@ -31,6 +32,7 @@ import {
 } from './services/passService';
 import { batchService } from './services/batchService';
 import { auditService } from './services/auditService';
+import { guardScanService } from './services/guardScanService';
 import { notificationService } from './services/notificationService';
 import {
   getBrowserPermissionState,
@@ -54,6 +56,7 @@ import { BatchManagementModal } from './components/hod/BatchManagementModal';
 import { HodDashboardShell, HodSection } from './components/hod/HodDashboardShell';
 import { HodProfileEditModal } from './components/hod/HodProfileEditModal';
 import { TgDashboardShell, TgSection } from './components/tg/TgDashboardShell';
+import { GuardDashboardShell } from './components/guard/GuardDashboardShell';
 import { ProfileSetupModal } from './components/auth/ProfileSetupModal';
 import { MandatoryPasswordChangeScreen } from './components/auth/MandatoryPasswordChangeScreen';
 import { TGOnboardingModal } from './components/auth/TGOnboardingModal';
@@ -80,6 +83,7 @@ export default function App() {
   const [studentProfile, setStudentProfile] = useState<StudentProfile | null>(null);
   const [tgProfile, setTgProfile] = useState<TGProfile | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditEvent[]>([]);
+  const [gateScans, setGateScans] = useState<GateScanRecord[]>([]);
   const [extraHistoryRequests, setExtraHistoryRequests] = useState<GatePassRequest[]>([]);
   const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
@@ -229,6 +233,7 @@ export default function App() {
 
   const expiringIdsRef = useRef<Set<string>>(new Set());
   const expiryBackoffRef = useRef<Map<string, { attempts: number; nextRetryAt: number }>>(new Map());
+  const reconcileInFlightRef = useRef<boolean>(false);
 
   // Strip one-time verification query params from the address bar once captured in memory
   useEffect(() => {
@@ -347,12 +352,23 @@ export default function App() {
       setStudentProfile(null);
       setTgProfile(null);
       setAuditLogs([]);
+      setGateScans([]);
       setNotifications([]);
       setInspectPassTarget(null);
       setHighlightedRequestId(null);
       setHodSection('HOME');
       setTgSection('PENDING');
       setStudentTab('ACTIVE_PASS');
+      return;
+    }
+
+    if (currentUser.role === 'GUARD') {
+      setRequests([]);
+      setBatches([]);
+      setTgs([]);
+      setAuditLogs([]);
+      setGateScans([]);
+      setNotifications([]);
       return;
     }
 
@@ -388,6 +404,7 @@ export default function App() {
       unsubs.push(authService.subscribeAllInvitesForHOD(setAllInvites));
       unsubs.push(authService.subscribeAllStudentProfilesForHOD(setAllStudentProfiles));
       unsubs.push(authService.subscribeAllTGProfilesForHOD(setAllTgProfiles));
+      unsubs.push(guardScanService.subscribeGateScansForHOD(setGateScans));
     }
 
     return () => {
@@ -438,7 +455,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!authReady || !currentUser) {
+    if (!authReady || !currentUser || currentUser.role === 'GUARD') {
       setForegroundToasts([]);
       setPushRegistered(false);
       setPushStatusMessage(null);
@@ -841,7 +858,7 @@ export default function App() {
 
   // ── Event-driven auto-expiration (server-time synced, role-staggered, visibility-aware) ──
   useEffect(() => {
-    if (!currentUser || !isTabVisible || mergedRequests.length === 0) return;
+    if (!currentUser || currentUser.role === 'GUARD' || !isTabVisible || mergedRequests.length === 0) return;
 
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -892,7 +909,8 @@ export default function App() {
         }
       }
 
-      if (eligibleNow.length > 0) {
+      if (eligibleNow.length > 0 && !reconcileInFlightRef.current) {
+        reconcileInFlightRef.current = true;
         for (const r of eligibleNow) expiringIdsRef.current.add(r.id);
         try {
           const result = await passService.reconcileExpiredPasses({
@@ -921,6 +939,7 @@ export default function App() {
           }
         } finally {
           for (const r of eligibleNow) expiringIdsRef.current.delete(r.id);
+          reconcileInFlightRef.current = false;
         }
       }
 
@@ -1056,6 +1075,11 @@ export default function App() {
         onOpenResetOobCode={(code) => setResetOobCode(code)}
       />
     );
+  }
+
+  // Dedicated Guard Dashboard (skips Student/TG onboarding, password gate, and push banners)
+  if (currentUser.role === 'GUARD') {
+    return <GuardDashboardShell user={currentUser} onLogout={handleLogout} />;
   }
 
   // Gate 1: Mandatory First-Login Password Change (applies to BOTH Students and TGs)
@@ -1270,6 +1294,7 @@ export default function App() {
           allTgProfiles={allTgProfiles}
           tgs={tgs}
           auditLogs={mergedAuditLogs}
+          gateScans={gateScans}
           hasMoreHistory={hasMoreHistory}
           loadingMoreHistory={loadingMoreHistory}
           onLoadMoreHistory={handleLoadMoreHistory}

@@ -19,12 +19,14 @@ import {
   History,
   Eye,
   RotateCcw,
+  Shield,
 } from 'lucide-react';
 import {
   AcademicBatch,
   AccountInvite,
   AuditEvent,
   GatePassRequest,
+  GateScanRecord,
   StudentProfile,
   TGProfile,
   UserAccount,
@@ -33,10 +35,11 @@ import { formatIST } from '../../utils/date';
 import { filterPendingHodRequests } from '../../utils/historyFilters';
 import { StudentsManagementView } from './StudentsManagementView';
 import { TGsManagementView } from './TGsManagementView';
+import { GuardsManagementView } from './GuardsManagementView';
 import { AuditLogsView } from './AuditLogsView';
 import { HodGatePassHistoryView } from './HodGatePassHistoryView';
 
-export type HodSection = 'HOME' | 'HISTORY' | 'AUDIT' | 'STUDENTS' | 'TGS';
+export type HodSection = 'HOME' | 'HISTORY' | 'AUDIT' | 'STUDENTS' | 'TGS' | 'GUARDS';
 export type HodHomeTab = 'PENDING_APPROVAL' | 'ALL_REQUESTS';
 
 interface HodDashboardShellProps {
@@ -71,6 +74,7 @@ interface HodDashboardShellProps {
   allTgProfiles: TGProfile[];
   tgs: TGProfile[];
   auditLogs: AuditEvent[];
+  gateScans?: GateScanRecord[];
   hasMoreHistory?: boolean;
   loadingMoreHistory?: boolean;
   onLoadMoreHistory?: () => void;
@@ -114,6 +118,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   allTgProfiles,
   tgs,
   auditLogs,
+  gateScans = [],
   hasMoreHistory = false,
   loadingMoreHistory = false,
   onLoadMoreHistory,
@@ -145,6 +150,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
     { id: 'HISTORY', label: 'Gate Pass History', icon: History },
     { id: 'STUDENTS', label: 'Manage Students', icon: GraduationCap },
     { id: 'TGS', label: 'Manage TGs', icon: Users },
+    { id: 'GUARDS', label: 'Manage Guards', icon: Shield },
     { id: 'AUDIT', label: 'Audit Logs', icon: ShieldCheck },
   ];
 
@@ -300,6 +306,8 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
       ? 'SISTec College - Student Directory & Batch Roster'
       : hodSection === 'TGS'
       ? 'SISTec College - Teacher Guardian Administration'
+      : hodSection === 'GUARDS'
+      ? 'SISTec College - Security Guard Access Management'
       : 'SISTec College - System Audit Trail';
 
   return (
@@ -849,6 +857,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           {hodSection === 'AUDIT' && (
             <AuditLogsView
               logs={auditLogs}
+              gateScans={gateScans}
               hasMoreLogs={hasMoreLogs}
               loadingMoreLogs={loadingMoreLogs}
               onLoadMoreLogs={onLoadMoreLogs}
@@ -878,6 +887,14 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
               allRequests={allRequests}
               hodUid={currentUser.uid}
               hodName={currentUser.displayName}
+            />
+          )}
+
+          {/* 5. GUARDS MANAGEMENT */}
+          {hodSection === 'GUARDS' && (
+            <GuardsManagementView
+              allUsers={allUsers}
+              hodEmail={currentUser.loginId}
             />
           )}
         </main>

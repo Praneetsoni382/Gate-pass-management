@@ -320,4 +320,116 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
     expect(deletes).toContain('studentRequestLocks/stu_orphan_1');
     expect(writes.some((w) => w.data?.status === 'PENDING_TG')).toBe(true);
   });
+
+  it('auto-expires an APPROVED_ACTIVE pass right at the 30m boundary (within 1.5s) and creates the new request without permission error', async () => {
+    const now = Date.now();
+    recordServerClockSample(now, 0);
+
+    let lockExists = true;
+    let passStatus: 'APPROVED_ACTIVE' | 'EXPIRED' = 'APPROVED_ACTIVE';
+    const activatedAt = now - PASS_VALIDITY_MS - 200; // 200ms past 30m expiry
+    const writes: Array<{ path: string; data?: Record<string, unknown> }> = [];
+    const deletes: string[] = [];
+
+    mockGetDoc.mockImplementation(async (ref: { path: string }) => {
+      if (ref.path === 'studentRequestLocks/stu_boundary_1') {
+        return {
+          exists: () => lockExists,
+          data: () => ({
+            studentUid: 'stu_boundary_1',
+            activeRequestId: 'GP2026-BOUND1',
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: { toMillis: () => activatedAt },
+          }),
+        };
+      }
+      return { exists: () => false, data: () => ({}) };
+    });
+
+    mockRunTransaction.mockImplementation(async (_db, fn) => {
+      const tx = {
+        get: async (ref: { path: string }) => {
+          if (ref.path === 'gatePassRequests/GP2026-BOUND1') {
+            return {
+              exists: () => true,
+              data: () => ({
+                status: passStatus,
+                passActivatedAt: { toMillis: () => activatedAt },
+              }),
+            };
+          }
+          if (ref.path === 'studentRequestLocks/stu_boundary_1') {
+            return {
+              exists: () => lockExists,
+              data: () => ({
+                studentUid: 'stu_boundary_1',
+                activeRequestId: 'GP2026-BOUND1',
+                status: passStatus,
+                passActivatedAt: { toMillis: () => activatedAt },
+              }),
+            };
+          }
+          if (ref.path === 'studentProfiles/stu_boundary_1') {
+            return {
+              exists: () => true,
+              data: () => ({
+                fullName: 'Riya Verma',
+                loginId: 'riya1234@sistec.com',
+                branch: 'CSE',
+                batchName: '2025-29',
+                parentContact: '9876543210',
+                assignedTgUid: 'tg_1',
+                assignedTgName: 'Prof. Sharma',
+              }),
+            };
+          }
+          if (ref.path === 'tgDirectory/tg_1') {
+            return {
+              exists: () => true,
+              data: () => ({ active: true, fullName: 'Prof. Sharma' }),
+            };
+          }
+          return { exists: () => false, data: () => ({}) };
+        },
+        update: (ref: { path: string }, data: Record<string, unknown>) => {
+          if (ref.path === 'gatePassRequests/GP2026-BOUND1' && data.status === 'EXPIRED') {
+            passStatus = 'EXPIRED';
+          }
+          writes.push({ path: ref.path, data });
+        },
+        delete: (ref: { path: string }) => {
+          if (ref.path === 'studentRequestLocks/stu_boundary_1') {
+            lockExists = false;
+          }
+          deletes.push(ref.path);
+        },
+        set: (ref: { path: string }, data: Record<string, unknown>) => {
+          writes.push({ path: ref.path, data });
+        },
+      };
+      await fn(tx);
+    });
+
+    const createPromise = passService.createRequest({
+      studentUid: 'stu_boundary_1',
+      studentName: 'Riya Verma',
+      studentLoginId: 'riya1234@sistec.com',
+      branch: 'CSE',
+      academicBatch: '2025-29',
+      parentContact: '9876543210',
+      reason: 'Urgent family appointment',
+      tgUid: 'tg_1',
+      tgName: 'Prof. Sharma',
+    });
+
+    await vi.advanceTimersByTimeAsync(1500);
+    const result = await createPromise;
+
+    expect(result.success).toBe(true);
+    expect(result.request?.status).toBe('PENDING_TG');
+    expect(passStatus).toBe('EXPIRED');
+    expect(deletes).toContain('studentRequestLocks/stu_boundary_1');
+    expect(writes.some((w) => w.path === 'gatePassAuditEvents/audit_expire_GP2026-BOUND1')).toBe(true);
+    expect(writes.some((w) => w.data?.status === 'PENDING_TG')).toBe(true);
+  });
 });

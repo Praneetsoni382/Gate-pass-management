@@ -143,10 +143,11 @@ describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
     );
   });
 
-  it('covers all 17 blueprint Firestore collections inside firestore.rules and disables indexing on photo payloads', () => {
+  it('covers all 18 blueprint Firestore collections inside firestore.rules and disables indexing on photo payloads', () => {
     const collections = Object.keys(blueprint.firestore).map((p) => p.split('/')[1]);
-    expect(collections.length).toBe(17);
+    expect(collections.length).toBe(18);
     expect(collections).toContain('studentPhotoVersions');
+    expect(collections).toContain('gateScans');
     for (const col of collections) {
       expect(rulesText).toContain(`match /${col}/`);
     }
@@ -1242,4 +1243,144 @@ describe('14. HOD One-Go Delete All Teacher Guardians (TGs) Permanent Purge Cont
     expect(hodShellText).toContain('allRequests={allRequests}');
   });
 });
+
+describe('15. Guard Role, QR Nonce Integrity & Gate Scan Security Contracts', () => {
+  it('validates createGuardSchema rules (lowercase email, domain restrictions, password strength)', async () => {
+    const { createGuardSchema } = await import('./src/types');
+
+    expect(
+      createGuardSchema.safeParse({
+        fullName: 'Ramesh Kumar',
+        email: '  Guard.Ramesh@Gmail.com ',
+        password: 'StrongPassword@123',
+      })
+    ).toMatchObject({
+      success: true,
+      data: {
+        fullName: 'Ramesh Kumar',
+        email: 'guard.ramesh@gmail.com',
+      },
+    });
+
+    // Rejects @sistec.com, @tg.com, and fixed HOD email
+    expect(
+      createGuardSchema.safeParse({
+        fullName: 'Ramesh Kumar',
+        email: 'guard@sistec.com',
+        password: 'StrongPassword@123',
+      }).success
+    ).toBe(false);
+    expect(
+      createGuardSchema.safeParse({
+        fullName: 'Ramesh Kumar',
+        email: 'guard@tg.com',
+        password: 'StrongPassword@123',
+      }).success
+    ).toBe(false);
+    expect(
+      createGuardSchema.safeParse({
+        fullName: 'Ramesh Kumar',
+        email: 'praneetsoni20480@gmail.com',
+        password: 'StrongPassword@123',
+      }).success
+    ).toBe(false);
+
+    // Rejects short name and weak password
+    expect(
+      createGuardSchema.safeParse({
+        fullName: 'A',
+        email: 'guard@gmail.com',
+        password: 'StrongPassword@123',
+      }).success
+    ).toBe(false);
+    expect(
+      createGuardSchema.safeParse({
+        fullName: 'Ramesh Kumar',
+        email: 'guard@gmail.com',
+        password: 'weakpass',
+      }).success
+    ).toBe(false);
+  });
+
+  it('parses GP1.<requestId>.<32-hex qrNonce> payloads strictly and compares nonces in constant time', async () => {
+    const {
+      generateQrNonce,
+      buildGatePassQrPayload,
+      parseGatePassQrPayload,
+      constantTimeHexEqual,
+    } = await import('./src/services/passService');
+
+    const nonce = generateQrNonce();
+    expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+
+    const payload = buildGatePassQrPayload('GP2026-12345', nonce);
+    expect(payload).toBe(`GP1.GP2026-12345.${nonce}`);
+    expect(parseGatePassQrPayload(payload)).toEqual({
+      valid: true,
+      requestId: 'GP2026-12345',
+      qrNonce: nonce,
+    });
+    expect(parseGatePassQrPayload(`  ${payload}  `)).toEqual({
+      valid: true,
+      requestId: 'GP2026-12345',
+      qrNonce: nonce,
+    });
+
+    // Rejects invalid prefix, wrong nonce length, uppercase hex, path traversal, or extra dots
+    expect(parseGatePassQrPayload(`GP2.GP2026-12345.${nonce}`)).toMatchObject({ valid: false });
+    expect(parseGatePassQrPayload('GP1.GP2026-12345.deadbeef')).toMatchObject({ valid: false });
+    expect(parseGatePassQrPayload(`GP1.GP2026-12345.${nonce.toUpperCase()}`)).toMatchObject({ valid: false });
+    expect(parseGatePassQrPayload(`GP1../secret.${nonce}`)).toMatchObject({ valid: false });
+    expect(parseGatePassQrPayload(`GP1.GP2026-12345.${nonce}.extra`)).toMatchObject({ valid: false });
+    expect(parseGatePassQrPayload('https://example.com/random-qr')).toMatchObject({ valid: false });
+
+    expect(constantTimeHexEqual(nonce, nonce)).toBe(true);
+    const flipped = `${nonce.slice(0, 31)}${nonce.endsWith('0') ? '1' : '0'}`;
+    expect(constantTimeHexEqual(nonce, flipped)).toBe(false);
+    expect(constantTimeHexEqual(nonce, 'short')).toBe(false);
+  });
+
+  it('enforces Guard RBAC, scoped single-doc pass reads, once-written qrNonce, and immutable gateScans in rules & blueprint', () => {
+    const typesText = fs.readFileSync(path.join(rootDir, 'src/types/index.ts'), 'utf8');
+
+    expect(typesText).toContain("'GUARD'");
+    expect(typesText).toContain("'GUARD_CREATED'");
+    expect(typesText).toContain("'GUARD_STATUS_CHANGED'");
+    expect(typesText).toContain("'GUARD_PASSWORD_RESET'");
+
+    // Rules checks for Guard role & strict isolation
+    expect(rulesText).toContain('function isGuard()');
+    expect(rulesText).toContain('function isGuardPhotoForActivePass(');
+    expect(rulesText).toContain('function isValidGateScan(');
+    expect(rulesText).toContain("data.role in ['HOD', 'TG', 'STUDENT', 'GUARD']");
+    expect(rulesText).toContain("incoming().role == 'GUARD'");
+    expect(rulesText).toContain("incoming().role in ['TG', 'STUDENT', 'GUARD']");
+
+    // Guard may get individual gatePassRequests by ID, NOT list the whole collection
+    const gatePassBlock = rulesText.match(/match \/gatePassRequests\/\{requestId\}[\s\S]*?\n    \}/)?.[0] || '';
+    expect(gatePassBlock).toContain('allow get:');
+    expect(gatePassBlock).toContain('isGuard()');
+    const gatePassListBlock = gatePassBlock.match(/allow list:[\s\S]*?;/)?.[0] || '';
+    expect(gatePassListBlock).not.toContain('isGuard()');
+
+    // qrNonce is forbidden at student create & TG approve, required once as 32-hex on HOD approve
+    expect(gatePassBlock).toContain("!('qrNonce' in incoming())");
+    expect(gatePassBlock).toContain("!('qrNonce' in existing())");
+    expect(gatePassBlock).toContain("incoming().qrNonce.matches('^[a-f0-9]{32}$')");
+
+    // gateScans: HOD-only read/list, active Guard-only create, immutable update/delete
+    const gateScansBlock = rulesText.match(/match \/gateScans\/\{scanId\}[\s\S]*?\n    \}/)?.[0] || '';
+    expect(gateScansBlock).toContain('allow get, list: if isHOD();');
+    expect(gateScansBlock).toContain('allow create: if isGuard()');
+    expect(gateScansBlock).toContain('incoming().guardUid == request.auth.uid');
+    expect(gateScansBlock).toContain('incoming().scannedAt == request.time');
+    expect(gateScansBlock).toContain('allow update, delete: if false;');
+
+    // Blueprint parity
+    expect(blueprint.entities.UserAccount.properties.role.enum).toContain('GUARD');
+    expect(blueprint.entities.GateScan).toBeTruthy();
+    expect(blueprint.firestore['/gateScans/{scanId}']).toBeTruthy();
+  });
+});
+
 

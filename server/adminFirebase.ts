@@ -259,7 +259,8 @@ export type SharedRateLimitScope =
   | 'PUSH_TEST'
   | 'PUSH_DISPATCH'
   | 'HOD_EMAIL_CHANGE'
-  | 'HOD_FORGOT_PASSWORD';
+  | 'HOD_FORGOT_PASSWORD'
+  | 'GUARD_PASSWORD_RESET';
 
 export interface AuthoritativeHodRecord {
   uid: string;

@@ -49,6 +49,8 @@ describe.skipIf(!hasEmulator)(
     const STU2_UID = 'stu_uid_2';
     const DISABLED_STU_UID = 'stu_disabled_1';
     const DISABLED_TG_UID = 'tg_disabled_1';
+    const GUARD_UID = 'guard_uid_1';
+    const DISABLED_GUARD_UID = 'guard_disabled_1';
     const BATCH_ACTIVE_ID = 'batch_2025_29';
     const BATCH_ARCHIVED_ID = 'batch_2021_25';
 
@@ -252,6 +254,32 @@ describe.skipIf(!hasEmulator)(
           accountStatus: 'DISABLED',
           profileCompleted: true,
           mustChangePassword: false,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        await setDoc(doc(db, 'users', GUARD_UID), {
+          uid: GUARD_UID,
+          loginId: 'gate.guard@gmail.com',
+          role: 'GUARD',
+          displayName: 'Main Gate Guard',
+          accountStatus: 'ACTIVE',
+          profileCompleted: true,
+          mustChangePassword: false,
+          createdBy: HOD_UID,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        await setDoc(doc(db, 'users', DISABLED_GUARD_UID), {
+          uid: DISABLED_GUARD_UID,
+          loginId: 'old.guard@gmail.com',
+          role: 'GUARD',
+          displayName: 'Disabled Guard',
+          accountStatus: 'DISABLED',
+          profileCompleted: true,
+          mustChangePassword: false,
+          createdBy: HOD_UID,
           createdAt: now,
           updatedAt: now,
         });
@@ -787,6 +815,252 @@ describe.skipIf(!hasEmulator)(
       await assertFails(deleteDoc(doc(stu2Db, 'studentPhotoVersions', stu2PhotoId)));
       await assertFails(deleteDoc(doc(tg1Db, 'studentPhotoVersions', stu2PhotoId)));
       await assertSucceeds(deleteDoc(doc(hodDb, 'studentPhotoVersions', stu2PhotoId)));
+    });
+
+    it('27–33. Enforces Guard RBAC, QR nonce integrity, scoped active-pass photo reads, and immutable gateScans', async () => {
+      const stu1Db = testEnv.authenticatedContext(STU1_UID, passwordClaims('aarav1111@sistec.com')).firestore();
+      const tg1Db = testEnv.authenticatedContext(TG1_UID, passwordClaims('sharma1234@tg.com')).firestore();
+      const hodDb = testEnv.authenticatedContext(HOD_UID, passwordClaims(HOD_EMAIL, true)).firestore();
+      const guardDb = testEnv.authenticatedContext(GUARD_UID, passwordClaims('gate.guard@gmail.com')).firestore();
+      const disabledGuardDb = testEnv
+        .authenticatedContext(DISABLED_GUARD_UID, passwordClaims('old.guard@gmail.com'))
+        .firestore();
+
+      // Attack 27: Non-HOD cannot create a GUARD user document
+      await assertFails(
+        setDoc(doc(stu1Db, 'users', 'rogue_guard_1'), {
+          uid: 'rogue_guard_1',
+          loginId: 'rogue.guard@gmail.com',
+          role: 'GUARD',
+          displayName: 'Rogue Guard',
+          accountStatus: 'ACTIVE',
+          profileCompleted: true,
+          mustChangePassword: false,
+          createdBy: STU1_UID,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // HOD creates a GUARD user document
+      await assertSucceeds(
+        setDoc(doc(hodDb, 'users', 'guard_new_1'), {
+          uid: 'guard_new_1',
+          loginId: 'night.guard@gmail.com',
+          role: 'GUARD',
+          displayName: 'Night Shift Guard',
+          accountStatus: 'ACTIVE',
+          profileCompleted: true,
+          mustChangePassword: false,
+          createdBy: HOD_UID,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Guard cannot self-escalate or modify own user doc
+      await assertFails(
+        updateDoc(doc(guardDb, 'users', GUARD_UID), {
+          role: 'HOD',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Seed photo version + active pass with qrNonce
+      const stu1PhotoId = `pv_${STU1_UID}_1`;
+      const passId = 'GP2026-GUARD11';
+      const validNonce = '0123456789abcdef0123456789abcdef';
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        const now = Timestamp.now();
+        await setDoc(doc(db, 'studentPhotoVersions', stu1PhotoId), {
+          versionId: stu1PhotoId,
+          studentUid: STU1_UID,
+          photoData: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+          contentType: 'image/jpeg',
+          imageSizeBytes: 512,
+          width: 320,
+          height: 240,
+          createdAt: now,
+        });
+      });
+
+      // Attack 28: Student cannot set qrNonce on request creation
+      await assertFails(
+        runTransaction(stu1Db, async (tx) => {
+          tx.set(doc(stu1Db, 'gatePassRequests', passId), {
+            id: passId,
+            gatePassNo: passId,
+            studentUid: STU1_UID,
+            studentName: 'Aarav Patel',
+            studentLoginId: 'aarav1111@sistec.com',
+            branch: 'CSE',
+            academicBatch: '2025-29',
+            parentContact: '9876543211',
+            photoVersionId: stu1PhotoId,
+            photoUrl: '',
+            reason: 'Emergency dental appointment',
+            status: 'PENDING_TG',
+            tgUid: TG1_UID,
+            tgName: 'Prof. Sharma',
+            qrNonce: validNonce,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(stu1Db, 'studentRequestLocks', STU1_UID), {
+            studentUid: STU1_UID,
+            activeRequestId: passId,
+            status: 'PENDING_TG',
+            tgUid: TG1_UID,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // Update student profile to use photoVersionId for this pass
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        await updateDoc(doc(db, 'studentProfiles', STU1_UID), {
+          photoVersionId: stu1PhotoId,
+          photoUrl: '',
+        });
+      });
+
+      // Student creates valid PENDING_TG pass, TG approves to PENDING_HOD
+      await assertSucceeds(
+        runTransaction(stu1Db, async (tx) => {
+          tx.set(doc(stu1Db, 'gatePassRequests', passId), {
+            id: passId,
+            gatePassNo: passId,
+            studentUid: STU1_UID,
+            studentName: 'Aarav Patel',
+            studentLoginId: 'aarav1111@sistec.com',
+            branch: 'CSE',
+            academicBatch: '2025-29',
+            parentContact: '9876543211',
+            photoVersionId: stu1PhotoId,
+            photoUrl: '',
+            reason: 'Emergency dental appointment',
+            status: 'PENDING_TG',
+            tgUid: TG1_UID,
+            tgName: 'Prof. Sharma',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(stu1Db, 'studentRequestLocks', STU1_UID), {
+            studentUid: STU1_UID,
+            activeRequestId: passId,
+            status: 'PENDING_TG',
+            tgUid: TG1_UID,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      await assertSucceeds(
+        runTransaction(tg1Db, async (tx) => {
+          tx.update(doc(tg1Db, 'gatePassRequests', passId), {
+            status: 'PENDING_HOD',
+            tgDecision: 'APPROVED',
+            tgDecidedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(tg1Db, 'studentRequestLocks', STU1_UID), {
+            status: 'PENDING_HOD',
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // Attack 29: Guard cannot read student photo before pass is APPROVED_ACTIVE
+      await assertFails(getDoc(doc(guardDb, 'studentPhotoVersions', stu1PhotoId)));
+
+      // HOD approves pass and attaches 32-char hex qrNonce
+      await assertSucceeds(
+        runTransaction(hodDb, async (tx) => {
+          tx.update(doc(hodDb, 'gatePassRequests', passId), {
+            status: 'APPROVED_ACTIVE',
+            hodUid: HOD_UID,
+            hodName: 'Dr. HOD Admin',
+            hodDecision: 'APPROVED',
+            hodDecidedAt: serverTimestamp(),
+            passActivatedAt: serverTimestamp(),
+            qrNonce: validNonce,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(hodDb, 'studentRequestLocks', STU1_UID), {
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // Attack 30: Active Guard can `get` pass by ID and `get` active-pass photo, CANNOT `list` passes or read studentProfiles
+      await assertSucceeds(getDoc(doc(guardDb, 'gatePassRequests', passId)));
+      await assertSucceeds(getDoc(doc(guardDb, 'studentPhotoVersions', stu1PhotoId)));
+      await assertFails(getDocs(query(collection(guardDb, 'gatePassRequests'), limit(10))));
+      await assertFails(getDoc(doc(guardDb, 'studentProfiles', STU1_UID)));
+      await assertFails(
+        updateDoc(doc(guardDb, 'gatePassRequests', passId), {
+          status: 'EXPIRED',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Attack 31: Disabled Guard cannot read pass or create gateScans
+      await assertFails(getDoc(doc(disabledGuardDb, 'gatePassRequests', passId)));
+      await assertFails(
+        setDoc(doc(disabledGuardDb, 'gateScans', 'scan_disabled_1'), {
+          requestId: passId,
+          guardUid: DISABLED_GUARD_UID,
+          guardName: 'Disabled Guard',
+          result: 'REJECTED',
+          reason: 'Disabled guard attempt',
+          scannedAt: serverTimestamp(),
+        })
+      );
+
+      // Attack 32: Student/TG cannot create gateScans; Guard cannot spoof guardUid
+      await assertFails(
+        setDoc(doc(stu1Db, 'gateScans', 'scan_stu_1'), {
+          requestId: passId,
+          guardUid: STU1_UID,
+          guardName: 'Aarav Patel',
+          result: 'VERIFIED',
+          reason: 'Self scan',
+          scannedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(guardDb, 'gateScans', 'scan_spoof_1'), {
+          requestId: passId,
+          guardUid: 'someone_else',
+          guardName: 'Main Gate Guard',
+          result: 'VERIFIED',
+          reason: 'Active gate pass verified',
+          scannedAt: serverTimestamp(),
+        })
+      );
+
+      // Attack 33: Active Guard creates immutable gateScan; HOD reads it; update/delete rejected
+      await assertSucceeds(
+        setDoc(doc(guardDb, 'gateScans', 'scan_valid_1'), {
+          requestId: passId,
+          guardUid: GUARD_UID,
+          guardName: 'Main Gate Guard',
+          result: 'VERIFIED',
+          reason: 'Active gate pass verified',
+          scannedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(getDoc(doc(hodDb, 'gateScans', 'scan_valid_1')));
+      await assertFails(getDoc(doc(guardDb, 'gateScans', 'scan_valid_1')));
+      await assertFails(updateDoc(doc(hodDb, 'gateScans', 'scan_valid_1'), { result: 'REJECTED' }));
+      await assertFails(deleteDoc(doc(hodDb, 'gateScans', 'scan_valid_1')));
     });
   }
 );

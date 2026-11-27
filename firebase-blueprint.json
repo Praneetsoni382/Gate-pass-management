@@ -20,7 +20,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["HOD", "TG", "STUDENT"],
+          "enum": ["HOD", "TG", "STUDENT", "GUARD"],
           "description": "Authoritative user role"
         },
         "displayName": {
@@ -47,6 +47,11 @@
         },
         "inviteId": {
           "type": "string",
+          "maxLength": 128
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
           "maxLength": 128
         },
         "createdAt": {
@@ -676,6 +681,12 @@
         "passActivatedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "qrNonce": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[a-f0-9]{32}$"
         }
       },
       "required": [
@@ -718,7 +729,7 @@
         },
         "actorRole": {
           "type": "string",
-          "enum": ["HOD", "TG", "STUDENT"]
+          "enum": ["HOD", "TG", "STUDENT", "GUARD"]
         },
         "actorName": {
           "type": "string",
@@ -734,6 +745,9 @@
             "HOD_PASSWORD_RESET",
             "HOD_PROFILE_UPDATED",
             "HOD_EMAIL_CHANGED",
+            "GUARD_CREATED",
+            "GUARD_STATUS_CHANGED",
+            "GUARD_PASSWORD_RESET",
             "TG_DEACTIVATED",
             "TG_DELETED",
             "STUDENT_PURGED",
@@ -803,7 +817,8 @@
             "PUSH_TEST",
             "PUSH_DISPATCH",
             "HOD_EMAIL_CHANGE",
-            "HOD_FORGOT_PASSWORD"
+            "HOD_FORGOT_PASSWORD",
+            "GUARD_PASSWORD_RESET"
           ]
         },
         "count": {
@@ -935,6 +950,44 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "eventType", "requestId", "recipientUserId", "recipientRole", "notificationId", "createdAt"]
+    },
+    "GateScan": {
+      "title": "GateScan",
+      "description": "Append-only security gate QR scan verification log created by active guards and readable by HOD.",
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "guardUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "guardName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "result": {
+          "type": "string",
+          "enum": ["VERIFIED", "REJECTED"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "scannedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["requestId", "guardUid", "guardName", "result", "reason", "scannedAt"]
     }
   },
   "firestore": {
@@ -1005,6 +1058,10 @@
     "/notificationEventLocks/{lockId}": {
       "schema": { "$ref": "#/entities/NotificationEventLock" },
       "description": "Server-only notification event deduplication locks (client access completely denied)."
+    },
+    "/gateScans/{scanId}": {
+      "schema": { "$ref": "#/entities/GateScan" },
+      "description": "Append-only security gate QR scan verification logs (Guard create, HOD read)."
     }
   }
 }

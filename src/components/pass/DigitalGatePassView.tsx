@@ -6,9 +6,12 @@ import {
   Calendar, 
   Check, 
   AlertCircle,
-  Printer
+  Printer,
+  QrCode
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { GatePassRequest } from '../../types';
+import { buildGatePassQrPayload } from '../../services/passService';
 import { formatIST, formatTimeOnlyIST, formatCountdown, getRemainingSeconds } from '../../utils/date';
 import { subscribeServerClockSync } from '../../utils/serverTime';
 import { StudentPhoto } from '../common/StudentPhoto';
@@ -16,9 +19,14 @@ import { StudentPhoto } from '../common/StudentPhoto';
 interface DigitalGatePassViewProps {
   pass: GatePassRequest;
   onPrint?: () => void;
+  hidePrintButton?: boolean;
 }
 
-export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({ pass, onPrint }) => {
+export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({
+  pass,
+  onPrint,
+  hidePrintButton = false,
+}) => {
   const [remainingSec, setRemainingSec] = useState<number>(() => getRemainingSeconds(pass.expiresAt));
 
   useEffect(() => {
@@ -39,19 +47,21 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({ pass, 
 
   return (
     <div className="flex flex-col items-center">
-      {/* Print Control (Hidden when printing) */}
-      <div className="w-full max-w-xl flex justify-end mb-3 no-print">
-        <button
-          onClick={() => {
-            if (onPrint) onPrint();
-            else window.print();
-          }}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg shadow-sm transition-all"
-        >
-          <Printer className="w-3.5 h-3.5" />
-          <span>Print A4 Pass</span>
-        </button>
-      </div>
+      {/* Print Control (Hidden when printing or when viewing inside Guard scanner) */}
+      {!hidePrintButton && (
+        <div className="w-full max-w-xl flex justify-end mb-3 no-print">
+          <button
+            onClick={() => {
+              if (onPrint) onPrint();
+              else window.print();
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg shadow-sm transition-all"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print A4 Pass</span>
+          </button>
+        </div>
+      )}
 
       {/* Main A4-proportioned Card */}
       <div className="w-full max-w-xl bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden text-slate-800 print:shadow-none print:border-none print:max-w-none">
@@ -229,17 +239,47 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({ pass, 
               </div>
             </div>
 
-            {/* Digital Seal Graphic matching Reference */}
-            <div className="flex flex-col items-center">
-              <div className="w-24 h-24 rounded-full border-4 border-dashed border-emerald-600 flex flex-col items-center justify-center p-1 text-center bg-emerald-50/50 shadow-inner rotate-3">
-                <span className="text-[9px] font-black tracking-wider text-emerald-800 uppercase">SISTec</span>
-                <div className="w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center my-0.5 shadow-sm">
-                  <Check className="w-4 h-4 stroke-[3]" />
+            {/* Unique Gate Scan QR Code & Official Digital Seal */}
+            <div className="flex items-center gap-4 shrink-0">
+              {pass.qrNonce && (
+                <div className="flex flex-col items-center">
+                  {!isExpired && pass.status === 'APPROVED_ACTIVE' ? (
+                    <div className="bg-white border-2 border-slate-200 rounded-xl p-1.5 shadow-sm">
+                      <QRCodeSVG
+                        value={buildGatePassQrPayload(pass.id, pass.qrNonce)}
+                        size={104}
+                        level="H"
+                        includeMargin={true}
+                        bgColor="#ffffff"
+                        fgColor="#0f172a"
+                      />
+                    </div>
+                  ) : (
+                    <div className="w-[104px] h-[104px] rounded-xl border-2 border-rose-200 bg-rose-50/70 flex flex-col items-center justify-center p-2 text-center relative overflow-hidden">
+                      <QrCode className="w-10 h-10 text-rose-200" />
+                      <span className="mt-1 px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black tracking-wider uppercase shadow-sm">
+                        EXPIRED
+                      </span>
+                    </div>
+                  )}
+                  <span className="text-[10px] font-bold text-slate-500 mt-1">
+                    {!isExpired && pass.status === 'APPROVED_ACTIVE' ? 'Gate Scan QR' : 'PASS EXPIRED'}
+                  </span>
                 </div>
-                <span className="text-[8px] font-extrabold text-emerald-800 leading-none uppercase">HOD APPROVED</span>
-                <span className="text-[7px] text-emerald-700 font-bold tracking-tighter mt-0.5">DIGITALLY AUTHORIZED</span>
+              )}
+
+              {/* Digital Seal Graphic matching Reference */}
+              <div className="flex flex-col items-center">
+                <div className="w-24 h-24 rounded-full border-4 border-dashed border-emerald-600 flex flex-col items-center justify-center p-1 text-center bg-emerald-50/50 shadow-inner rotate-3">
+                  <span className="text-[9px] font-black tracking-wider text-emerald-800 uppercase">SISTec</span>
+                  <div className="w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center my-0.5 shadow-sm">
+                    <Check className="w-4 h-4 stroke-[3]" />
+                  </div>
+                  <span className="text-[8px] font-extrabold text-emerald-800 leading-none uppercase">HOD APPROVED</span>
+                  <span className="text-[7px] text-emerald-700 font-bold tracking-tighter mt-0.5">DIGITALLY AUTHORIZED</span>
+                </div>
+                <span className="text-[10px] text-slate-400 mt-1 font-serif italic">Dean / HOD SISTec, Bhopal</span>
               </div>
-              <span className="text-[10px] text-slate-400 mt-1 font-serif italic">Dean / HOD SISTec, Bhopal</span>
             </div>
           </div>
         </div>

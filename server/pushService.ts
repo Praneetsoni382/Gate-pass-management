@@ -1014,11 +1014,13 @@ export function createPushRouter(): Router {
     const { db, messaging } = caller.adminRes;
 
     try {
+      const dispatchLimit =
+        caller.role === 'HOD' ? 500 : caller.role === 'TG' ? 250 : 40;
       const dispatchAllowed = await enforceSharedRateLimit(
         db,
         makeSafePushDocId('push_disp', caller.uid),
         'PUSH_DISPATCH',
-        40
+        dispatchLimit
       );
       if (!dispatchAllowed) {
         res.status(429).json({

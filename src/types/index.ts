@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export type UserRole = 'HOD' | 'TG' | 'STUDENT';
+export type UserRole = 'HOD' | 'TG' | 'STUDENT' | 'GUARD';
 
 export type AccountStatus = 'INVITED' | 'ACTIVE' | 'DISABLED';
 
@@ -23,6 +23,7 @@ export interface UserAccount {
   recoveryEmail?: string;
   recoveryEmailVerified?: boolean;
   inviteId?: string;
+  createdBy?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -142,6 +143,7 @@ export interface GatePassRequest {
 
   expiresAt?: number;
   passActivatedAt?: number;
+  qrNonce?: string;
 }
 
 export interface AuditEvent {
@@ -178,11 +180,26 @@ export interface AuditEvent {
     | 'BATCH_CREATED'
     | 'BATCH_ARCHIVED'
     | 'BATCH_PURGED'
-    | 'CREDENTIALS_EXPORTED';
+    | 'CREDENTIALS_EXPORTED'
+    | 'GUARD_CREATED'
+    | 'GUARD_STATUS_CHANGED'
+    | 'GUARD_PASSWORD_RESET';
   fromStatus?: GatePassStatus | string;
   toStatus?: GatePassStatus | string;
   timestamp: number;
   metadata?: Record<string, unknown>;
+}
+
+export type GateScanResult = 'VERIFIED' | 'REJECTED';
+
+export interface GateScanRecord {
+  id: string;
+  requestId: string;
+  guardUid: string;
+  guardName: string;
+  result: GateScanResult;
+  reason: string;
+  scannedAt: number;
 }
 
 // Zod Validation Schemas
@@ -236,6 +253,35 @@ export const changePasswordSchema = z
     message: 'Passwords do not match',
     path: ['confirmPassword'],
   });
+
+export const createGuardSchema = z.object({
+  fullName: z
+    .string()
+    .trim()
+    .min(2, 'Guard full name must be at least 2 characters')
+    .max(100, 'Guard full name must be at most 100 characters'),
+  email: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .email('Enter a valid email address')
+    .max(128, 'Email cannot exceed 128 characters')
+    .refine(
+      (email) => !/@(sistec|tg)\.com$/i.test(email),
+      'Guard email cannot end in @sistec.com or @tg.com'
+    )
+    .refine(
+      (email) => email !== 'praneetsoni20480@gmail.com',
+      'Guard email cannot match the HOD administrator email'
+    ),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .max(128, 'Password cannot exceed 128 characters')
+    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
+    .regex(/[0-9]/, 'Password must contain at least one digit')
+    .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character'),
+});
 
 export type PushEventType = 'GATE_PASS_CREATED' | 'TG_APPROVED' | 'HOD_APPROVED';
 
