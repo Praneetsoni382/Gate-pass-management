@@ -19,8 +19,6 @@ users/{uid} ◄─── invites/{inviteId} (HOD-provisioned roster metadata)
   ├── role == 'GUARD'   ──► gateScans/{scanId} (Append-only QR verification logs)
   ├── recoveryRateLimits/{limitId}     (Backend-only rate-limit counters)
   └── gatePassRequests/{gatePassNo} ◄──► studentRequestLocks/{studentUid} (1:1 active lock)
-           │
-           ├──► gatePassAuditEvents/{eventId} (append-only trail)
            └──► gateScans/{scanId} (immutable Guard scan verifications)
 ```
 
@@ -59,11 +57,7 @@ Concurrency lock enforcing at most one unresolved gate pass request or active pa
 ### 9. `gatePassRequests/{requestId}`
 Approve-only workflow (`PENDING_TG` → `PENDING_HOD` → `APPROVED_ACTIVE` → `EXPIRED`). HOD final approval atomically writes a once-set, immutable 32-char hex `qrNonce` (`^[a-f0-9]{32}$`) used in QR payload `GP1.<requestId>.<qrNonce>`.
 
-### 10. `gatePassAuditEvents/{eventId}`
-Append-only audit trail (`update`/`delete` denied). Includes recovery and Guard lifecycle audit actions:
-`RECOVERY_EMAIL_VERIFIED`, `PASSWORD_RESET_REQUESTED`, `PASSWORD_RESET_EMAIL_SENT`, `PASSWORD_RESET_COMPLETED`, `INVALID_RECOVERY_ATTEMPT`, `GUARD_CREATED`, `GUARD_STATUS_CHANGED`, `GUARD_PASSWORD_RESET`.
-
-### 11. `recoveryRateLimits/{limitId}` *(Backend-Only)*
+### 10. `recoveryRateLimits/{limitId}` *(Backend-Only)*
 Sliding/fixed window counters for `FORGOT_PASSWORD`, `GUARD_PASSWORD_RESET`, and other admin/recovery operations. Client read/write completely denied (`allow read, write: if false;`).
 
 ### 12. `recoveryChallenges/{challengeId}` *(Backend-Only)*

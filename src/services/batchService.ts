@@ -1,14 +1,13 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   query,
   where,
   limit,
   writeBatch,
   serverTimestamp,
-  onSnapshot,
-  Unsubscribe,
 } from 'firebase/firestore';
 import {
   db,
@@ -18,59 +17,75 @@ import {
   timestampToMillis,
 } from '../firebase';
 import { AcademicBatch } from '../types';
-import { buildAuditEventDoc } from './auditService';
 import { makeSafeDocId } from '../utils/idGenerator';
 
 const BATCHES_COLLECTION = 'batches';
-const AUDIT_COLLECTION = 'gatePassAuditEvents';
+
+let cachedBatches: AcademicBatch[] | null = null;
+
+function mapBatchDoc(data: Record<string, unknown>, id: string): AcademicBatch {
+  return {
+    id: (data.id as string) || id,
+    name: String(data.name || ''),
+    academicYear: String(data.academicYear || ''),
+    departmentId: String(data.departmentId || ''),
+    status: (data.status as AcademicBatch['status']) || 'ACTIVE',
+    createdAt: timestampToMillis(data.createdAt),
+    updatedAt: timestampToMillis(data.updatedAt),
+    createdBy: String(data.createdBy || ''),
+  };
+}
 
 export const batchService = {
-  subscribeBatches(callback: (batches: AcademicBatch[]) => void): Unsubscribe {
-    const q = query(
-      collection(db, BATCHES_COLLECTION),
-      where('status', 'in', ['ACTIVE', 'ARCHIVED'])
-    );
+  clearBatchCache(): void {
+    cachedBatches = null;
+  },
 
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list: AcademicBatch[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: data.id || d.id,
-            name: data.name,
-            academicYear: data.academicYear,
-            departmentId: data.departmentId,
-            status: data.status,
-            createdAt: timestampToMillis(data.createdAt),
-            updatedAt: timestampToMillis(data.updatedAt),
-            createdBy: data.createdBy,
-          };
-        });
-        list.sort((a, b) => b.createdAt - a.createdAt);
-        callback(list);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, BATCHES_COLLECTION);
-      }
-    );
+  async fetchBatches(forceRefresh = false): Promise<AcademicBatch[]> {
+    if (!forceRefresh && cachedBatches !== null) {
+      return cachedBatches;
+    }
+
+    try {
+      const q = query(
+        collection(db, BATCHES_COLLECTION),
+        where('status', 'in', ['ACTIVE', 'ARCHIVED'])
+      );
+      const snapshot = await getDocs(q);
+      const list = snapshot.docs.map((d) => mapBatchDoc(d.data(), d.id));
+      list.sort((a, b) => b.createdAt - a.createdAt);
+      cachedBatches = list;
+      return list;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, BATCHES_COLLECTION);
+    }
+  },
+
+  async getBatchById(batchId: string): Promise<AcademicBatch | null> {
+    const cleanId = batchId.trim();
+    if (!cleanId) return null;
+    try {
+      const snap = await getDoc(doc(db, BATCHES_COLLECTION, cleanId));
+      if (!snap.exists()) return null;
+      return mapBatchDoc(snap.data(), snap.id);
+    } catch (error) {
+      logFirestoreError(error, OperationType.GET, `${BATCHES_COLLECTION}/${cleanId}`);
+      return null;
+    }
   },
 
   async seedDefaultBatchesIfEmpty(hodUid: string): Promise<void> {
     try {
       const snap = await getDocs(
-        query(collection(db, BATCHES_COLLECTION), where('status', 'in', ['ACTIVE', 'ARCHIVED']))
+        query(collection(db, BATCHES_COLLECTION), where('status', 'in', ['ACTIVE', 'ARCHIVED']), limit(1))
       );
       if (!snap.empty) return;
 
-      const priorBatchEvents = await getDocs(
-        query(
-          collection(db, AUDIT_COLLECTION),
-          where('action', 'in', ['BATCH_CREATED', 'BATCH_PURGED']),
-          limit(1)
-        )
-      );
-      if (!priorBatchEvents.empty) return;
+      const [existingStudents, existingInvites] = await Promise.all([
+        getDocs(query(collection(db, 'users'), where('role', '==', 'STUDENT'), limit(1))),
+        getDocs(query(collection(db, 'invites'), limit(1))),
+      ]);
+      if (!existingStudents.empty || !existingInvites.empty) return;
 
       const batch = writeBatch(db);
       const defaults = [
@@ -99,6 +114,7 @@ export const batchService = {
       });
 
       await batch.commit();
+      cachedBatches = null;
     } catch (error) {
       logFirestoreError(error, OperationType.WRITE, BATCHES_COLLECTION);
     }
@@ -109,7 +125,7 @@ export const batchService = {
     academicYear: string,
     departmentId: string,
     hodUid: string,
-    hodName: string
+    _hodName: string
   ): Promise<AcademicBatch> {
     const id = makeSafeDocId('batch', `${name}_${Date.now()}`);
     const batch = writeBatch(db);
@@ -127,26 +143,19 @@ export const batchService = {
 
     batch.set(doc(db, BATCHES_COLLECTION, id), payload);
 
-    const audit = buildAuditEventDoc({
-      actorUid: hodUid,
-      actorRole: 'HOD',
-      actorName: (hodName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)',
-      action: 'BATCH_CREATED',
-      metadata: { batchId: id, batchName: payload.name, academicYear: payload.academicYear },
-    });
-    batch.set(doc(db, AUDIT_COLLECTION, audit.id), audit.payload);
-
     try {
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `${BATCHES_COLLECTION}/${id}`);
     }
 
-    return {
+    const created: AcademicBatch = {
       ...payload,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+    cachedBatches = cachedBatches ? [created, ...cachedBatches] : null;
+    return created;
   },
 
   async findOrCreateBatchByNumber(

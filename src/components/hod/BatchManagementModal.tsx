@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Layers,
@@ -8,16 +8,9 @@ import {
   Trash2,
   AlertTriangle,
 } from 'lucide-react';
-import {
-  AcademicBatch,
-  AccountInvite,
-  GatePassRequest,
-  StudentProfile,
-  UserAccount,
-} from '../../types';
+import { AcademicBatch } from '../../types';
 import { batchService } from '../../services/batchService';
 import { authService } from '../../services/authService';
-import { buildStudentVaultRecords, normalizeBatchMatch } from '../../utils/vaultHelpers';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface BatchManagementModalProps {
@@ -27,10 +20,6 @@ interface BatchManagementModalProps {
   onBatchUpdated?: () => void;
   hodUid: string;
   hodName: string;
-  allUsers?: UserAccount[];
-  invites?: AccountInvite[];
-  studentProfiles?: StudentProfile[];
-  allRequests?: GatePassRequest[];
 }
 
 export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
@@ -40,10 +29,6 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
   onBatchUpdated,
   hodUid,
   hodName,
-  allUsers = [],
-  invites = [],
-  studentProfiles = [],
-  allRequests = [],
 }) => {
   const [showCreateForm, setShowCreateForm] = useState(true);
   const [batchName, setBatchName] = useState('');
@@ -53,48 +38,53 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [createdNotice, setCreatedNotice] = useState<string | null>(null);
 
-  // Batch purge state
+  const [batchCounts, setBatchCounts] = useState<Map<string, number>>(new Map());
   const [purgeTargetBatch, setPurgeTargetBatch] = useState<AcademicBatch | null>(null);
+  const [purgeImpact, setPurgeImpact] = useState<{
+    studentsCount: number;
+    requestsCount: number;
+  }>({ studentsCount: 0, requestsCount: 0 });
   const [purgeConfirmInput, setPurgeConfirmInput] = useState('');
   const [purgingBatch, setPurgingBatch] = useState(false);
 
   useEffect(() => {
-    if (isOpen) {
-      setShowCreateForm(true);
-      setError(null);
-      setCreatedNotice(null);
-      setPurgeTargetBatch(null);
-      setPurgeConfirmInput('');
-    }
-  }, [isOpen]);
+    if (!isOpen) return;
+    setShowCreateForm(true);
+    setError(null);
+    setCreatedNotice(null);
+    setPurgeTargetBatch(null);
+    setPurgeConfirmInput('');
 
-  const studentRecords = useMemo(
-    () => buildStudentVaultRecords(allUsers, invites, studentProfiles, batches),
-    [allUsers, invites, studentProfiles, batches]
-  );
+    let cancelled = false;
+    void authService
+      .fetchBatchStudentCountsForHOD(batches, false)
+      .then((counts) => {
+        if (!cancelled) setBatchCounts(counts);
+      })
+      .catch(() => {});
 
-  const batchMetrics = useMemo(() => {
-    const map = new Map<string, { studentsCount: number; requestsCount: number }>();
-    for (const batch of batches) {
-      const targetNorm = normalizeBatchMatch(batch.name);
-      const matchingStudents = studentRecords.filter(
-        (s) =>
-          s.batchId === batch.id ||
-          (targetNorm !== '' && normalizeBatchMatch(s.batchName) === targetNorm)
-      );
-      const stuUidSet = new Set(matchingStudents.map((s) => s.uid));
-      const matchingRequests = allRequests.filter(
-        (r) =>
-          stuUidSet.has(r.studentUid) ||
-          (targetNorm !== '' && normalizeBatchMatch(r.academicBatch || '') === targetNorm)
-      );
-      map.set(batch.id, {
-        studentsCount: matchingStudents.length,
-        requestsCount: matchingRequests.length,
-      });
-    }
-    return map;
-  }, [batches, studentRecords, allRequests]);
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, batches]);
+
+  useEffect(() => {
+    if (!purgeTargetBatch) return;
+    let cancelled = false;
+    setPurgeImpact({
+      studentsCount: batchCounts.get(purgeTargetBatch.id) ?? 0,
+      requestsCount: 0,
+    });
+    void authService
+      .fetchBatchPurgeImpactForHOD(purgeTargetBatch)
+      .then((impact) => {
+        if (!cancelled) setPurgeImpact(impact);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [purgeTargetBatch, batchCounts]);
 
   if (!isOpen) return null;
 
@@ -162,7 +152,7 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
     }
   };
 
-  const purgeMetrics = purgeTargetBatch ? batchMetrics.get(purgeTargetBatch.id) : undefined;
+  const purgeMetrics = purgeTargetBatch ? purgeImpact : undefined;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
@@ -357,10 +347,7 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
               </div>
             ) : (
               batches.map((batch) => {
-                const metrics = batchMetrics.get(batch.id) || {
-                  studentsCount: 0,
-                  requestsCount: 0,
-                };
+                const studentsCount = batchCounts.get(batch.id) ?? 0;
                 return (
                   <div
                     key={batch.id}
@@ -381,7 +368,7 @@ export const BatchManagementModal: React.FC<BatchManagementModalProps> = ({
                         {batch.departmentId} • {batch.academicYear}
                       </p>
                       <p className="text-[11px] font-semibold text-slate-600 mt-1 tabular-nums">
-                        {metrics.studentsCount} student(s) • {metrics.requestsCount} gate pass(es)
+                        {studentsCount} student(s)
                       </p>
                     </div>
                     <button

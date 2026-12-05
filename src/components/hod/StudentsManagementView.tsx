@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import {
   Search,
   Eye,
@@ -8,6 +9,7 @@ import {
   GraduationCap,
   CheckCircle2,
   UserPlus,
+  RefreshCw,
 } from 'lucide-react';
 import {
   AcademicBatch,
@@ -29,28 +31,34 @@ import { StudentPhoto } from '../common/StudentPhoto';
 
 interface StudentsManagementViewProps {
   batches: AcademicBatch[];
-  allUsers: UserAccount[];
-  invites: AccountInvite[];
-  studentProfiles: StudentProfile[];
   allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
+  onDataMutated?: () => void | Promise<void>;
 }
 
 export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   batches,
-  allUsers,
-  invites,
-  studentProfiles,
   allRequests = [],
   hodUid,
   hodName,
+  onDataMutated,
 }) => {
   const [selectedBatchId, setSelectedBatchId] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [pageSize, setPageSize] = useState(50);
   const [activeVaultStudent, setActiveVaultStudent] = useState<StudentVaultRecord | null>(null);
   const [isImportOpen, setIsImportOpen] = useState(false);
+
+  const [loadedUsers, setLoadedUsers] = useState<UserAccount[]>([]);
+  const [loadedInvites, setLoadedInvites] = useState<AccountInvite[]>([]);
+  const [loadedProfiles, setLoadedProfiles] = useState<StudentProfile[]>([]);
+  const [hasMoreStudents, setHasMoreStudents] = useState(false);
+  const [loadingStudents, setLoadingStudents] = useState(true);
+  const [loadingMoreStudents, setLoadingMoreStudents] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+
+  const [batchCounts, setBatchCounts] = useState<Map<string, number>>(new Map());
 
   // Permanent single-student purge state
   const [purgeConfirmTarget, setPurgeConfirmTarget] = useState<StudentVaultRecord | null>(null);
@@ -60,6 +68,10 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
 
   // Permanent whole-batch purge state
   const [batchPurgeTarget, setBatchPurgeTarget] = useState<AcademicBatch | null>(null);
+  const [batchPurgeImpact, setBatchPurgeImpact] = useState<{
+    studentsCount: number;
+    requestsCount: number;
+  }>({ studentsCount: 0, requestsCount: 0 });
   const [batchPurgeConfirmText, setBatchPurgeConfirmText] = useState('');
   const [batchPurgeSubmitting, setBatchPurgeSubmitting] = useState(false);
   const [batchPurgeError, setBatchPurgeError] = useState<string | null>(null);
@@ -76,24 +88,88 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       ? undefined
       : batches.find((b) => b.id === effectiveBatchId);
 
-  const allStudentRecords = useMemo(
-    () => buildStudentVaultRecords(allUsers, invites, studentProfiles, batches),
-    [allUsers, invites, studentProfiles, batches]
+  const loadBatchCounts = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const counts = await authService.fetchBatchStudentCountsForHOD(batches, forceRefresh);
+        setBatchCounts(counts);
+      } catch (err: unknown) {
+        setLoadError((prev) => prev || formatUserErrorMessage(err, 'Unable to load batch counts.'));
+      }
+    },
+    [batches]
   );
 
-  const batchCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    batches.forEach((b) => {
-      const targetNorm = normalizeBatchMatch(b.name);
-      const count = allStudentRecords.filter(
-        (s) =>
-          s.batchId === b.id ||
-          (targetNorm !== '' && normalizeBatchMatch(s.batchName) === targetNorm)
-      ).length;
-      counts.set(b.id, count);
+  const loadStudents = useCallback(
+    async (forceRefresh = false) => {
+      setLoadingStudents(true);
+      setLoadError(null);
+      try {
+        const res = await authService.fetchStudentsPageForHOD({
+          batchId: effectiveBatchId,
+          pageSize: 50,
+          forceRefresh,
+        });
+        setLoadedUsers(res.users);
+        setLoadedInvites(res.invites);
+        setLoadedProfiles(res.profiles);
+        cursorRef.current = res.cursor;
+        setHasMoreStudents(res.hasMore);
+      } catch (err: unknown) {
+        setLoadError(formatUserErrorMessage(err, 'Unable to load student records right now.'));
+      } finally {
+        setLoadingStudents(false);
+      }
+    },
+    [effectiveBatchId]
+  );
+
+  useEffect(() => {
+    void loadStudents(false);
+  }, [loadStudents]);
+
+  useEffect(() => {
+    void loadBatchCounts(false);
+  }, [loadBatchCounts]);
+
+  const handleLoadMoreStudents = async () => {
+    if (loadingMoreStudents || !hasMoreStudents || !cursorRef.current) return;
+    setLoadingMoreStudents(true);
+    setLoadError(null);
+    try {
+      const res = await authService.fetchStudentsPageForHOD({
+        batchId: effectiveBatchId,
+        cursor: cursorRef.current,
+        pageSize: 50,
+      });
+      setLoadedUsers(res.users);
+      setLoadedInvites(res.invites);
+      setLoadedProfiles(res.profiles);
+      cursorRef.current = res.cursor;
+      setHasMoreStudents(res.hasMore);
+    } catch (err: unknown) {
+      setLoadError(formatUserErrorMessage(err, 'Unable to load more students right now.'));
+    } finally {
+      setLoadingMoreStudents(false);
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
+  };
+
+  const allStudentRecords = useMemo(
+    () => buildStudentVaultRecords(loadedUsers, loadedInvites, loadedProfiles, batches),
+    [loadedUsers, loadedInvites, loadedProfiles, batches]
+  );
+
+  const totalBatchesStudentCount = useMemo(() => {
+    let sum = 0;
+    batchCounts.forEach((v) => {
+      sum += v;
     });
-    return counts;
-  }, [batches, allStudentRecords]);
+    return sum || allStudentRecords.length;
+  }, [batchCounts, allStudentRecords.length]);
 
   const selectedBatchStudents = useMemo(() => {
     if (!selectedBatch) return allStudentRecords;
@@ -105,22 +181,25 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     );
   }, [allStudentRecords, selectedBatch]);
 
-  const batchPurgeImpact = useMemo(() => {
-    if (!batchPurgeTarget) return { studentsCount: 0, requestsCount: 0 };
+  useEffect(() => {
+    if (!batchPurgeTarget) return;
+    let cancelled = false;
     const targetNorm = normalizeBatchMatch(batchPurgeTarget.name);
-    const students = allStudentRecords.filter(
-      (s) =>
-        s.batchId === batchPurgeTarget.id ||
-        (targetNorm !== '' && normalizeBatchMatch(s.batchName) === targetNorm)
-    );
-    const stuUidSet = new Set(students.map((s) => s.uid));
-    const requests = allRequests.filter(
-      (r) =>
-        stuUidSet.has(r.studentUid) ||
-        (targetNorm !== '' && normalizeBatchMatch(r.academicBatch || '') === targetNorm)
-    );
-    return { studentsCount: students.length, requestsCount: requests.length };
-  }, [batchPurgeTarget, allStudentRecords, allRequests]);
+    const fallbackStudents = batchCounts.get(batchPurgeTarget.id) ?? selectedBatchStudents.length;
+    const fallbackReqs = allRequests.filter(
+      (r) => targetNorm !== '' && normalizeBatchMatch(r.academicBatch || '') === targetNorm
+    ).length;
+    setBatchPurgeImpact({ studentsCount: fallbackStudents, requestsCount: fallbackReqs });
+    void authService
+      .fetchBatchPurgeImpactForHOD(batchPurgeTarget)
+      .then((impact) => {
+        if (!cancelled) setBatchPurgeImpact(impact);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [batchPurgeTarget, batchCounts, selectedBatchStudents.length, allRequests]);
 
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -140,11 +219,6 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       );
     });
   }, [allStudentRecords, selectedBatch, searchQuery]);
-
-  const visibleStudents = useMemo(
-    () => filteredStudents.slice(0, pageSize),
-    [filteredStudents, pageSize]
-  );
 
   const openVault = (student: StudentVaultRecord) => {
     setActiveVaultStudent(student);
@@ -170,6 +244,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       if (activeVaultStudent?.uid === purgeConfirmTarget.uid) {
         setActiveVaultStudent(null);
       }
+      await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
     } catch (err: unknown) {
       setPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently purge student account.')
@@ -204,6 +279,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       setActiveVaultStudent(null);
       setPurgeConfirmTarget(null);
       setSelectedBatchId('ALL');
+      await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
     } catch (err: unknown) {
       setBatchPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently purge academic batch.')
@@ -229,12 +305,11 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
             value={effectiveBatchId}
             onChange={(e) => {
               setSelectedBatchId(e.target.value);
-              setPageSize(50);
             }}
             className="w-full text-sm px-3.5 py-2.5 border border-slate-300 rounded-xl bg-white font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
           >
             <option value="ALL">
-              All Academic Batches ({allStudentRecords.length})
+              All Academic Batches ({totalBatchesStudentCount})
             </option>
             {batches.map((b) => (
               <option key={b.id} value={b.id}>
@@ -252,15 +327,23 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
               value={searchQuery}
               onChange={(e) => {
                 setSearchQuery(e.target.value);
-                setPageSize(50);
               }}
               placeholder="Search student name, branch, or login ID…"
               className="w-full text-sm font-medium pl-10 pr-3.5 py-2.5 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
           <div className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
-            Showing {visibleStudents.length} of {filteredStudents.length} student(s)
+            Showing {filteredStudents.length} loaded student(s)
           </div>
+          <button
+            type="button"
+            disabled={loadingStudents}
+            onClick={() => void handleManualRefresh()}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-sm font-extrabold transition-colors whitespace-nowrap disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${loadingStudents ? 'animate-spin' : ''}`} />
+            <span>{loadingStudents ? 'Loading…' : 'Refresh'}</span>
+          </button>
           <button
             type="button"
             onClick={() => setIsImportOpen(true)}
@@ -321,9 +404,31 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         </div>
       )}
 
+      {loadError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 px-5 py-4 rounded-2xl text-sm font-semibold flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLoadError(null)}
+            className="text-rose-700 hover:text-rose-900 p-1"
+            aria-label="Dismiss load error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Students Table */}
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        {filteredStudents.length === 0 ? (
+        {loadingStudents && filteredStudents.length === 0 ? (
+          <div className="p-12 text-center space-y-2 text-sm font-semibold text-slate-600">
+            <RefreshCw className="w-8 h-8 text-blue-500 mx-auto animate-spin" />
+            <p>Loading students…</p>
+          </div>
+        ) : filteredStudents.length === 0 ? (
           <div className="p-12 text-center space-y-2 text-sm font-medium text-slate-600">
             <GraduationCap className="w-10 h-10 text-slate-300 mx-auto" />
             <p className="font-extrabold text-[#0b235a] text-base">
@@ -360,7 +465,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
-                {visibleStudents.map((student) => (
+                {filteredStudents.map((student) => (
                   <tr key={student.uid} className="hover:bg-[#f8faff] transition-colors">
                     <td className="px-4 py-3.5 font-extrabold text-[#0b235a]">
                       {student.fullName}
@@ -425,17 +530,18 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
               </tbody>
             </table>
 
-            {filteredStudents.length > visibleStudents.length && (
+            {hasMoreStudents && (
               <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
                 <span className="tabular-nums">
-                  Showing {visibleStudents.length} of {filteredStudents.length} students
+                  Loaded {loadedUsers.length} student record(s)
                 </span>
                 <button
                   type="button"
-                  onClick={() => setPageSize((prev) => prev + 50)}
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold"
+                  disabled={loadingMoreStudents}
+                  onClick={() => void handleLoadMoreStudents()}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold disabled:opacity-50"
                 >
-                  Load 50 More
+                  {loadingMoreStudents ? 'Loading More…' : 'Load More'}
                 </button>
               </div>
             )}
@@ -843,11 +949,14 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}
         batches={batches}
-        existingUsers={allUsers}
+        existingUsers={loadedUsers}
         hodUid={hodUid}
         hodName={hodName}
         lockedRole="STUDENT"
         initialBatchId={effectiveBatchId === 'ALL' ? (batches[0]?.id || '') : effectiveBatchId}
+        onImportComplete={() => {
+          void Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
+        }}
       />
     </div>
   );

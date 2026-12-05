@@ -90,41 +90,101 @@ describe('API Security Regression Suite (Express App Boundaries)', () => {
     }
   });
 
-  it('rejects tampered/forged HMAC tokens and unknown fields on /api/recovery/verify-profile-token', async () => {
-    const forgedPayload = Buffer.from(
-      JSON.stringify({
-        uid: 'stu_victim',
-        email: 'victim@gmail.com',
-        exp: Date.now() + 60_000,
-        nonce: crypto.randomBytes(8).toString('hex'),
-      }),
-      'utf8'
-    ).toString('base64url');
-    const forgedSig = crypto
-      .createHmac('sha256', 'sistec-gatepass-profile-verify-fallback')
-      .update(forgedPayload)
-      .digest('base64url');
+  it('returns 503 when PROFILE_VERIFY_SECRET is unset and rejects tampered/forged HMAC tokens when configured', async () => {
+    const prevSecret = process.env.PROFILE_VERIFY_SECRET;
+    try {
+      const forgedPayload = Buffer.from(
+        JSON.stringify({
+          uid: 'stu_victim',
+          email: 'victim@gmail.com',
+          exp: Date.now() + 60_000,
+          nonce: crypto.randomBytes(8).toString('hex'),
+        }),
+        'utf8'
+      ).toString('base64url');
+      const forgedSig = crypto
+        .createHmac('sha256', 'wrong-forged-secret')
+        .update(forgedPayload)
+        .digest('base64url');
 
-    const resp = await fetch(`${baseUrl}/api/recovery/verify-profile-token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token: `${forgedPayload}.${forgedSig}`,
-        uid: 'stu_victim',
-        recoveryEmail: 'victim@gmail.com',
-      }),
-    });
-    expect(resp.status).toBe(400);
+      delete process.env.PROFILE_VERIFY_SECRET;
+      const missingSecretResp = await fetch(`${baseUrl}/api/recovery/verify-profile-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: `${forgedPayload}.${forgedSig}`,
+          uid: 'stu_victim',
+          recoveryEmail: 'victim@gmail.com',
+        }),
+      });
+      expect(missingSecretResp.status).toBe(503);
+      const missingSecretJson = (await missingSecretResp.json()) as { code?: string };
+      expect(missingSecretJson.code).toBe('MISSING_PROFILE_VERIFY_SECRET');
 
-    const extraFieldResp = await fetch(`${baseUrl}/api/recovery/verify-profile-token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token: `${forgedPayload}.${forgedSig}`,
-        adminOverride: true,
-      }),
-    });
-    expect(extraFieldResp.status).toBe(400);
+      process.env.PROFILE_VERIFY_SECRET = 'unit-test-hmac-secret-0123456789abcdef';
+
+      const resp = await fetch(`${baseUrl}/api/recovery/verify-profile-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: `${forgedPayload}.${forgedSig}`,
+          uid: 'stu_victim',
+          recoveryEmail: 'victim@gmail.com',
+        }),
+      });
+      expect(resp.status).toBe(400);
+
+      const extraFieldResp = await fetch(`${baseUrl}/api/recovery/verify-profile-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: `${forgedPayload}.${forgedSig}`,
+          adminOverride: true,
+        }),
+      });
+      expect(extraFieldResp.status).toBe(400);
+    } finally {
+      if (prevSecret === undefined) delete process.env.PROFILE_VERIFY_SECRET;
+      else process.env.PROFILE_VERIFY_SECRET = prevSecret;
+    }
+  });
+
+  it('requires APP_BASE_URL for email verification link endpoints without host/origin fallback', async () => {
+    const prevBrevo = process.env.BREVO_API_KEY;
+    const prevSender = process.env.EMAIL_FROM;
+    const prevSecret = process.env.PROFILE_VERIFY_SECRET;
+    const prevBase = process.env.APP_BASE_URL;
+
+    try {
+      process.env.BREVO_API_KEY = 'xkeysib-test-placeholder';
+      process.env.EMAIL_FROM = 'noreply@example.com';
+      process.env.PROFILE_VERIFY_SECRET = 'unit-test-hmac-secret-0123456789abcdef';
+      delete process.env.APP_BASE_URL;
+
+      const resp = await fetch(`${baseUrl}/api/recovery/send-profile-verification`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil-attacker.example.com',
+        },
+        body: JSON.stringify({
+          recoveryEmail: 'student@gmail.com',
+          uid: 'stu_1',
+        }),
+      });
+      expect(resp.status).toBe(503);
+      const body = (await resp.json()) as { code?: string };
+      expect(body.code).toBe('MISSING_APP_BASE_URL');
+    } finally {
+      if (prevBrevo === undefined) delete process.env.BREVO_API_KEY;
+      else process.env.BREVO_API_KEY = prevBrevo;
+      if (prevSender === undefined) delete process.env.EMAIL_FROM;
+      else process.env.EMAIL_FROM = prevSender;
+      if (prevSecret === undefined) delete process.env.PROFILE_VERIFY_SECRET;
+      else process.env.PROFILE_VERIFY_SECRET = prevSecret;
+      if (prevBase === undefined) delete process.env.APP_BASE_URL;
+      else process.env.APP_BASE_URL = prevBase;
+    }
   });
 
   it('never leaks private keys, admin SDK secrets, or raw stack traces on /api/push/config or /api/recovery/status', async () => {
@@ -142,6 +202,42 @@ describe('API Security Regression Suite (Express App Boundaries)', () => {
       expect(txt).not.toContain('private_key');
       expect(txt).not.toContain('node_modules/');
     }
+    const statusJson = JSON.parse(statusText) as {
+      hmacSecretConfigured?: boolean;
+      appBaseUrlConfigured?: boolean;
+      missingConfig?: string[];
+    };
+    expect(typeof statusJson.hmacSecretConfigured).toBe('boolean');
+    expect(typeof statusJson.appBaseUrlConfigured).toBe('boolean');
+    expect(Array.isArray(statusJson.missingConfig)).toBe(true);
+  });
+
+  it('checks account/HOD existence before writing recoveryRateLimits and raises forgot IP limit to 60', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const recoverySrc = fs.readFileSync(
+      path.join(process.cwd(), 'server/recoveryService.ts'),
+      'utf8'
+    );
+
+    expect(recoverySrc).toContain('checkSlidingWindowMemoryLimit(`hod_forgot_ip:${clientIp}`, 60)');
+    expect(recoverySrc).toContain('checkSlidingWindowMemoryLimit(`forgot_ip:${clientIp}`, 60)');
+
+    // Ensure resolveAuthoritativeHod runs before enforceFirestoreRateLimit in /hod-forgot-password
+    const hodIdx = recoverySrc.indexOf("router.post('/hod-forgot-password'");
+    const resolveIdx = recoverySrc.indexOf('const hod = await resolveAuthoritativeHod(adminRes.db);', hodIdx);
+    const hodLimitIdx = recoverySrc.indexOf('hod_forgot_ip_${clientIp}', hodIdx);
+    expect(hodIdx).toBeGreaterThan(-1);
+    expect(resolveIdx).toBeGreaterThan(hodIdx);
+    expect(hodLimitIdx).toBeGreaterThan(resolveIdx);
+
+    // Ensure users lookup + role check runs before enforceFirestoreRateLimit in /forgot-password
+    const forgotIdx = recoverySrc.indexOf("router.post('/forgot-password'");
+    const roleCheckIdx = recoverySrc.indexOf("if (role !== 'STUDENT' && role !== 'TG')", forgotIdx);
+    const forgotLimitIdx = recoverySrc.indexOf('forgot_ip_${clientIp}', forgotIdx);
+    expect(forgotIdx).toBeGreaterThan(-1);
+    expect(roleCheckIdx).toBeGreaterThan(forgotIdx);
+    expect(forgotLimitIdx).toBeGreaterThan(roleCheckIdx);
   });
 
   it('blocks arbitrary notification recipient hijacking, wrong transition states, and unsafe URL schemes', () => {

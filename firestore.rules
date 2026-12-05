@@ -429,104 +429,6 @@ service cloud.firestore {
         && (!('qrNonce' in data) || (data.qrNonce is string && data.qrNonce.matches('^[a-f0-9]{32}$')));
     }
 
-    function isValidAuditEvent(data) {
-      return data.keys().hasAll([
-          'id', 'actorUid', 'actorRole', 'actorName', 'action', 'timestamp'
-        ])
-        && data.keys().hasOnly([
-          'id', 'requestId', 'actorUid', 'actorRole', 'actorName',
-          'action', 'fromStatus', 'toStatus', 'timestamp', 'metadata'
-        ])
-        && isValidId(data.id)
-        && isOptionalString(data, 'requestId', 0, 128)
-        && isValidId(data.actorUid)
-        && data.actorRole in ['HOD', 'TG', 'STUDENT', 'GUARD']
-        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
-        && data.action in [
-          'ACCOUNT_PROVISIONED', 'PROVISIONING_FAILED', 'PASSWORD_CHANGED',
-          'HOD_PASSWORD_RESET', 'HOD_PROFILE_UPDATED', 'HOD_EMAIL_CHANGED',
-          'GUARD_CREATED', 'GUARD_STATUS_CHANGED', 'GUARD_PASSWORD_RESET',
-          'TG_DEACTIVATED', 'TG_DELETED',
-          'STUDENT_PURGED', 'TG_PURGED', 'ALL_TGS_PURGED',
-          'PROFILE_COMPLETED', 'RECOVERY_EMAIL_LINKED',
-          'RECOVERY_EMAIL_VERIFIED',
-          'PASSWORD_RESET_REQUESTED', 'PASSWORD_RESET_EMAIL_SENT',
-          'PASSWORD_RESET_COMPLETED', 'INVALID_RECOVERY_ATTEMPT',
-          'REQUEST_CREATED', 'TG_APPROVED', 'TG_REJECTED',
-          'HOD_APPROVED', 'HOD_REJECTED', 'PASS_EXPIRED',
-          'BATCH_CREATED', 'BATCH_ARCHIVED', 'BATCH_PURGED', 'CREDENTIALS_EXPORTED'
-        ]
-        && isOptionalString(data, 'fromStatus', 0, 40)
-        && isOptionalString(data, 'toStatus', 0, 40)
-        && data.timestamp is timestamp
-        && (!( 'metadata' in data ) || (data.metadata is map && data.metadata.size() <= 20));
-    }
-
-    function isValidAuditActionForRole(data) {
-      return (
-        isHOD() && data.actorRole == 'HOD'
-      ) || (
-        isActiveUser()
-        && data.actorRole == getUserData().role
-        && (
-          (
-            data.actorRole == 'STUDENT'
-            && data.action in [
-              'PASSWORD_CHANGED', 'RECOVERY_EMAIL_VERIFIED',
-              'PROFILE_COMPLETED', 'REQUEST_CREATED', 'PASS_EXPIRED'
-            ]
-            && (
-              data.action != 'REQUEST_CREATED' || (
-                isCompletedStudent()
-                && ('requestId' in data)
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.studentUid == request.auth.uid
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'PENDING_TG'
-              )
-            )
-            && (
-              data.action != 'PASS_EXPIRED' || (
-                isCompletedStudent()
-                && ('requestId' in data)
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.studentUid == request.auth.uid
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'EXPIRED'
-              )
-            )
-          ) ||
-          (
-            data.actorRole == 'TG'
-            && data.action in [
-              'PASSWORD_CHANGED', 'RECOVERY_EMAIL_VERIFIED',
-              'PROFILE_COMPLETED', 'TG_APPROVED', 'PASS_EXPIRED'
-            ]
-            && (
-              data.action != 'TG_APPROVED' || (
-                isCompletedTG()
-                && ('requestId' in data)
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.tgUid == request.auth.uid
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'PENDING_HOD'
-              )
-            )
-            && (
-              data.action != 'PASS_EXPIRED' || (
-                isCompletedTG()
-                && ('requestId' in data)
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.tgUid == request.auth.uid
-                && getAfter(/databases/$(database)/documents/gatePassRequests/$(data.requestId)).data.status == 'EXPIRED'
-              )
-            )
-          )
-        )
-        && (
-          data.action != 'PASSWORD_CHANGED' ||
-          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.mustChangePassword == false
-        )
-        && (
-          !(data.action in ['PROFILE_COMPLETED', 'RECOVERY_EMAIL_VERIFIED']) ||
-          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.profileCompleted == true
-        )
-      );
-    }
-
     function isValidAppNotification(data) {
       return data.keys().hasAll([
           'id', 'recipientUserId', 'recipientRole', 'actorUserId', 'actorRole',
@@ -1182,23 +1084,7 @@ service cloud.firestore {
     }
 
     match /gatePassAuditEvents/{eventId} {
-      allow get: if isValidId(eventId) && (
-        isHOD() ||
-        (isActiveUser() && (resource == null || existing().actorUid == request.auth.uid))
-      );
-      allow list: if isHOD() || (
-        isActiveUser() && existing().actorUid == request.auth.uid
-      );
-
-      allow create: if isSignedIn()
-        && isValidId(eventId)
-        && isValidAuditEvent(incoming())
-        && incoming().id == eventId
-        && incoming().actorUid == request.auth.uid
-        && incoming().timestamp == request.time
-        && isValidAuditActionForRole(incoming());
-
-      allow update, delete: if false;
+      allow read, write: if false;
     }
 
     match /recoveryRateLimits/{limitId} {
@@ -1233,6 +1119,7 @@ service cloud.firestore {
       allow update: if isActiveUser()
         && isValidId(notificationId)
         && existing().recipientUserId == request.auth.uid
+        && existing().read == false
         && isValidAppNotification(incoming())
         && incoming().read == true
         && incoming().readAt == request.time
@@ -1260,6 +1147,7 @@ service cloud.firestore {
         && request.auth.uid == uid
         && isValidNotificationPreference(incoming())
         && incoming().uid == existing().uid
+        && (!('updatedAt' in existing()) || !(existing().updatedAt is timestamp) || request.time >= existing().updatedAt + duration.value(2, 's'))
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['inAppEnabled', 'pushEnabled', 'updatedAt']);
       allow delete: if false;

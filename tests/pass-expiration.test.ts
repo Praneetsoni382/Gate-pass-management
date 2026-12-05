@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockRunTransaction = vi.fn();
 const mockGetDoc = vi.fn();
+const mockSetDoc = vi.fn();
 
 vi.mock('firebase/firestore', async (importOriginal) => {
   const actual = await importOriginal<typeof import('firebase/firestore')>();
@@ -9,12 +10,14 @@ vi.mock('firebase/firestore', async (importOriginal) => {
     ...actual,
     runTransaction: (...args: unknown[]) => mockRunTransaction(...args),
     getDoc: (...args: unknown[]) => mockGetDoc(...args),
+    setDoc: (...args: unknown[]) => mockSetDoc(...args),
     doc: (...args: unknown[]) => ({ path: args.slice(1).join('/') }),
     serverTimestamp: () => 'SERVER_TS',
   };
 });
 
 import {
+  buildGatePassQrPayload,
   EXPIRY_SAFETY_BUFFER_MS,
   getNextExpiryTriggerDelayMs,
   getRoleExpiryStaggerMs,
@@ -22,6 +25,10 @@ import {
   PASS_VALIDITY_MS,
   passService,
 } from '../src/services/passService';
+import {
+  clearGuardScanSessionCache,
+  guardScanService,
+} from '../src/services/guardScanService';
 import {
   getEstimatedServerNow,
   getServerTimeOffsetMs,
@@ -62,8 +69,11 @@ function makePass(overrides: Partial<GatePassRequest>): GatePassRequest {
 describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
   beforeEach(() => {
     resetServerTimeSyncForTests();
+    clearGuardScanSessionCache();
     mockRunTransaction.mockReset();
     mockGetDoc.mockReset();
+    mockSetDoc.mockReset();
+    mockSetDoc.mockResolvedValue(undefined);
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-04-01T10:00:00.000Z'));
   });
@@ -71,6 +81,7 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
   afterEach(() => {
     vi.useRealTimers();
     resetServerTimeSyncForTests();
+    clearGuardScanSessionCache();
   });
 
   it('eliminates false early expiration under client clock skew via server clock offset', () => {
@@ -133,7 +144,7 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
     expect(getNextExpiryTriggerDelayMs([overdue], 'TG', now, 200)).toBe(0);
   });
 
-  it('reconciles expired active passes on startup/resume with deterministic audit_expire IDs', async () => {
+  it('reconciles expired active passes on startup/resume without writing audit events', async () => {
     const now = Date.now();
     recordServerClockSample(now, 0);
 
@@ -194,7 +205,7 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
     expect(res.expiredIds).toEqual(['GP2026-EXP1']);
     expect(res.failedIds).toEqual([]);
     expect(deletes).toEqual(['studentRequestLocks/stu_exp_1']);
-    expect(writes.some((w) => w.path === 'gatePassAuditEvents/audit_expire_GP2026-EXP1')).toBe(true);
+    expect(writes.some((w) => w.path.startsWith('gatePassAuditEvents/'))).toBe(false);
     expect(writes.some((w) => w.path === 'gatePassRequests/GP2026-EXP1' && w.data?.status === 'EXPIRED')).toBe(true);
   });
 
@@ -429,7 +440,217 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
     expect(result.request?.status).toBe('PENDING_TG');
     expect(passStatus).toBe('EXPIRED');
     expect(deletes).toContain('studentRequestLocks/stu_boundary_1');
-    expect(writes.some((w) => w.path === 'gatePassAuditEvents/audit_expire_GP2026-BOUND1')).toBe(true);
+    expect(writes.some((w) => w.path.startsWith('gatePassAuditEvents/'))).toBe(false);
     expect(writes.some((w) => w.data?.status === 'PENDING_TG')).toBe(true);
+  });
+
+  it('allows a student with no previous pass to create a request cleanly (scenario a)', async () => {
+    const now = Date.now();
+    recordServerClockSample(now, 0);
+
+    const writes: Array<{ path: string; data?: Record<string, unknown> }> = [];
+
+    mockGetDoc.mockResolvedValue({ exists: () => false, data: () => ({}) });
+
+    mockRunTransaction.mockImplementation(async (_db, fn) => {
+      const tx = {
+        get: async (ref: { path: string }) => {
+          if (ref.path === 'studentProfiles/stu_fresh_1') {
+            return {
+              exists: () => true,
+              data: () => ({
+                fullName: 'Kabir Mehta',
+                loginId: 'kabir1234@sistec.com',
+                branch: 'CSE',
+                batchName: '2025-29',
+                parentContact: '9876543210',
+                photoVersionId: 'pv_1',
+                assignedTgUid: 'tg_1',
+                assignedTgName: 'Prof. Sharma',
+              }),
+            };
+          }
+          if (ref.path === 'tgDirectory/tg_1') {
+            return {
+              exists: () => true,
+              data: () => ({ active: true, fullName: 'Prof. Sharma' }),
+            };
+          }
+          return { exists: () => false, data: () => ({}) };
+        },
+        set: (ref: { path: string }, data: Record<string, unknown>) => {
+          writes.push({ path: ref.path, data });
+        },
+        update: vi.fn(),
+        delete: vi.fn(),
+      };
+      await fn(tx);
+    });
+
+    const result = await passService.createRequest({
+      studentUid: 'stu_fresh_1',
+      studentName: 'Kabir Mehta',
+      studentLoginId: 'kabir1234@sistec.com',
+      branch: 'CSE',
+      academicBatch: '2025-29',
+      parentContact: '9876543210',
+      reason: 'Bank document verification',
+      tgUid: 'tg_1',
+      tgName: 'Prof. Sharma',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.request?.status).toBe('PENDING_TG');
+    expect(writes.some((w) => w.path.startsWith('gatePassRequests/GP') && w.data?.status === 'PENDING_TG')).toBe(true);
+    expect(writes.some((w) => w.path === 'studentRequestLocks/stu_fresh_1' && w.data?.status === 'PENDING_TG')).toBe(true);
+    expect(writes.some((w) => w.path.startsWith('gatePassAuditEvents/'))).toBe(false);
+  });
+
+  it('blocks a student whose active pass has not yet expired with the proper message (scenario c)', async () => {
+    const now = Date.now();
+    recordServerClockSample(now, 0);
+
+    mockGetDoc.mockImplementation(async (ref: { path: string }) => {
+      if (ref.path === 'studentRequestLocks/stu_active_1') {
+        return {
+          exists: () => true,
+          data: () => ({
+            studentUid: 'stu_active_1',
+            activeRequestId: 'GP2026-ACT1',
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: { toMillis: () => now - 10 * 60_000 }, // 20 mins remaining
+          }),
+        };
+      }
+      return { exists: () => false, data: () => ({}) };
+    });
+
+    const result = await passService.createRequest({
+      studentUid: 'stu_active_1',
+      studentName: 'Kabir Mehta',
+      studentLoginId: 'kabir1234@sistec.com',
+      branch: 'CSE',
+      academicBatch: '2025-29',
+      parentContact: '9876543210',
+      reason: 'Duplicate request while pass active',
+      tgUid: 'tg_1',
+      tgName: 'Prof. Sharma',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(
+      'You already have an unresolved request or an active gate pass. You cannot submit another request until it is resolved or expired.'
+    );
+    expect(mockRunTransaction).not.toHaveBeenCalled();
+  });
+
+  it('completes TG approve -> HOD approve -> Guard QR scan verification cleanly (scenario d)', async () => {
+    const now = Date.now();
+    recordServerClockSample(now, 0);
+
+    let reqState: Record<string, unknown> = {
+      id: 'GP2026-FLOW1',
+      gatePassNo: 'GP2026-FLOW1',
+      studentUid: 'stu_flow_1',
+      studentName: 'Ananya Verma',
+      studentLoginId: 'ananya1234@sistec.com',
+      branch: 'CSE',
+      academicBatch: '2025-29',
+      parentContact: '9876543210',
+      photoVersionId: 'pv_flow_1',
+      reason: 'Dental clinic visit',
+      status: 'PENDING_TG',
+      tgUid: 'tg_1',
+      tgName: 'Prof. Sharma',
+      createdAt: { toMillis: () => now - 60_000 },
+      updatedAt: { toMillis: () => now - 60_000 },
+    };
+    let lockState: Record<string, unknown> = {
+      studentUid: 'stu_flow_1',
+      activeRequestId: 'GP2026-FLOW1',
+      status: 'PENDING_TG',
+      tgUid: 'tg_1',
+    };
+
+    mockRunTransaction.mockImplementation(async (_db, fn) => {
+      const tx = {
+        get: async (ref: { path: string }) => {
+          if (ref.path === 'gatePassRequests/GP2026-FLOW1') {
+            return { exists: () => true, data: () => ({ ...reqState }) };
+          }
+          if (ref.path === 'studentRequestLocks/stu_flow_1') {
+            return { exists: () => true, data: () => ({ ...lockState }) };
+          }
+          return { exists: () => false, data: () => ({}) };
+        },
+        update: (ref: { path: string }, data: Record<string, unknown>) => {
+          const resolvedData = { ...data };
+          for (const key of ['tgDecidedAt', 'hodDecidedAt', 'passActivatedAt', 'updatedAt']) {
+            if (resolvedData[key] === 'SERVER_TS') {
+              resolvedData[key] = { toMillis: () => now };
+            }
+          }
+          if (ref.path === 'gatePassRequests/GP2026-FLOW1') {
+            reqState = { ...reqState, ...resolvedData };
+          } else if (ref.path === 'studentRequestLocks/stu_flow_1') {
+            lockState = { ...lockState, ...resolvedData };
+          }
+        },
+        set: vi.fn(),
+        delete: vi.fn(),
+      };
+      await fn(tx);
+    });
+
+    mockGetDoc.mockImplementation(async (ref: { path: string }) => {
+      if (ref.path === 'gatePassRequests/GP2026-FLOW1') {
+        return { exists: () => true, data: () => ({ ...reqState }) };
+      }
+      return { exists: () => false, data: () => ({}) };
+    });
+
+    // Step 1: TG Approve
+    await passService.tgApprove('GP2026-FLOW1', 'stu_flow_1', 'tg_1', 'Prof. Sharma', 'Ananya Verma');
+    expect(reqState.status).toBe('PENDING_HOD');
+    expect(reqState.tgDecision).toBe('APPROVED');
+    expect(lockState.status).toBe('PENDING_HOD');
+
+    // Step 2: HOD Approve
+    await passService.hodApprove(
+      'GP2026-FLOW1',
+      'stu_flow_1',
+      'hod_1',
+      'Dr. Vivek Sharma (HOD)',
+      'Ananya Verma'
+    );
+    expect(reqState.status).toBe('APPROVED_ACTIVE');
+    expect(reqState.hodDecision).toBe('APPROVED');
+    expect(typeof reqState.qrNonce).toBe('string');
+    expect(String(reqState.qrNonce)).toMatch(/^[a-f0-9]{32}$/);
+    expect(lockState.status).toBe('APPROVED_ACTIVE');
+
+    // Step 3: Guard QR Scan (valid pass -> VERIFIED and writes 1 gateScans doc)
+    const qrPayload = buildGatePassQrPayload('GP2026-FLOW1', String(reqState.qrNonce));
+    const verifiedOutcome = await guardScanService.verifyAndRecordQrScan({
+      rawQrText: qrPayload,
+      guardUid: 'guard_1',
+      guardName: 'Ramesh Kumar',
+    });
+    expect(verifiedOutcome.result).toBe('VERIFIED');
+    expect(verifiedOutcome.scanRecordWritten).toBe(true);
+    expect(mockSetDoc).toHaveBeenCalledTimes(1);
+
+    // Invalid QR nonce must return REJECTED with zero additional gateScans writes
+    const badNonce = `${String(reqState.qrNonce).slice(0, 31)}${
+      String(reqState.qrNonce).endsWith('0') ? '1' : '0'
+    }`;
+    const rejectedOutcome = await guardScanService.verifyAndRecordQrScan({
+      rawQrText: buildGatePassQrPayload('GP2026-FLOW1', badNonce),
+      guardUid: 'guard_1',
+      guardName: 'Ramesh Kumar',
+    });
+    expect(rejectedOutcome.result).toBe('REJECTED');
+    expect(rejectedOutcome.scanRecordWritten).toBe(false);
+    expect(mockSetDoc).toHaveBeenCalledTimes(1);
   });
 });

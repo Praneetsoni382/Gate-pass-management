@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import {
   AlertTriangle,
   Check,
@@ -22,18 +23,25 @@ import { formatIST } from '../../utils/date';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
 
 interface GuardsManagementViewProps {
-  allUsers: UserAccount[];
   hodEmail: string;
+  onDataMutated?: () => void | Promise<void>;
 }
 
 export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
-  allUsers,
   hodEmail,
+  onDataMutated,
 }) => {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
+  const [loadedGuards, setLoadedGuards] = useState<UserAccount[]>([]);
+  const [hasMoreGuards, setHasMoreGuards] = useState(false);
+  const [loadingGuards, setLoadingGuards] = useState(true);
+  const [loadingMoreGuards, setLoadingMoreGuards] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -55,6 +63,44 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
 
+  const loadGuards = useCallback(async (forceRefresh = false) => {
+    setLoadingGuards(true);
+    setLoadError(null);
+    try {
+      const res = await authService.fetchGuardsPageForHOD({ pageSize: 50, forceRefresh });
+      setLoadedGuards(res.guards);
+      cursorRef.current = res.cursor;
+      setHasMoreGuards(res.hasMore);
+    } catch (err: unknown) {
+      setLoadError(formatUserErrorMessage(err, 'Unable to load security guard accounts.'));
+    } finally {
+      setLoadingGuards(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGuards(false);
+  }, [loadGuards]);
+
+  const handleLoadMoreGuards = async () => {
+    if (loadingMoreGuards || !hasMoreGuards || !cursorRef.current) return;
+    setLoadingMoreGuards(true);
+    setLoadError(null);
+    try {
+      const res = await authService.fetchGuardsPageForHOD({
+        cursor: cursorRef.current,
+        pageSize: 50,
+      });
+      setLoadedGuards(res.guards);
+      cursorRef.current = res.cursor;
+      setHasMoreGuards(res.hasMore);
+    } catch (err: unknown) {
+      setLoadError(formatUserErrorMessage(err, 'Unable to load more guard accounts.'));
+    } finally {
+      setLoadingMoreGuards(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
     authService
@@ -74,10 +120,8 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
 
   const guardUsers = useMemo(
     () =>
-      allUsers
-        .filter((u) => u.role === 'GUARD')
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)),
-    [allUsers]
+      [...loadedGuards].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)),
+    [loadedGuards]
   );
 
   const handleGeneratePassword = () => {
@@ -126,6 +170,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
       setEmail('');
       setPassword('');
       setShowPassword(false);
+      await Promise.all([loadGuards(true), onDataMutated?.()]);
     } catch (err: unknown) {
       setFormError(formatUserErrorMessage(err, 'Failed to create guard account.'));
     } finally {
@@ -159,6 +204,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
       setActionSuccess(
         `${guard.displayName} (${guard.loginId}) is now ${nextStatus === 'ACTIVE' ? 'Active' : 'Disabled'}.`
       );
+      await Promise.all([loadGuards(true), onDataMutated?.()]);
     } catch (err: unknown) {
       setActionError(formatUserErrorMessage(err, 'Failed to update guard account status.'));
     } finally {
@@ -213,9 +259,20 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
             Create gate security accounts for mobile QR pass verification and manage active access.
           </p>
         </div>
-        <span className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
-          {guardUsers.length} Guard(s)
-        </span>
+        <div className="flex items-center gap-3">
+          <span className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
+            {guardUsers.length} Guard(s)
+          </span>
+          <button
+            type="button"
+            disabled={loadingGuards}
+            onClick={() => void loadGuards(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-xs font-extrabold transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingGuards ? 'animate-spin' : ''}`} />
+            <span>{loadingGuards ? 'Loading…' : 'Refresh'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Create Guard Form Card */}
@@ -404,9 +461,30 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
         </div>
       )}
 
+      {loadError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 px-5 py-3.5 rounded-2xl text-sm font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLoadError(null)}
+            className="text-rose-700 hover:text-rose-900"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Guards List Table */}
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        {guardUsers.length === 0 ? (
+        {loadingGuards && guardUsers.length === 0 ? (
+          <div className="p-12 text-center space-y-2 text-sm font-semibold text-slate-600">
+            <RefreshCw className="w-8 h-8 text-blue-500 mx-auto animate-spin" />
+            <p>Loading guard accounts…</p>
+          </div>
+        ) : guardUsers.length === 0 ? (
           <div className="p-12 text-center space-y-2 text-sm font-medium text-slate-600">
             <ShieldCheck className="w-10 h-10 text-slate-300 mx-auto" />
             <p className="font-extrabold text-[#0b235a] text-base">
@@ -501,6 +579,20 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
                 })}
               </tbody>
             </table>
+
+            {hasMoreGuards && (
+              <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+                <span className="tabular-nums">Loaded {guardUsers.length} guard account(s)</span>
+                <button
+                  type="button"
+                  disabled={loadingMoreGuards}
+                  onClick={() => void handleLoadMoreGuards()}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold disabled:opacity-50"
+                >
+                  {loadingMoreGuards ? 'Loading More…' : 'Load More'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

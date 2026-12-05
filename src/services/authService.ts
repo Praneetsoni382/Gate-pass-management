@@ -19,6 +19,8 @@ import {
 import {
   collection,
   doc,
+  documentId,
+  getCountFromServer,
   getDoc,
   getDocs,
   query,
@@ -26,6 +28,8 @@ import {
   orderBy,
   limit,
   startAfter,
+  setDoc,
+  updateDoc,
   writeBatch,
   serverTimestamp,
   onSnapshot,
@@ -59,7 +63,6 @@ import {
   createGuardSchema,
   changePasswordSchema,
 } from '../types';
-import { buildAuditEventDoc } from './auditService';
 import { batchService } from './batchService';
 import { pushService } from './pushService';
 import { clearGuardScanSessionCache } from './guardScanService';
@@ -140,7 +143,6 @@ const INVITES_COL = 'invites';
 const TG_DIR_COL = 'tgDirectory';
 const TG_PROFILES_COL = 'tgProfiles';
 const STUDENT_PROFILES_COL = 'studentProfiles';
-const AUDIT_COL = 'gatePassAuditEvents';
 
 export interface AuthResolutionResult {
   user: UserAccount | null;
@@ -216,6 +218,106 @@ function mapStudentProfileDoc(d: Record<string, unknown>, id: string): StudentPr
     createdAt: timestampToMillis(d.createdAt),
     updatedAt: timestampToMillis(d.updatedAt),
   };
+}
+
+interface CachedHodCounts {
+  totalStudents: number;
+  totalTGs: number;
+}
+
+export interface HodStudentsPageResult {
+  users: UserAccount[];
+  invites: AccountInvite[];
+  profiles: StudentProfile[];
+  cursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export interface HodTgsPageResult {
+  users: UserAccount[];
+  profiles: TGProfile[];
+  cursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export interface HodGuardsPageResult {
+  guards: UserAccount[];
+  cursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+let cachedTgDirectory: TGProfile[] | null = null;
+let cachedHodCounts: CachedHodCounts | null = null;
+let cachedStaleHodUsers: UserAccount[] | null = null;
+let cachedBatchCounts: Map<string, number> | null = null;
+let cachedAllStudentsPage: HodStudentsPageResult | null = null;
+const cachedBatchStudentsMap = new Map<string, HodStudentsPageResult>();
+let cachedTgsPage: HodTgsPageResult | null = null;
+let cachedGuardsPage: HodGuardsPageResult | null = null;
+
+export function clearHodSessionCaches(): void {
+  cachedTgDirectory = null;
+  cachedHodCounts = null;
+  cachedStaleHodUsers = null;
+  cachedBatchCounts = null;
+  cachedAllStudentsPage = null;
+  cachedBatchStudentsMap.clear();
+  cachedTgsPage = null;
+  cachedGuardsPage = null;
+  batchService.clearBatchCache();
+}
+
+function mapInviteDoc(d: Record<string, unknown>, id: string): AccountInvite {
+  return {
+    id: (d.id as string) || id,
+    loginId: d.loginId as string,
+    personalEmail: d.personalEmail as string | undefined,
+    displayName: d.displayName as string,
+    role: d.role as AccountInvite['role'],
+    branch: d.branch as string | undefined,
+    batchId: d.batchId as string | undefined,
+    batchName: d.batchName as string | undefined,
+    assignedBatchIds: (d.assignedBatchIds as string[] | undefined) || [],
+    status: d.status as AccountInvite['status'],
+    claimedByUid: d.claimedByUid as string | undefined,
+    createdBy: d.createdBy as string,
+    createdAt: timestampToMillis(d.createdAt),
+    updatedAt: timestampToMillis(d.updatedAt),
+  };
+}
+
+function mapTgProfileDoc(d: Record<string, unknown>, id: string): TGProfile {
+  return {
+    uid: (d.uid as string) || id,
+    loginId: (d.loginId as string) || '',
+    fullName: (d.fullName as string) || '',
+    contactNumber: (d.contactNumber as string) || '',
+    assignedBatchIds: (d.assignedBatchIds as string[]) || [],
+    recoveryEmail: (d.recoveryEmail as string) || '',
+    recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
+    profileCompletedAt: d.profileCompletedAt ? timestampToMillis(d.profileCompletedAt) : undefined,
+    createdAt: timestampToMillis(d.createdAt),
+    updatedAt: timestampToMillis(d.updatedAt),
+  };
+}
+
+async function fetchDocsInChunksByIds(
+  colName: string,
+  ids: string[],
+  fieldPath?: string
+): Promise<QueryDocumentSnapshot<DocumentData>[]> {
+  const uniqueIds = Array.from(new Set(ids.map((v) => v.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return [];
+  const results: QueryDocumentSnapshot<DocumentData>[] = [];
+  for (let i = 0; i < uniqueIds.length; i += 30) {
+    const chunk = uniqueIds.slice(i, i + 30);
+    const q = fieldPath
+      ? query(collection(db, colName), where(fieldPath, 'in', chunk))
+      : query(collection(db, colName), where(documentId(), 'in', chunk));
+    const snap = await getDocs(q);
+    results.push(...snap.docs);
+  }
+  return results;
 }
 
 async function getUserDocWithRetry(userRef: DocumentReference, retries = 2) {
@@ -413,7 +515,6 @@ export const authService = {
           await syncBatch.commit().catch(() => {});
         }
 
-        await batchService.seedDefaultBatchesIfEmpty(fbUser.uid);
         return { user: account };
       }
 
@@ -453,15 +554,6 @@ export const authService = {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-
-      const audit = buildAuditEventDoc({
-        actorUid: fbUser.uid,
-        actorRole: 'HOD',
-        actorName: displayName,
-        action: 'ACCOUNT_PROVISIONED',
-        metadata: { source: 'AUTHORITATIVE_HOD_PASSWORD_AUTH' },
-      });
-      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
       try {
         await batch.commit();
@@ -637,15 +729,6 @@ export const authService = {
         updatedAt: serverTimestamp(),
       });
     }
-
-    const audit = buildAuditEventDoc({
-      actorUid: uid,
-      actorRole: 'HOD',
-      actorName: cleanName,
-      action: 'HOD_PROFILE_UPDATED',
-      metadata: { displayName: cleanName },
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
     try {
       await batch.commit();
@@ -831,6 +914,7 @@ export const authService = {
   async logout(): Promise<void> {
     clearPhotoCache();
     clearGuardScanSessionCache();
+    clearHodSessionCaches();
     await pushService.unregisterCurrentDeviceOnLogout().catch(() => {});
     await signOut(auth).catch(() => {});
   },
@@ -882,28 +966,15 @@ export const authService = {
 
     const userSnap = await getDoc(doc(db, USERS_COL, uid));
     const userData = userSnap.data();
-    const batch = writeBatch(db);
     if (userSnap.exists() && userData?.mustChangePassword !== false) {
-      batch.update(doc(db, USERS_COL, uid), {
-        mustChangePassword: false,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    const actorName =
-      String(userData?.displayName || auth.currentUser.displayName || '').trim().slice(0, 100) ||
-      'User';
-    const audit = buildAuditEventDoc({
-      actorUid: uid,
-      actorRole: (userData?.role as UserAccount['role']) || 'STUDENT',
-      actorName,
-      action: 'PASSWORD_CHANGED',
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `${USERS_COL}/${uid}`);
+      try {
+        await updateDoc(doc(db, USERS_COL, uid), {
+          mustChangePassword: false,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `${USERS_COL}/${uid}`);
+      }
     }
   },
 
@@ -1268,29 +1339,6 @@ export const authService = {
       updatedAt: serverTimestamp(),
     });
 
-    const verifiedAudit = buildAuditEventDoc({
-      actorUid: profile.uid,
-      actorRole: 'STUDENT',
-      actorName: cleanName,
-      action: 'RECOVERY_EMAIL_VERIFIED',
-      metadata: { method: 'FIREBASE_EMAIL_LINK' },
-    });
-    const completedAudit = buildAuditEventDoc({
-      actorUid: profile.uid,
-      actorRole: 'STUDENT',
-      actorName: cleanName,
-      action: 'PROFILE_COMPLETED',
-      metadata: {
-        branch: profile.branch.trim().slice(0, 100),
-        batch: profile.batchName.trim().slice(0, 60),
-        tg: profile.assignedTgName.trim().slice(0, 100),
-        photoVersionId: versionId,
-        immutable: true,
-      },
-    });
-    batch.set(doc(db, AUDIT_COL, verifiedAudit.id), verifiedAudit.payload);
-    batch.set(doc(db, AUDIT_COL, completedAudit.id), completedAudit.payload);
-
     try {
       await batch.commit();
       seedPhotoCache(versionId, resolvedAsset.dataUrl);
@@ -1330,23 +1378,6 @@ export const authService = {
       recoveryEmailVerified: true,
       updatedAt: serverTimestamp(),
     });
-
-    const verifiedAudit = buildAuditEventDoc({
-      actorUid: params.uid,
-      actorRole: 'TG',
-      actorName: cleanName,
-      action: 'RECOVERY_EMAIL_VERIFIED',
-      metadata: { method: 'FIREBASE_EMAIL_LINK' },
-    });
-    const completedAudit = buildAuditEventDoc({
-      actorUid: params.uid,
-      actorRole: 'TG',
-      actorName: cleanName,
-      action: 'PROFILE_COMPLETED',
-      metadata: { immutable: true },
-    });
-    batch.set(doc(db, AUDIT_COL, verifiedAudit.id), verifiedAudit.payload);
-    batch.set(doc(db, AUDIT_COL, completedAudit.id), completedAudit.payload);
 
     try {
       await batch.commit();
@@ -1587,132 +1618,392 @@ export const authService = {
     return data as { success: boolean; loginId: string };
   },
 
-  subscribeTGDirectory(
-    callback: (tgs: TGProfile[]) => void
-  ): Unsubscribe {
-    const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(500));
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list: TGProfile[] = snapshot.docs.map((d) => {
-          const data = d.data() as TGDirectoryEntry & { createdAt: unknown };
-          return {
-            uid: data.uid || d.id,
-            loginId: '',
-            fullName: data.fullName,
-            contactNumber: '',
-            assignedBatchIds: data.assignedBatchIds || [],
-            createdAt: timestampToMillis(data.createdAt),
-          };
+  clearHodSessionCaches,
+
+  async fetchTGDirectory(forceRefresh = false): Promise<TGProfile[]> {
+    if (!forceRefresh && cachedTgDirectory !== null) {
+      return cachedTgDirectory;
+    }
+
+    try {
+      const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(500));
+      const snapshot = await getDocs(q);
+      const list: TGProfile[] = snapshot.docs.map((d) => {
+        const data = d.data() as TGDirectoryEntry & { createdAt: unknown };
+        return {
+          uid: data.uid || d.id,
+          loginId: '',
+          fullName: data.fullName,
+          contactNumber: '',
+          assignedBatchIds: data.assignedBatchIds || [],
+          createdAt: timestampToMillis(data.createdAt),
+        };
+      });
+      list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+      cachedTgDirectory = list;
+      return list;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, TG_DIR_COL);
+    }
+  },
+
+  async getTGDirectoryEntry(tgUid: string): Promise<TGProfile | null> {
+    const cleanUid = tgUid.trim();
+    if (!cleanUid) return null;
+    try {
+      const snap = await getDoc(doc(db, TG_DIR_COL, cleanUid));
+      if (!snap.exists()) return null;
+      const data = snap.data() as TGDirectoryEntry & { createdAt: unknown };
+      return {
+        uid: data.uid || snap.id,
+        loginId: '',
+        fullName: data.fullName,
+        contactNumber: '',
+        assignedBatchIds: data.assignedBatchIds || [],
+        createdAt: timestampToMillis(data.createdAt),
+      };
+    } catch (error) {
+      logFirestoreError(error, OperationType.GET, `${TG_DIR_COL}/${cleanUid}`);
+      return null;
+    }
+  },
+
+  async fetchHodDashboardCounts(forceRefresh = false): Promise<CachedHodCounts> {
+    if (!forceRefresh && cachedHodCounts !== null) {
+      return cachedHodCounts;
+    }
+
+    try {
+      const [studentsCountSnap, tgsCountSnap] = await Promise.all([
+        getCountFromServer(query(collection(db, USERS_COL), where('role', '==', 'STUDENT'))),
+        getCountFromServer(query(collection(db, TG_DIR_COL), where('active', '==', true))),
+      ]);
+      const counts: CachedHodCounts = {
+        totalStudents: studentsCountSnap.data().count,
+        totalTGs: tgsCountSnap.data().count,
+      };
+      cachedHodCounts = counts;
+      return counts;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, USERS_COL);
+    }
+  },
+
+  async fetchStaleHodUsers(forceRefresh = false): Promise<UserAccount[]> {
+    if (!forceRefresh && cachedStaleHodUsers !== null) {
+      return cachedStaleHodUsers;
+    }
+
+    try {
+      const snap = await getDocs(
+        query(collection(db, USERS_COL), where('role', '==', 'HOD'), limit(10))
+      );
+      const list = snap.docs
+        .map((d) => mapUserDoc(d.data(), d.id))
+        .filter((u) => u.loginId.toLowerCase() !== FIXED_HOD_EMAIL);
+      cachedStaleHodUsers = list;
+      return list;
+    } catch (error) {
+      logFirestoreError(error, OperationType.LIST, USERS_COL);
+      return [];
+    }
+  },
+
+  async fetchBatchStudentCountsForHOD(
+    batches: AcademicBatch[],
+    forceRefresh = false
+  ): Promise<Map<string, number>> {
+    if (!forceRefresh && cachedBatchCounts !== null) {
+      return new Map(cachedBatchCounts);
+    }
+
+    try {
+      const counts = new Map<string, number>();
+      await Promise.all(
+        batches.map(async (b) => {
+          const snap = await getCountFromServer(
+            query(collection(db, INVITES_COL), where('batchId', '==', b.id))
+          );
+          counts.set(b.id, snap.data().count);
+        })
+      );
+      cachedBatchCounts = counts;
+      return new Map(counts);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, INVITES_COL);
+    }
+  },
+
+  async fetchBatchPurgeImpactForHOD(batch: AcademicBatch): Promise<{
+    studentsCount: number;
+    requestsCount: number;
+  }> {
+    try {
+      const [studentsCountSnap, requestsCountSnap] = await Promise.all([
+        getCountFromServer(query(collection(db, INVITES_COL), where('batchId', '==', batch.id))),
+        getCountFromServer(
+          query(collection(db, 'gatePassRequests'), where('academicBatch', '==', batch.name))
+        ),
+      ]);
+      return {
+        studentsCount: studentsCountSnap.data().count,
+        requestsCount: requestsCountSnap.data().count,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, INVITES_COL);
+    }
+  },
+
+  async fetchStudentsPageForHOD(params: {
+    batchId: string;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    pageSize?: number;
+    forceRefresh?: boolean;
+  }): Promise<HodStudentsPageResult> {
+    const pageSize = Math.min(Math.max(params.pageSize || 50, 10), 100);
+    const batchId = params.batchId || 'ALL';
+
+    if (batchId !== 'ALL') {
+      if (!params.forceRefresh && cachedBatchStudentsMap.has(batchId)) {
+        return cachedBatchStudentsMap.get(batchId)!;
+      }
+
+      try {
+        const [invitesSnap, profilesSnap] = await Promise.all([
+          getDocs(query(collection(db, INVITES_COL), where('batchId', '==', batchId))),
+          getDocs(query(collection(db, STUDENT_PROFILES_COL), where('batchId', '==', batchId))),
+        ]);
+
+        const invites = invitesSnap.docs
+          .map((d) => mapInviteDoc(d.data(), d.id))
+          .filter((inv) => inv.role === 'STUDENT');
+        const profileMap = new Map<string, StudentProfile>();
+        profilesSnap.docs.forEach((d) => {
+          const p = mapStudentProfileDoc(d.data(), d.id);
+          profileMap.set(p.uid, p);
         });
-        list.sort((a, b) => a.fullName.localeCompare(b.fullName));
-        callback(list);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, TG_DIR_COL);
-      }
-    );
-  },
 
-  subscribeAllUsersForHOD(
-    callback: (users: UserAccount[]) => void
-  ): Unsubscribe {
-    const q = query(
-      collection(db, USERS_COL),
-      where('role', 'in', ['HOD', 'TG', 'STUDENT', 'GUARD']),
-      limit(1500)
-    );
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const users = snapshot.docs.map((d) => mapUserDoc(d.data(), d.id));
-        callback(users);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, USERS_COL);
-      }
-    );
-  },
-
-  subscribeAllInvitesForHOD(
-    callback: (invites: AccountInvite[]) => void
-  ): Unsubscribe {
-    return onSnapshot(
-      query(collection(db, INVITES_COL), limit(1500)),
-      (snapshot) => {
-        const list: AccountInvite[] = snapshot.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: (d.id as string) || docSnap.id,
-            loginId: d.loginId as string,
-            personalEmail: d.personalEmail as string | undefined,
-            displayName: d.displayName as string,
-            role: d.role as AccountInvite['role'],
-            branch: d.branch as string | undefined,
-            batchId: d.batchId as string | undefined,
-            batchName: d.batchName as string | undefined,
-            assignedBatchIds: (d.assignedBatchIds as string[] | undefined) || [],
-            status: d.status as AccountInvite['status'],
-            claimedByUid: d.claimedByUid as string | undefined,
-            createdBy: d.createdBy as string,
-            createdAt: timestampToMillis(d.createdAt),
-            updatedAt: timestampToMillis(d.updatedAt),
-          };
+        const uidSet = new Set<string>();
+        profileMap.forEach((_v, k) => uidSet.add(k));
+        invites.forEach((inv) => {
+          if (inv.claimedByUid) uidSet.add(inv.claimedByUid);
         });
-        callback(list);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, INVITES_COL);
-      }
-    );
-  },
 
-  subscribeAllStudentProfilesForHOD(
-    callback: (profiles: StudentProfile[]) => void
-  ): Unsubscribe {
-    return onSnapshot(
-      query(collection(db, STUDENT_PROFILES_COL), limit(1500)),
-      (snapshot) => {
-        const list: StudentProfile[] = snapshot.docs.map((docSnap) =>
-          mapStudentProfileDoc(docSnap.data(), docSnap.id)
-        );
-        callback(list);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
-      }
-    );
-  },
+        const uidList = Array.from(uidSet);
+        const missingProfileUids = uidList.filter((uid) => !profileMap.has(uid));
 
-  subscribeAllTGProfilesForHOD(
-    callback: (profiles: TGProfile[]) => void
-  ): Unsubscribe {
-    return onSnapshot(
-      query(collection(db, TG_PROFILES_COL), limit(500)),
-      (snapshot) => {
-        const list: TGProfile[] = snapshot.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            uid: d.uid,
-            loginId: d.loginId,
-            fullName: d.fullName,
-            contactNumber: d.contactNumber || '',
-            assignedBatchIds: d.assignedBatchIds || [],
-            recoveryEmail: d.recoveryEmail || '',
-            recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
-            profileCompletedAt: d.profileCompletedAt
-              ? timestampToMillis(d.profileCompletedAt)
-              : undefined,
-            createdAt: timestampToMillis(d.createdAt),
-            updatedAt: timestampToMillis(d.updatedAt),
-          };
+        const [userDocs, extraProfileDocs] = await Promise.all([
+          fetchDocsInChunksByIds(USERS_COL, uidList),
+          fetchDocsInChunksByIds(STUDENT_PROFILES_COL, missingProfileUids),
+        ]);
+
+        const users = userDocs.map((d) => mapUserDoc(d.data(), d.id));
+        extraProfileDocs.forEach((d) => {
+          const p = mapStudentProfileDoc(d.data(), d.id);
+          profileMap.set(p.uid, p);
         });
-        callback(list);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, TG_PROFILES_COL);
+
+        const result: HodStudentsPageResult = {
+          users,
+          invites,
+          profiles: Array.from(profileMap.values()),
+          cursor: null,
+          hasMore: false,
+        };
+        cachedBatchStudentsMap.set(batchId, result);
+        return result;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
       }
-    );
+    }
+
+    if (!params.cursor && !params.forceRefresh && cachedAllStudentsPage !== null) {
+      return cachedAllStudentsPage;
+    }
+
+    try {
+      const q = params.cursor
+        ? query(
+            collection(db, USERS_COL),
+            where('role', '==', 'STUDENT'),
+            startAfter(params.cursor),
+            limit(pageSize)
+          )
+        : query(collection(db, USERS_COL), where('role', '==', 'STUDENT'), limit(pageSize));
+
+      const usersSnap = await getDocs(q);
+      const pageUsers = usersSnap.docs.map((d) => mapUserDoc(d.data(), d.id));
+      const uids = pageUsers.map((u) => u.uid);
+      const inviteIds = pageUsers.map((u) => u.inviteId || '').filter(Boolean);
+      const uidsWithoutInviteId = pageUsers.filter((u) => !u.inviteId).map((u) => u.uid);
+
+      const [profileDocs, inviteDocsById, inviteDocsByClaimed] = await Promise.all([
+        fetchDocsInChunksByIds(STUDENT_PROFILES_COL, uids),
+        fetchDocsInChunksByIds(INVITES_COL, inviteIds),
+        fetchDocsInChunksByIds(INVITES_COL, uidsWithoutInviteId, 'claimedByUid'),
+      ]);
+
+      const pageProfiles = profileDocs.map((d) => mapStudentProfileDoc(d.data(), d.id));
+      const inviteMap = new Map<string, AccountInvite>();
+      [...inviteDocsById, ...inviteDocsByClaimed].forEach((d) => {
+        const inv = mapInviteDoc(d.data(), d.id);
+        inviteMap.set(inv.id, inv);
+      });
+      const pageInvites = Array.from(inviteMap.values());
+      const nextCursor =
+        usersSnap.docs.length > 0 ? usersSnap.docs[usersSnap.docs.length - 1] : null;
+      const hasMore = usersSnap.docs.length === pageSize;
+
+      if (!params.cursor || params.forceRefresh || !cachedAllStudentsPage) {
+        const freshResult: HodStudentsPageResult = {
+          users: pageUsers,
+          invites: pageInvites,
+          profiles: pageProfiles,
+          cursor: nextCursor,
+          hasMore,
+        };
+        cachedAllStudentsPage = freshResult;
+        return freshResult;
+      }
+
+      const mergedUserMap = new Map<string, UserAccount>();
+      cachedAllStudentsPage.users.forEach((u) => mergedUserMap.set(u.uid, u));
+      pageUsers.forEach((u) => mergedUserMap.set(u.uid, u));
+
+      const mergedInviteMap = new Map<string, AccountInvite>();
+      cachedAllStudentsPage.invites.forEach((inv) => mergedInviteMap.set(inv.id, inv));
+      pageInvites.forEach((inv) => mergedInviteMap.set(inv.id, inv));
+
+      const mergedProfileMap = new Map<string, StudentProfile>();
+      cachedAllStudentsPage.profiles.forEach((p) => mergedProfileMap.set(p.uid, p));
+      pageProfiles.forEach((p) => mergedProfileMap.set(p.uid, p));
+
+      const mergedResult: HodStudentsPageResult = {
+        users: Array.from(mergedUserMap.values()),
+        invites: Array.from(mergedInviteMap.values()),
+        profiles: Array.from(mergedProfileMap.values()),
+        cursor: nextCursor,
+        hasMore,
+      };
+      cachedAllStudentsPage = mergedResult;
+      return mergedResult;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, USERS_COL);
+    }
+  },
+
+  async fetchTGsPageForHOD(params?: {
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    pageSize?: number;
+    forceRefresh?: boolean;
+  }): Promise<HodTgsPageResult> {
+    const pageSize = Math.min(Math.max(params?.pageSize || 50, 10), 100);
+    if (!params?.cursor && !params?.forceRefresh && cachedTgsPage !== null) {
+      return cachedTgsPage;
+    }
+
+    try {
+      const q = params?.cursor
+        ? query(
+            collection(db, USERS_COL),
+            where('role', '==', 'TG'),
+            startAfter(params.cursor),
+            limit(pageSize)
+          )
+        : query(collection(db, USERS_COL), where('role', '==', 'TG'), limit(pageSize));
+
+      const usersSnap = await getDocs(q);
+      const pageUsers = usersSnap.docs.map((d) => mapUserDoc(d.data(), d.id));
+      const profileDocs = await fetchDocsInChunksByIds(
+        TG_PROFILES_COL,
+        pageUsers.map((u) => u.uid)
+      );
+      const pageProfiles = profileDocs.map((d) => mapTgProfileDoc(d.data(), d.id));
+      const nextCursor =
+        usersSnap.docs.length > 0 ? usersSnap.docs[usersSnap.docs.length - 1] : null;
+      const hasMore = usersSnap.docs.length === pageSize;
+
+      if (!params?.cursor || params?.forceRefresh || !cachedTgsPage) {
+        const freshResult: HodTgsPageResult = {
+          users: pageUsers,
+          profiles: pageProfiles,
+          cursor: nextCursor,
+          hasMore,
+        };
+        cachedTgsPage = freshResult;
+        return freshResult;
+      }
+
+      const mergedUsers = new Map<string, UserAccount>();
+      cachedTgsPage.users.forEach((u) => mergedUsers.set(u.uid, u));
+      pageUsers.forEach((u) => mergedUsers.set(u.uid, u));
+
+      const mergedProfiles = new Map<string, TGProfile>();
+      cachedTgsPage.profiles.forEach((p) => mergedProfiles.set(p.uid, p));
+      pageProfiles.forEach((p) => mergedProfiles.set(p.uid, p));
+
+      const mergedResult: HodTgsPageResult = {
+        users: Array.from(mergedUsers.values()),
+        profiles: Array.from(mergedProfiles.values()),
+        cursor: nextCursor,
+        hasMore,
+      };
+      cachedTgsPage = mergedResult;
+      return mergedResult;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, USERS_COL);
+    }
+  },
+
+  async fetchGuardsPageForHOD(params?: {
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    pageSize?: number;
+    forceRefresh?: boolean;
+  }): Promise<HodGuardsPageResult> {
+    const pageSize = Math.min(Math.max(params?.pageSize || 50, 10), 100);
+    if (!params?.cursor && !params?.forceRefresh && cachedGuardsPage !== null) {
+      return cachedGuardsPage;
+    }
+
+    try {
+      const q = params?.cursor
+        ? query(
+            collection(db, USERS_COL),
+            where('role', '==', 'GUARD'),
+            startAfter(params.cursor),
+            limit(pageSize)
+          )
+        : query(collection(db, USERS_COL), where('role', '==', 'GUARD'), limit(pageSize));
+
+      const snap = await getDocs(q);
+      const pageGuards = snap.docs.map((d) => mapUserDoc(d.data(), d.id));
+      const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      const hasMore = snap.docs.length === pageSize;
+
+      if (!params?.cursor || params?.forceRefresh || !cachedGuardsPage) {
+        const freshResult: HodGuardsPageResult = {
+          guards: pageGuards,
+          cursor: nextCursor,
+          hasMore,
+        };
+        cachedGuardsPage = freshResult;
+        return freshResult;
+      }
+
+      const merged = new Map<string, UserAccount>();
+      cachedGuardsPage.guards.forEach((g) => merged.set(g.uid, g));
+      pageGuards.forEach((g) => merged.set(g.uid, g));
+
+      const mergedResult: HodGuardsPageResult = {
+        guards: Array.from(merged.values()),
+        cursor: nextCursor,
+        hasMore,
+      };
+      cachedGuardsPage = mergedResult;
+      return mergedResult;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, USERS_COL);
+    }
   },
 
   async getMyStudentInvite(loginId: string): Promise<{ branch?: string; batchId?: string } | null> {
@@ -2073,6 +2364,7 @@ export const authService = {
     }
 
     if (!fallbackToClient) {
+      clearHodSessionCaches();
       return { credentials, failed };
     }
 
@@ -2307,20 +2599,6 @@ export const authService = {
             loginId: r.loginId,
             error: errMessage,
           });
-          const failAudit = buildAuditEventDoc({
-            actorUid: params.hodUid,
-            actorRole: 'HOD',
-            actorName: params.hodName,
-            action: 'PROVISIONING_FAILED',
-            metadata: {
-              role: params.role,
-              rowNumber: r.rowNumber,
-              loginId: r.loginId,
-              reason: errMessage.slice(0, 160),
-            },
-          });
-          batch.set(doc(db, AUDIT_COL, failAudit.id), failAudit.payload);
-          opCount += 1;
         }
       }
 
@@ -2333,23 +2611,6 @@ export const authService = {
       const isAllDone =
         (params.role === 'STUDENT' ? remainingStudents.length : remainingTgs.length) === 0 &&
         !chunkRateLimited;
-
-      if (isAllDone && credentials.length > 0) {
-        const audit = buildAuditEventDoc({
-          actorUid: params.hodUid,
-          actorRole: 'HOD',
-          actorName: params.hodName,
-          action: 'CREDENTIALS_EXPORTED',
-          metadata: {
-            role: params.role,
-            batchName: params.selectedBatch?.name || 'All',
-            succeeded: credentials.length,
-            failed: failed.length,
-          },
-        });
-        batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-        opCount += 1;
-      }
 
       if (opCount > 0) {
         try {
@@ -2378,6 +2639,7 @@ export const authService = {
       );
     }
 
+    clearHodSessionCaches();
     return { credentials, failed };
   },
 
@@ -2494,8 +2756,6 @@ export const authService = {
       }
     }
 
-    const hodName =
-      (auth.currentUser?.displayName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
     const allRefs = Array.from(refsToDelete.values());
 
     let batch = writeBatch(db);
@@ -2519,23 +2779,6 @@ export const authService = {
         await commitCurrentBatch();
       }
     }
-
-    const audit = buildAuditEventDoc({
-      requestId: targetUid,
-      actorUid: auth.currentUser!.uid,
-      actorRole: 'HOD',
-      actorName: hodName,
-      action: params.expectedRole === 'STUDENT' ? 'STUDENT_PURGED' : 'TG_PURGED',
-      metadata: {
-        targetUid,
-        targetRole: params.expectedRole,
-        targetName,
-        targetLoginId,
-        purgedFirestoreDocs: allRefs.length,
-      },
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-    opCount += 1;
 
     await commitCurrentBatch();
 
@@ -2573,6 +2816,7 @@ export const authService = {
         'Portal records purged; could not reach backend server to finalize credential removal.';
     }
 
+    clearHodSessionCaches();
     return {
       targetUid,
       targetName,
@@ -2932,23 +3176,6 @@ export const authService = {
         }
       }
 
-      const audit = buildAuditEventDoc({
-        requestId: cleanBatchId,
-        actorUid: auth.currentUser!.uid,
-        actorRole: 'HOD',
-        actorName: hodName,
-        action: 'BATCH_PURGED',
-        metadata: {
-          batchId: cleanBatchId,
-          batchName,
-          purgedStudentsCount: finalUidList.length,
-          purgedRequestsCount: purgedRequestIds.size,
-          purgedFirestoreDocs: allDeleteRefs.length,
-        },
-      });
-      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-      opCount += 1;
-
       await commitCurrentBatch();
     } catch (error) {
       if (!clientPermissionError) {
@@ -2958,6 +3185,7 @@ export const authService = {
       try {
         const fallback = await invokeServerBatchPurge(true);
         if (fallback.serverPurgeCompleted) {
+          clearHodSessionCaches();
           return {
             batchId: cleanBatchId,
             batchName,
@@ -2993,6 +3221,7 @@ export const authService = {
         'Portal records purged; could not reach backend server to finalize credential removal.';
     }
 
+    clearHodSessionCaches();
     return {
       batchId: cleanBatchId,
       batchName,
@@ -3248,21 +3477,6 @@ export const authService = {
         }
       }
 
-      const audit = buildAuditEventDoc({
-        requestId: 'ALL_TGS',
-        actorUid: hodUid,
-        actorRole: 'HOD',
-        actorName: hodName,
-        action: 'ALL_TGS_PURGED',
-        metadata: {
-          purgedTgsCount: finalUidList.length,
-          purgedPendingRequestsCount: purgedPendingRequestIds.size,
-          purgedFirestoreDocs: allDeleteRefs.length,
-        },
-      });
-      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-      opCount += 1;
-
       await commitCurrentBatch();
     } catch (error) {
       if (!clientPermissionError) {
@@ -3272,6 +3486,7 @@ export const authService = {
       try {
         const fallback = await invokeServerTgPurge(true);
         if (fallback.serverPurgeCompleted) {
+          clearHodSessionCaches();
           return {
             purgedTgsCount: fallback.serverTgsCount,
             purgedPendingRequestsCount: fallback.serverPendingRequestsCount,
@@ -3303,6 +3518,7 @@ export const authService = {
         'Portal records purged; could not reach backend server to finalize credential removal.';
     }
 
+    clearHodSessionCaches();
     return {
       purgedTgsCount: finalUidList.length,
       purgedPendingRequestsCount: purgedPendingRequestIds.size,
@@ -3360,45 +3576,29 @@ export const authService = {
         throw authErr;
       }
 
+      const guardUid = cred.user.uid;
       createdAuthUser = cred.user;
       await updateProfile(cred.user, { displayName: cleanFullName }).catch(() => {});
 
-      const guardUid = cred.user.uid;
-      const batch = writeBatch(db);
-      batch.set(doc(db, USERS_COL, guardUid), {
-        uid: guardUid,
-        loginId: cleanEmail,
-        role: 'GUARD',
-        displayName: cleanFullName,
-        accountStatus: 'ACTIVE',
-        profileCompleted: true,
-        mustChangePassword: false,
-        createdBy: hodSession.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      const audit = buildAuditEventDoc({
-        requestId: guardUid,
-        actorUid: hodSession.uid,
-        actorRole: 'HOD',
-        actorName: hodSession.displayName,
-        action: 'GUARD_CREATED',
-        metadata: {
-          guardUid,
-          guardName: cleanFullName,
-          guardEmail: cleanEmail,
-        },
-      });
-      batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-
       try {
-        await batch.commit();
+        await setDoc(doc(db, USERS_COL, guardUid), {
+          uid: guardUid,
+          loginId: cleanEmail,
+          role: 'GUARD',
+          displayName: cleanFullName,
+          accountStatus: 'ACTIVE',
+          profileCompleted: true,
+          mustChangePassword: false,
+          createdBy: hodSession.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       } catch (dbErr) {
         await deleteUser(cred.user).catch(() => {});
         handleFirestoreError(dbErr, OperationType.CREATE, `${USERS_COL}/${guardUid}`);
       }
 
+      clearHodSessionCaches();
       return { uid: guardUid, email: cleanEmail, fullName: cleanFullName };
     } finally {
       if (createdAuthUser || secondaryAuth.currentUser) {
@@ -3418,28 +3618,12 @@ export const authService = {
       throw new Error('Invalid security guard account.');
     }
 
-    const batch = writeBatch(db);
-    batch.update(doc(db, USERS_COL, guardUid), {
-      accountStatus: params.nextStatus,
-      updatedAt: serverTimestamp(),
-    });
-
-    const audit = buildAuditEventDoc({
-      requestId: guardUid,
-      actorUid: hodSession.uid,
-      actorRole: 'HOD',
-      actorName: hodSession.displayName,
-      action: 'GUARD_STATUS_CHANGED',
-      metadata: {
-        guardUid,
-        guardName: params.guardName.trim().slice(0, 100),
-        nextStatus: params.nextStatus,
-      },
-    });
-    batch.set(doc(db, AUDIT_COL, audit.id), audit.payload);
-
     try {
-      await batch.commit();
+      await updateDoc(doc(db, USERS_COL, guardUid), {
+        accountStatus: params.nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      clearHodSessionCaches();
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `${USERS_COL}/${guardUid}`);
     }

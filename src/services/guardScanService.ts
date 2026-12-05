@@ -1,16 +1,16 @@
 import {
   collection,
   doc,
+  getDocs,
   limit,
-  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   setDoc,
-  Unsubscribe,
 } from 'firebase/firestore';
 import {
   db,
+  handleFirestoreError,
   logFirestoreError,
   OperationType,
   timestampToMillis,
@@ -34,9 +34,11 @@ const GATE_SCANS_COL = 'gateScans';
 // Session-local memory of verified pass timestamps so re-scans display
 // "Previously scanned at <time>" without requiring read access on gateScans.
 const sessionScanTimestamps = new Map<string, number>();
+let cachedHodGateScans: GateScanRecord[] | null = null;
 
 export function clearGuardScanSessionCache(): void {
   sessionScanTimestamps.clear();
+  cachedHodGateScans = null;
 }
 
 export interface GuardVerificationOutcome {
@@ -85,18 +87,11 @@ export const guardScanService = {
   }): Promise<GuardVerificationOutcome> {
     const parsed = parseGatePassQrPayload(params.rawQrText);
     if (!parsed.valid) {
-      const scanRecordWritten = await writeGateScanRecord({
-        requestId: 'INVALID_QR',
-        guardUid: params.guardUid,
-        guardName: params.guardName,
-        result: 'REJECTED',
-        reason: parsed.reason,
-      });
       return {
         result: 'REJECTED',
         reason: parsed.reason,
         requestId: 'INVALID_QR',
-        scanRecordWritten,
+        scanRecordWritten: false,
       };
     }
 
@@ -113,52 +108,29 @@ export const guardScanService = {
     } catch (error) {
       logFirestoreError(error, OperationType.GET, `gatePassRequests/${requestId}`);
       const reason = 'Unable to verify pass record. Access denied or pass unavailable.';
-      const scanRecordWritten = await writeGateScanRecord({
-        requestId,
-        guardUid: params.guardUid,
-        guardName: params.guardName,
-        result: 'REJECTED',
-        reason,
-      });
       return {
         result: 'REJECTED',
         reason,
         requestId,
-        scanRecordWritten,
+        scanRecordWritten: false,
       };
     }
 
     if (!pass) {
-      const reason = 'Gate pass record not found.';
-      const scanRecordWritten = await writeGateScanRecord({
-        requestId,
-        guardUid: params.guardUid,
-        guardName: params.guardName,
-        result: 'REJECTED',
-        reason,
-      });
       return {
         result: 'REJECTED',
-        reason,
+        reason: 'Gate pass record not found.',
         requestId,
-        scanRecordWritten,
+        scanRecordWritten: false,
       };
     }
 
     if (!pass.qrNonce || !constantTimeHexEqual(pass.qrNonce, qrNonce)) {
-      const reason = 'Invalid QR security token. Do not allow.';
-      const scanRecordWritten = await writeGateScanRecord({
-        requestId,
-        guardUid: params.guardUid,
-        guardName: params.guardName,
-        result: 'REJECTED',
-        reason,
-      });
       return {
         result: 'REJECTED',
-        reason,
+        reason: 'Invalid QR security token. Do not allow.',
         requestId,
-        scanRecordWritten,
+        scanRecordWritten: false,
       };
     }
 
@@ -169,18 +141,11 @@ export const guardScanService = {
           : pass.status === 'REJECTED_TG' || pass.status === 'REJECTED_HOD'
             ? 'Pass rejected'
             : 'Pass not approved';
-      const scanRecordWritten = await writeGateScanRecord({
-        requestId,
-        guardUid: params.guardUid,
-        guardName: params.guardName,
-        result: 'REJECTED',
-        reason,
-      });
       return {
         result: 'REJECTED',
         reason,
         requestId,
-        scanRecordWritten,
+        scanRecordWritten: false,
       };
     }
 
@@ -193,19 +158,11 @@ export const guardScanService = {
           : 0;
 
     if (!expiresAt || nowMs >= expiresAt) {
-      const reason = 'PASS EXPIRED';
-      const scanRecordWritten = await writeGateScanRecord({
-        requestId,
-        guardUid: params.guardUid,
-        guardName: params.guardName,
-        result: 'REJECTED',
-        reason,
-      });
       return {
         result: 'REJECTED',
-        reason,
+        reason: 'PASS EXPIRED',
         requestId,
-        scanRecordWritten,
+        scanRecordWritten: false,
       };
     }
 
@@ -221,6 +178,10 @@ export const guardScanService = {
       reason: 'Active gate pass verified',
     });
 
+    if (scanRecordWritten) {
+      cachedHodGateScans = null;
+    }
+
     return {
       result: 'VERIFIED',
       reason: 'Active gate pass verified',
@@ -231,33 +192,39 @@ export const guardScanService = {
     };
   },
 
-  subscribeGateScansForHOD(callback: (scans: GateScanRecord[]) => void): Unsubscribe {
+  async fetchRecentGateScansForHOD(
+    maxCount = 50,
+    forceRefresh = false
+  ): Promise<GateScanRecord[]> {
+    if (!forceRefresh && cachedHodGateScans !== null) {
+      return cachedHodGateScans;
+    }
+
     const q = query(
       collection(db, GATE_SCANS_COL),
       orderBy('scannedAt', 'desc'),
-      limit(150)
+      limit(Math.min(Math.max(maxCount, 1), 100))
     );
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list: GateScanRecord[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            requestId: String(data.requestId || ''),
-            guardUid: String(data.guardUid || ''),
-            guardName: String(data.guardName || 'Security Guard'),
-            result: data.result === 'VERIFIED' ? 'VERIFIED' : 'REJECTED',
-            reason: String(data.reason || ''),
-            scannedAt: timestampToMillis(data.scannedAt),
-          };
-        });
-        list.sort((a, b) => b.scannedAt - a.scannedAt);
-        callback(list);
-      },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, GATE_SCANS_COL);
-      }
-    );
+
+    try {
+      const snapshot = await getDocs(q);
+      const list: GateScanRecord[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          requestId: String(data.requestId || ''),
+          guardUid: String(data.guardUid || ''),
+          guardName: String(data.guardName || 'Security Guard'),
+          result: data.result === 'VERIFIED' ? 'VERIFIED' : 'REJECTED',
+          reason: String(data.reason || ''),
+          scannedAt: timestampToMillis(data.scannedAt),
+        };
+      });
+      list.sort((a, b) => b.scannedAt - a.scannedAt);
+      cachedHodGateScans = list;
+      return list;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, GATE_SCANS_COL);
+    }
   },
 };

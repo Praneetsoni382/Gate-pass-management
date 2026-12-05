@@ -131,7 +131,7 @@ describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
     );
   });
 
-  it('enforces strict state machine, ghost-field prevention (hasOnly), and immutable audit logs', () => {
+  it('enforces strict state machine, ghost-field prevention (hasOnly), and complete audit collection lockdown', () => {
     expect(rulesText).toContain('data.keys().hasOnly([');
     expect(rulesText).toContain("incoming().status in ['PENDING', 'CLAIMED']");
     expect(rulesText).toContain("incoming().status == 'PENDING_TG'");
@@ -139,19 +139,34 @@ describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
     expect(rulesText).toContain("incoming().status == 'APPROVED_ACTIVE'");
     expect(rulesText).toContain("incoming().status == 'EXPIRED'");
     expect(rulesText).toMatch(
-      /match \/gatePassAuditEvents\/\{eventId\}[\s\S]*allow update, delete: if false;/
+      /match \/gatePassAuditEvents\/\{eventId\}\s*\{\s*allow read, write: if false;\s*\}/
     );
   });
 
-  it('covers all 18 blueprint Firestore collections inside firestore.rules and disables indexing on photo payloads', () => {
+  it('covers all 17 blueprint Firestore collections inside firestore.rules, removes audit helpers, and hardens notifications/preferences', () => {
     const collections = Object.keys(blueprint.firestore).map((p) => p.split('/')[1]);
-    expect(collections.length).toBe(18);
+    expect(collections.length).toBe(17);
     expect(collections).toContain('studentPhotoVersions');
     expect(collections).toContain('gateScans');
+    expect(collections).not.toContain('gatePassAuditEvents');
+    expect(blueprint.entities.AuditEvent).toBeUndefined();
     for (const col of collections) {
       expect(rulesText).toContain(`match /${col}/`);
     }
     expect(rulesText).not.toContain('recoveryVerificationTokens');
+
+    // Applied rules completely lock down gatePassAuditEvents, enforce existing().read == false, and enforce 2s preference cooldown
+    expect(rulesText).toMatch(
+      /match \/gatePassAuditEvents\/\{eventId\}\s*\{\s*allow read, write: if false;\s*\}/
+    );
+    expect(rulesText).not.toContain('isValidAuditEvent');
+    expect(rulesText).not.toContain('isValidAuditActionForRole');
+    expect(rulesText).toMatch(
+      /match \/notifications\/\{notificationId\}[\s\S]*existing\(\)\.read == false/
+    );
+    expect(rulesText).toMatch(
+      /match \/notificationPreferences\/\{uid\}[\s\S]*request\.time >= existing\(\)\.updatedAt \+ duration\.value\(2, 's'\)/
+    );
 
     const indexesConfig = JSON.parse(
       fs.readFileSync(path.join(rootDir, 'firestore.indexes.json'), 'utf8')
@@ -1006,7 +1021,7 @@ describe('10. Onboarding Draft Persistence, Privacy Cleanups, HOD/TG History & T
 });
 
 describe('11. Hardened Authorization Contracts, Storage Privacy & Atomic Transition Invariants', () => {
-  it('enforces active-account checks, student identity binding, and role-scoped audit integrity in firestore.rules', () => {
+  it('enforces active-account checks and student identity binding in firestore.rules without audit helpers', () => {
     expect(rulesText).toContain('function isActiveUser()');
     expect(rulesText).toContain('(!hasUserDoc() || getUserData().accountStatus == \'ACTIVE\')');
     expect(rulesText).toContain('function requestMatchesStudentProfile(reqData, stuProfile, tgDir)');
@@ -1015,8 +1030,7 @@ describe('11. Hardened Authorization Contracts, Storage Privacy & Atomic Transit
     expect(rulesText).toContain('incoming().batchName == getBatchData(incoming().batchId).name');
     expect(rulesText).toContain('incoming().assignedTgName == getTgDirectory(incoming().assignedTgUid).fullName');
     expect(rulesText).toContain('^GP[0-9]{4}-([0-9]{5}|[A-Z0-9]{8,12})$');
-    expect(rulesText).toContain('function isValidAuditActionForRole(data)');
-    expect(rulesText).toContain('data.actorRole == getUserData().role');
+    expect(rulesText).not.toContain('isValidAuditActionForRole');
   });
 
   it('locks down Storage profile photographs to owner/HOD with strict MIME type, size, and delete denial', () => {
@@ -1051,12 +1065,11 @@ describe('11. Hardened Authorization Contracts, Storage Privacy & Atomic Transit
 });
 
 describe('12. HOD One-Go Academic Batch + All Students Permanent Purge Contract', () => {
-  it('permits HOD-only batch deletion and BATCH_PURGED audit action across rules & blueprint', () => {
+  it('permits HOD-only batch deletion and BATCH_PURGE rate-limit scope across rules & blueprint without audit entity', () => {
     expect(rulesText).toMatch(
       /match \/batches\/\{batchId\}[\s\S]*allow delete: if isHOD\(\) && isValidId\(batchId\);/
     );
-    expect(rulesText).toContain("'BATCH_PURGED'");
-    expect(blueprint.entities.AuditEvent.properties.action.enum).toContain('BATCH_PURGED');
+    expect(blueprint.entities.AuditEvent).toBeUndefined();
     expect(blueprint.entities.RecoveryRateLimit.properties.scope.enum).toContain('BATCH_PURGE');
   });
 
@@ -1149,7 +1162,6 @@ describe('13. Null-Resource Get Guards & Sanitized User Error Formatting', () =>
       /match \/studentProfiles\/\{uid\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.assignedTgUid == request\.auth\.uid\)/,
       /match \/studentRequestLocks\/\{uid\}[\s\S]*allow get:[\s\S]*isHOD\(\)[\s\S]*\(resource == null \|\| existing\(\)\.tgUid == request\.auth\.uid\)/,
       /match \/gatePassRequests\/\{requestId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.studentUid == request\.auth\.uid\)[\s\S]*\(resource == null \|\| existing\(\)\.tgUid == request\.auth\.uid\)/,
-      /match \/gatePassAuditEvents\/\{eventId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.actorUid == request\.auth\.uid\)/,
       /match \/notificationDevices\/\{deviceDocId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.userId == request\.auth\.uid\)/,
       /match \/notifications\/\{notificationId\}[\s\S]*allow get:[\s\S]*\(resource == null \|\| existing\(\)\.recipientUserId == request\.auth\.uid\)/,
     ];
@@ -1180,7 +1192,15 @@ describe('13. Null-Resource Get Guards & Sanitized User Error Formatting', () =>
 
     expect(formatUserErrorMessage(new Error('REAUTH_REQUIRED'))).toBe('REAUTH_REQUIRED');
     expect(formatUserErrorMessage(new Error('The client is offline.'))).toContain('internet connection');
+    expect(formatUserErrorMessage({ code: 'resource-exhausted' }, 'Safe fallback')).toBe(
+      'Service is busy, try again later.'
+    );
     expect(formatUserErrorMessage(new Error('{"unexpected":"json"}'), 'Safe fallback')).toBe('Safe fallback');
+
+    const { isResourceExhaustedError } = await import('./src/firebase');
+    expect(isResourceExhaustedError({ code: 'resource-exhausted' })).toBe(true);
+    expect(isResourceExhaustedError(new Error('Quota exceeded on Firestore'))).toBe(true);
+    expect(isResourceExhaustedError(new Error('Permission denied'))).toBe(false);
 
     const errorUtilText = fs.readFileSync(
       path.join(rootDir, 'src/utils/errorMessage.ts'),
@@ -1195,21 +1215,21 @@ describe('13. Null-Resource Get Guards & Sanitized User Error Formatting', () =>
 });
 
 describe('14. HOD One-Go Delete All Teacher Guardians (TGs) Permanent Purge Contract', () => {
-  it('syncs ALL_TGS_PURGED audit action and TG_BULK_PURGE scope across rules, types, blueprint, and server', () => {
+  it('syncs TG_BULK_PURGE scope across blueprint and server with audit types removed', () => {
     const typesText = fs.readFileSync(path.join(rootDir, 'src/types/index.ts'), 'utf8');
     const adminFirebaseText = fs.readFileSync(
       path.join(rootDir, 'server/adminFirebase.ts'),
       'utf8'
     );
 
-    expect(rulesText).toContain("'ALL_TGS_PURGED'");
-    expect(typesText).toContain("'ALL_TGS_PURGED'");
-    expect(blueprint.entities.AuditEvent.properties.action.enum).toContain('ALL_TGS_PURGED');
+    expect(typesText).not.toContain('AuditAction');
+    expect(typesText).not.toContain("'ALL_TGS_PURGED'");
+    expect(blueprint.entities.AuditEvent).toBeUndefined();
     expect(blueprint.entities.RecoveryRateLimit.properties.scope.enum).toContain('TG_BULK_PURGE');
     expect(adminFirebaseText).toContain("'TG_BULK_PURGE'");
   });
 
-  it('wires purgeAllTGsByHOD, backend bulk TG purge endpoint, and Delete All TGs confirmation modal', () => {
+  it('wires purgeAllTGsByHOD, backend bulk TG purge endpoint, and Delete All TGs confirmation modal without audit writes', () => {
     const authServiceText = fs.readFileSync(
       path.join(rootDir, 'src/services/authService.ts'),
       'utf8'
@@ -1229,12 +1249,12 @@ describe('14. HOD One-Go Delete All Teacher Guardians (TGs) Permanent Purge Cont
 
     expect(authServiceText).toContain('async purgeAllTGsByHOD(');
     expect(authServiceText).toContain('/api/recovery/purge-all-tgs-auth-users');
-    expect(authServiceText).toContain("action: 'ALL_TGS_PURGED'");
+    expect(authServiceText).not.toContain('gatePassAuditEvents');
 
     expect(serverRecoveryText).toContain("router.post('/purge-all-tgs-auth-users'");
     expect(serverRecoveryText).toContain("role === 'TG'");
     expect(serverRecoveryText).toContain('/@tg\\.com$/i');
-    expect(serverRecoveryText).toContain("action: 'ALL_TGS_PURGED'");
+    expect(serverRecoveryText).not.toContain('gatePassAuditEvents');
 
     expect(tgsViewText).toContain('authService.purgeAllTGsByHOD()');
     expect(tgsViewText).toContain('Delete All TGs');
@@ -1344,9 +1364,7 @@ describe('15. Guard Role, QR Nonce Integrity & Gate Scan Security Contracts', ()
     const typesText = fs.readFileSync(path.join(rootDir, 'src/types/index.ts'), 'utf8');
 
     expect(typesText).toContain("'GUARD'");
-    expect(typesText).toContain("'GUARD_CREATED'");
-    expect(typesText).toContain("'GUARD_STATUS_CHANGED'");
-    expect(typesText).toContain("'GUARD_PASSWORD_RESET'");
+    expect(typesText).toContain('export interface GateScanRecord');
 
     // Rules checks for Guard role & strict isolation
     expect(rulesText).toContain('function isGuard()');

@@ -20,9 +20,9 @@ All direct browser access to Cloud Firestore is governed by `/firestore.rules`, 
    - Supports both direct AI Studio preview redirect (`?recoveryVerify=1&...` with automatic fallback to `FIREBASE_AUTH_DOMAIN` if preview host isn't yet in Authorized Domains) and pasting the inbox verification link directly in the modal.
    - Immediately removes temporary newly-created shadow Auth users (`deleteUser`) and signs out `getRecoveryAuth()`.
 7. **Account-Enumeration-Safe Password Recovery & Token Revocation:**
-   - `POST /api/recovery/forgot-password` returns a generic acceptance message regardless of account existence, inactive status, or unverified recovery status, logging eligible requests and `INVALID_RECOVERY_ATTEMPT` events to `gatePassAuditEvents`.
+   - `POST /api/recovery/forgot-password` returns a generic acceptance message regardless of account existence, inactive status, or unverified recovery status.
    - Generates Firebase Auth password reset tokens against the user's institutional `loginId` (`adminAuth.generatePasswordResetLink`) and delivers the `?mode=resetPassword&oobCode=...` link exclusively to the verified personal `recoveryEmail`.
-   - `POST /api/recovery/confirm-reset` confirms the reset via Firebase Identity Toolkit, calls `adminAuth.revokeRefreshTokens(uid)`, and records `PASSWORD_RESET_COMPLETED`.
+   - `POST /api/recovery/confirm-reset` confirms the reset via Firebase Identity Toolkit and calls `adminAuth.revokeRefreshTokens(uid)`.
 8. **Security Guard Role & Cryptographic QR Pass Verification:**
    - `isGuard()` permits active `GUARD` accounts to read (`allow get` only; `allow list` denied) single `gatePassRequests/{requestId}` documents and `studentPhotoVersions/{photoVersionId}` only when tied to an `APPROVED_ACTIVE` pass (`isGuardPhotoForActivePass`), preventing roster or profile enumeration.
    - HOD final approval (`PENDING_HOD` → `APPROVED_ACTIVE`) atomically sets a once-written 128-bit hex `qrNonce` (`^[a-f0-9]{32}$`), verified via strict `GP1.<requestId>.<qrNonce>` parsing, constant-time hex comparison, and server-synced 30-minute expiry validation (`serverTime.ts`).

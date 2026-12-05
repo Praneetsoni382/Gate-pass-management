@@ -23,7 +23,6 @@ import {
   timestampToMillis,
 } from '../firebase';
 import { GatePassRequest, UserRole } from '../types';
-import { buildAuditEventDoc } from './auditService';
 import { pushService } from './pushService';
 import {
   getEstimatedServerNow,
@@ -37,7 +36,6 @@ const REQUESTS_COL = 'gatePassRequests';
 const LOCKS_COL = 'studentRequestLocks';
 const PROFILES_COL = 'studentProfiles';
 const TG_DIR_COL = 'tgDirectory';
-const AUDIT_COL = 'gatePassAuditEvents';
 export const PASS_VALIDITY_MS = 30 * 60 * 1000;
 export const EXPIRY_SAFETY_BUFFER_MS = 6000;
 const inFlightExpireMap = new Map<string, Promise<boolean>>();
@@ -244,7 +242,7 @@ export const passService = {
         colRef,
         where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE'])
       );
-      const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(100));
+      const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(25));
 
       const unsubActive = onSnapshot(
         activeQ,
@@ -282,8 +280,8 @@ export const passService = {
 
     const q =
       role === 'TG'
-        ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(100))
-        : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(30));
+        ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(30))
+        : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(10));
 
     return onSnapshot(
       q,
@@ -458,7 +456,6 @@ export const passService = {
     }
 
     let createdPassNo = '';
-    let createdAuditId = '';
     let transactionStage = 'starting request transaction';
     let createdRequestPayload: GatePassRequest | undefined;
 
@@ -546,10 +543,10 @@ export const passService = {
           updatedAt: serverTimestamp(),
         };
 
-        // Firestore evaluates the security rules for all three writes at commit.
+        // Firestore evaluates the security rules for all writes at commit.
         // Keep the stage and all document paths in the error context because a
         // permission-denied response does not identify which write was rejected.
-        transactionStage = 'committing gate pass request, student lock, and audit event';
+        transactionStage = 'committing gate pass request and student lock';
         tx.set(reqRef, reqPayload);
         tx.set(lockRef, {
           studentUid: data.studentUid,
@@ -559,18 +556,6 @@ export const passService = {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-
-        const audit = buildAuditEventDoc({
-          requestId: candidateNo,
-          actorUid: data.studentUid,
-          actorRole: 'STUDENT',
-          actorName: authoritativeStudentName || 'Student',
-          action: 'REQUEST_CREATED',
-          toStatus: 'PENDING_TG',
-          metadata: { reason: cleanReason, assignedTg: authoritativeTgName },
-        });
-        createdAuditId = audit.id;
-        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
 
         createdPassNo = candidateNo;
         createdRequestPayload = {
@@ -586,7 +571,6 @@ export const passService = {
       const transactionPaths = [
         `${REQUESTS_COL}/${createdPassNo || 'generated-during-transaction'}`,
         `${LOCKS_COL}/${data.studentUid}`,
-        `${AUDIT_COL}/${createdAuditId || 'generated-during-transaction'}`,
       ].join(', ');
       console.error('[GatePass Request] Atomic transaction failed.', {
         stage: transactionStage,
@@ -619,8 +603,8 @@ export const passService = {
     requestId: string,
     studentUid: string,
     tgUid: string,
-    tgName: string,
-    studentName: string
+    _tgName: string,
+    _studentName: string
   ): Promise<void> {
     const reqRef = doc(db, REQUESTS_COL, requestId);
     const lockRef = doc(db, LOCKS_COL, studentUid);
@@ -651,20 +635,6 @@ export const passService = {
             updatedAt: now,
           });
         }
-
-        const cleanTgActorName =
-          (tgName || '').trim().slice(0, 100) || 'Teacher Guardian';
-        const audit = buildAuditEventDoc({
-          requestId,
-          actorUid: tgUid,
-          actorRole: 'TG',
-          actorName: cleanTgActorName,
-          action: 'TG_APPROVED',
-          fromStatus: 'PENDING_TG',
-          toStatus: 'PENDING_HOD',
-          metadata: { studentName },
-        });
-        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
       });
     } catch (error) {
       if (error instanceof RequestRejectedError) {
@@ -681,7 +651,7 @@ export const passService = {
     studentUid: string,
     hodUid: string,
     hodName: string,
-    studentName: string
+    _studentName: string
   ): Promise<void> {
     const reqRef = doc(db, REQUESTS_COL, requestId);
     const lockRef = doc(db, LOCKS_COL, studentUid);
@@ -715,18 +685,6 @@ export const passService = {
             updatedAt: now,
           });
         }
-
-        const audit = buildAuditEventDoc({
-          requestId,
-          actorUid: hodUid,
-          actorRole: 'HOD',
-          actorName: cleanHodName,
-          action: 'HOD_APPROVED',
-          fromStatus: 'PENDING_HOD',
-          toStatus: 'APPROVED_ACTIVE',
-          metadata: { studentName, validityMinutes: 30 },
-        });
-        tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
       });
 
       const refreshed = await getDoc(reqRef).catch(() => null);
@@ -749,9 +707,9 @@ export const passService = {
   async expirePass(
     requestId: string,
     studentUid: string,
-    actorUid: string,
-    actorRole: UserRole,
-    actorName: string,
+    _actorUid: string,
+    _actorRole: UserRole,
+    _actorName: string,
     options?: { safetyBufferMs?: number }
   ): Promise<boolean> {
     const existingInFlight = inFlightExpireMap.get(requestId);
@@ -770,9 +728,8 @@ export const passService = {
           : EXPIRY_SAFETY_BUFFER_MS;
       const reqRef = doc(db, REQUESTS_COL, requestId);
       const lockRef = doc(db, LOCKS_COL, studentUid);
-      const cleanExpireActorName = (actorName || '').trim().slice(0, 100) || 'Portal User';
 
-      const runExpireTx = async (deterministicAuditId: string): Promise<boolean> => {
+      const runExpireTx = async (): Promise<boolean> => {
         let txTransitioned = false;
         await runTransaction(db, async (tx) => {
           const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
@@ -809,24 +766,13 @@ export const passService = {
             tx.delete(lockRef);
           }
 
-          const audit = buildAuditEventDoc({
-            deterministicId: deterministicAuditId,
-            requestId,
-            actorUid,
-            actorRole,
-            actorName: cleanExpireActorName,
-            action: 'PASS_EXPIRED',
-            fromStatus: 'APPROVED_ACTIVE',
-            toStatus: 'EXPIRED',
-          });
-          tx.set(doc(db, AUDIT_COL, audit.id), audit.payload);
           txTransitioned = true;
         });
         return txTransitioned;
       };
 
       try {
-        return await runExpireTx(`audit_expire_${requestId}`);
+        return await runExpireTx();
       } catch (error) {
         const errCode =
           error && typeof error === 'object' && 'code' in error
@@ -836,8 +782,7 @@ export const passService = {
           await syncServerTimeOffset(true);
           await new Promise((r) => setTimeout(r, 1200));
           try {
-            const rand = crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
-            return await runExpireTx(`audit_expire_${requestId}_${rand}`);
+            return await runExpireTx();
           } catch (retryErr) {
             logFirestoreError(retryErr, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
             return false;

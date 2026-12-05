@@ -43,6 +43,9 @@ interface StudentDashboardShellProps {
   onChangeStudentTab: (tab: StudentTab) => void;
   onOpenSetupProfile: () => void;
   onOpenCreateRequest: () => void;
+  hasMoreHistory?: boolean;
+  loadingMoreHistory?: boolean;
+  onLoadMoreHistory?: () => void;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
 }
@@ -63,6 +66,9 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
   onChangeStudentTab,
   onOpenSetupProfile,
   onOpenCreateRequest,
+  hasMoreHistory = false,
+  loadingMoreHistory = false,
+  onLoadMoreHistory,
   notificationBell,
   notificationBanner,
 }) => {
@@ -750,6 +756,18 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                         </div>
                       );
                     })}
+                    {hasMoreHistory && onLoadMoreHistory && (
+                      <div className="pt-2 flex justify-center">
+                        <button
+                          type="button"
+                          disabled={loadingMoreHistory}
+                          onClick={onLoadMoreHistory}
+                          className="min-h-[40px] px-4 py-2 rounded-xl border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[#0b235a] text-xs font-extrabold disabled:opacity-50"
+                        >
+                          {loadingMoreHistory ? 'Loading Older Requests…' : 'Load Older Requests'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

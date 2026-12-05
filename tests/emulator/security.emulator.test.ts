@@ -467,7 +467,9 @@ describe.skipIf(!hasEmulator)(
         })
       );
 
-      // Attack: Student cannot forge TG_APPROVED / HOD_APPROVED audit event
+      // Attack: Client reads and writes to gatePassAuditEvents are completely denied
+      await assertFails(getDoc(doc(stu1Db, 'gatePassAuditEvents', 'audit_fake_1')));
+      await assertFails(getDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_fake_1')));
       await assertFails(
         setDoc(doc(stu1Db, 'gatePassAuditEvents', 'audit_fake_1'), {
           id: 'audit_fake_1',
@@ -479,8 +481,19 @@ describe.skipIf(!hasEmulator)(
           timestamp: serverTimestamp(),
         })
       );
+      await assertFails(
+        setDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_fake_hod'), {
+          id: 'audit_fake_hod',
+          requestId: passId,
+          actorUid: HOD_UID,
+          actorRole: 'HOD',
+          actorName: 'Dr. HOD Admin',
+          action: 'HOD_APPROVED',
+          timestamp: serverTimestamp(),
+        })
+      );
 
-      // Legitimate Student Atomic Transaction: Request + Lock + Audit succeed together
+      // Legitimate Student Atomic Transaction: Request + Lock succeed together (zero audit writes)
       await assertSucceeds(
         runTransaction(stu1Db, async (tx) => {
           tx.set(doc(stu1Db, 'gatePassRequests', passId), {
@@ -507,17 +520,6 @@ describe.skipIf(!hasEmulator)(
             tgUid: TG1_UID,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          });
-          tx.set(doc(stu1Db, 'gatePassAuditEvents', 'audit_req_1'), {
-            id: 'audit_req_1',
-            requestId: passId,
-            actorUid: STU1_UID,
-            actorRole: 'STUDENT',
-            actorName: 'Aarav Patel',
-            action: 'REQUEST_CREATED',
-            fromStatus: '',
-            toStatus: 'PENDING_TG',
-            timestamp: serverTimestamp(),
           });
         })
       );
@@ -589,17 +591,6 @@ describe.skipIf(!hasEmulator)(
             status: 'PENDING_HOD',
             updatedAt: serverTimestamp(),
           });
-          tx.set(doc(tg1Db, 'gatePassAuditEvents', 'audit_tg_1'), {
-            id: 'audit_tg_1',
-            requestId: passId,
-            actorUid: TG1_UID,
-            actorRole: 'TG',
-            actorName: 'Prof. Sharma',
-            action: 'TG_APPROVED',
-            fromStatus: 'PENDING_TG',
-            toStatus: 'PENDING_HOD',
-            timestamp: serverTimestamp(),
-          });
         })
       );
 
@@ -640,17 +631,6 @@ describe.skipIf(!hasEmulator)(
             passActivatedAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-          tx.set(doc(hodDb, 'gatePassAuditEvents', 'audit_hod_1'), {
-            id: 'audit_hod_1',
-            requestId: passId,
-            actorUid: HOD_UID,
-            actorRole: 'HOD',
-            actorName: 'Dr. HOD Admin',
-            action: 'HOD_APPROVED',
-            fromStatus: 'PENDING_HOD',
-            toStatus: 'APPROVED_ACTIVE',
-            timestamp: serverTimestamp(),
-          });
         })
       );
 
@@ -681,21 +661,10 @@ describe.skipIf(!hasEmulator)(
             updatedAt: serverTimestamp(),
           });
           tx.delete(doc(stu1Db, 'studentRequestLocks', STU1_UID));
-          tx.set(doc(stu1Db, 'gatePassAuditEvents', 'audit_exp_1'), {
-            id: 'audit_exp_1',
-            requestId: passId,
-            actorUid: STU1_UID,
-            actorRole: 'STUDENT',
-            actorName: 'Aarav Patel',
-            action: 'PASS_EXPIRED',
-            fromStatus: 'APPROVED_ACTIVE',
-            toStatus: 'EXPIRED',
-            timestamp: serverTimestamp(),
-          });
         })
       );
 
-      // Audit logs remain strictly immutable
+      // Audit logs remain completely locked down (read, update, delete denied)
       await assertFails(updateDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_hod_1'), { action: 'REQUEST_CREATED' }));
       await assertFails(deleteDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_hod_1')));
     });

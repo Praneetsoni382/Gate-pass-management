@@ -126,11 +126,62 @@ export interface FirestoreErrorInfo {
   };
 }
 
+type ResourceExhaustedListener = (active: boolean) => void;
+const resourceExhaustedListeners = new Set<ResourceExhaustedListener>();
+let resourceExhaustedActive = false;
+
+export function isResourceExhaustedError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code.trim().toLowerCase()
+      : '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('resource exhausted') ||
+    msg.includes('quota exceeded')
+  );
+}
+
+export function reportResourceExhausted(): void {
+  resourceExhaustedActive = true;
+  resourceExhaustedListeners.forEach((cb) => {
+    try {
+      cb(true);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export function clearResourceExhausted(): void {
+  resourceExhaustedActive = false;
+  resourceExhaustedListeners.forEach((cb) => {
+    try {
+      cb(false);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export function subscribeResourceExhausted(cb: ResourceExhaustedListener): () => void {
+  resourceExhaustedListeners.add(cb);
+  cb(resourceExhaustedActive);
+  return () => {
+    resourceExhaustedListeners.delete(cb);
+  };
+}
+
 export function logFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): FirestoreErrorInfo {
+  if (isResourceExhaustedError(error)) {
+    reportResourceExhausted();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {

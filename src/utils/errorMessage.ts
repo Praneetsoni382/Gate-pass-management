@@ -114,6 +114,15 @@ export function formatUserErrorMessage(
   }
 
   if (
+    rawCode === 'resource-exhausted' ||
+    effectiveLower.includes('resource-exhausted') ||
+    effectiveLower.includes('resource exhausted') ||
+    effectiveLower.includes('quota exceeded')
+  ) {
+    return 'Service is busy, try again later.';
+  }
+
+  if (
     rawCode === 'unavailable' ||
     effectiveLower.includes('the client is offline') ||
     effectiveLower.includes('unavailable') ||

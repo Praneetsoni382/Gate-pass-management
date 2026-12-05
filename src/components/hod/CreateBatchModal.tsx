@@ -44,18 +44,20 @@ interface CreateBatchModalProps {
   isOpen: boolean;
   onClose: () => void;
   batches: AcademicBatch[];
-  existingUsers: UserAccount[];
+  existingUsers?: UserAccount[];
   hodUid: string;
   hodName: string;
+  onImportComplete?: () => void;
 }
 
 export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
   isOpen,
   onClose,
   batches,
-  existingUsers,
+  existingUsers = [],
   hodUid,
   hodName,
+  onImportComplete,
 }) => {
   const [selectedChoice, setSelectedChoice] = useState<'STUDENT' | 'TG' | null>(null);
   const [batchNumberInput, setBatchNumberInput] = useState<string>(batches[0]?.name || '2025-29');
@@ -275,6 +277,9 @@ export const CreateBatchModal: React.FC<CreateBatchModalProps> = ({
       setProvisionedRole(activeRole);
       setProvisionedCredentials(res.credentials);
       setFailedRecords(res.failed);
+      if (res.credentials.length > 0) {
+        onImportComplete?.();
+      }
     } catch (err: unknown) {
       setParseError(
         formatUserErrorMessage(err, 'Failed to provision institutional accounts.')

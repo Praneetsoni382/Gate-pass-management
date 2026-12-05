@@ -146,50 +146,6 @@ export interface GatePassRequest {
   qrNonce?: string;
 }
 
-export interface AuditEvent {
-  id: string;
-  requestId?: string;
-  actorUid: string;
-  actorRole: UserRole;
-  actorName: string;
-  action:
-    | 'ACCOUNT_PROVISIONED'
-    | 'PROVISIONING_FAILED'
-    | 'PASSWORD_CHANGED'
-    | 'HOD_PASSWORD_RESET'
-    | 'HOD_PROFILE_UPDATED'
-    | 'HOD_EMAIL_CHANGED'
-    | 'TG_DEACTIVATED'
-    | 'TG_DELETED'
-    | 'STUDENT_PURGED'
-    | 'TG_PURGED'
-    | 'ALL_TGS_PURGED'
-    | 'PROFILE_COMPLETED'
-    | 'RECOVERY_EMAIL_LINKED'
-    | 'RECOVERY_EMAIL_VERIFIED'
-    | 'PASSWORD_RESET_REQUESTED'
-    | 'PASSWORD_RESET_EMAIL_SENT'
-    | 'PASSWORD_RESET_COMPLETED'
-    | 'INVALID_RECOVERY_ATTEMPT'
-    | 'REQUEST_CREATED'
-    | 'TG_APPROVED'
-    | 'TG_REJECTED'
-    | 'HOD_APPROVED'
-    | 'HOD_REJECTED'
-    | 'PASS_EXPIRED'
-    | 'BATCH_CREATED'
-    | 'BATCH_ARCHIVED'
-    | 'BATCH_PURGED'
-    | 'CREDENTIALS_EXPORTED'
-    | 'GUARD_CREATED'
-    | 'GUARD_STATUS_CHANGED'
-    | 'GUARD_PASSWORD_RESET';
-  fromStatus?: GatePassStatus | string;
-  toStatus?: GatePassStatus | string;
-  timestamp: number;
-  metadata?: Record<string, unknown>;
-}
-
 export type GateScanResult = 'VERIFIED' | 'REJECTED';
 
 export interface GateScanRecord {

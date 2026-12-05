@@ -60,7 +60,7 @@ export const notificationService = {
       collection(db, NOTIFICATIONS_COL),
       where('recipientUserId', '==', uid),
       orderBy('createdAt', 'desc'),
-      limit(50)
+      limit(20)
     );
 
     return onSnapshot(

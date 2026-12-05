@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
+import { clearResourceExhausted, subscribeResourceExhausted } from './firebase';
 import { formatIST, formatISTWithSeconds } from './utils/date';
 import {
   getEstimatedServerNow,
@@ -13,17 +14,14 @@ import { getHodRequestDisplayStatus } from './utils/historyFilters';
 import { formatUserErrorMessage } from './utils/errorMessage';
 import {
   GatePassRequest,
-  GateScanRecord,
   UserAccount,
-  AccountInvite,
   StudentProfile,
   AcademicBatch,
   TGProfile,
-  AuditEvent,
   AppNotification,
   ForegroundToastItem,
 } from './types';
-import { authService, FIXED_HOD_EMAIL } from './services/authService';
+import { authService } from './services/authService';
 import {
   passService,
   getNextExpiryTriggerDelayMs,
@@ -31,8 +29,6 @@ import {
   isPassLogicallyExpired,
 } from './services/passService';
 import { batchService } from './services/batchService';
-import { auditService } from './services/auditService';
-import { guardScanService } from './services/guardScanService';
 import { notificationService } from './services/notificationService';
 import {
   getBrowserPermissionState,
@@ -75,24 +71,20 @@ export default function App() {
   const [requests, setRequests] = useState<GatePassRequest[]>([]);
   const [batches, setBatches] = useState<AcademicBatch[]>([]);
   const [tgs, setTgs] = useState<TGProfile[]>([]);
-  const [allUsers, setAllUsers] = useState<UserAccount[]>([]);
-  const [allInvites, setAllInvites] = useState<AccountInvite[]>([]);
-  const [allStudentProfiles, setAllStudentProfiles] = useState<StudentProfile[]>([]);
-  const [allTgProfiles, setAllTgProfiles] = useState<TGProfile[]>([]);
+  const [hodCounts, setHodCounts] = useState<{ totalStudents: number; totalTGs: number }>({
+    totalStudents: 0,
+    totalTGs: 0,
+  });
+  const [staleHodUsers, setStaleHodUsers] = useState<UserAccount[]>([]);
   const [tgStudents, setTgStudents] = useState<StudentProfile[]>([]);
   const [studentProfile, setStudentProfile] = useState<StudentProfile | null>(null);
   const [tgProfile, setTgProfile] = useState<TGProfile | null>(null);
-  const [auditLogs, setAuditLogs] = useState<AuditEvent[]>([]);
-  const [gateScans, setGateScans] = useState<GateScanRecord[]>([]);
   const [extraHistoryRequests, setExtraHistoryRequests] = useState<GatePassRequest[]>([]);
   const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
   const historyCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
-  const [extraAuditLogs, setExtraAuditLogs] = useState<AuditEvent[]>([]);
-  const [hasMoreLogs, setHasMoreLogs] = useState(true);
-  const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
-  const auditCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [resourceExhaustedBanner, setResourceExhaustedBanner] = useState(false);
 
   const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
@@ -329,14 +321,32 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  useEffect(() => {
+    return subscribeResourceExhausted(setResourceExhaustedBanner);
+  }, []);
+
+  const refreshHodSummary = useCallback(async () => {
+    try {
+      const [fetchedBatches, fetchedTgs, counts, staleHods] = await Promise.all([
+        batchService.fetchBatches(true),
+        authService.fetchTGDirectory(true),
+        authService.fetchHodDashboardCounts(true),
+        authService.fetchStaleHodUsers(true),
+      ]);
+      setBatches(fetchedBatches);
+      setTgs(fetchedTgs);
+      setHodCounts(counts);
+      setStaleHodUsers(staleHods);
+    } catch (err: unknown) {
+      setActionError(formatUserErrorMessage(err, 'Unable to load dashboard summary.'));
+    }
+  }, []);
+
   // ── Realtime Firestore listeners (attached ONLY when authenticated) ───────
   useEffect(() => {
     setExtraHistoryRequests([]);
     historyCursorRef.current = null;
     setHasMoreHistory(true);
-    setExtraAuditLogs([]);
-    auditCursorRef.current = null;
-    setHasMoreLogs(true);
     expiringIdsRef.current.clear();
     expiryBackoffRef.current.clear();
 
@@ -344,15 +354,11 @@ export default function App() {
       setRequests([]);
       setBatches([]);
       setTgs([]);
-      setAllUsers([]);
-      setAllInvites([]);
-      setAllStudentProfiles([]);
-      setAllTgProfiles([]);
+      setHodCounts({ totalStudents: 0, totalTGs: 0 });
+      setStaleHodUsers([]);
       setTgStudents([]);
       setStudentProfile(null);
       setTgProfile(null);
-      setAuditLogs([]);
-      setGateScans([]);
       setNotifications([]);
       setInspectPassTarget(null);
       setHighlightedRequestId(null);
@@ -366,16 +372,14 @@ export default function App() {
       setRequests([]);
       setBatches([]);
       setTgs([]);
-      setAuditLogs([]);
-      setGateScans([]);
+      setHodCounts({ totalStudents: 0, totalTGs: 0 });
+      setStaleHodUsers([]);
       setNotifications([]);
       return;
     }
 
+    let cancelled = false;
     const unsubs: Array<() => void> = [];
-
-    unsubs.push(batchService.subscribeBatches(setBatches));
-    unsubs.push(authService.subscribeTGDirectory(setTgs));
 
     // Only attach operational gate-pass listeners once password change & onboarding complete (HOD is pre-completed)
     const isOperational =
@@ -384,7 +388,6 @@ export default function App() {
 
     if (isOperational) {
       unsubs.push(passService.subscribeRequests(currentUser.uid, currentUser.role, setRequests));
-      unsubs.push(auditService.subscribeAuditLogs(currentUser.uid, currentUser.role, setAuditLogs));
       unsubs.push(notificationService.subscribeMyNotifications(currentUser.uid, setNotifications));
     } else {
       setNotifications([]);
@@ -392,22 +395,56 @@ export default function App() {
 
     if (currentUser.role === 'STUDENT') {
       unsubs.push(authService.subscribeStudentProfile(currentUser.uid, setStudentProfile));
+      if (!currentUser.profileCompleted) {
+        void Promise.all([
+          batchService.fetchBatches(),
+          authService.fetchTGDirectory(),
+        ])
+          .then(([fetchedBatches, fetchedTgs]) => {
+            if (cancelled) return;
+            setBatches(fetchedBatches);
+            setTgs(fetchedTgs);
+          })
+          .catch((err: unknown) => {
+            if (!cancelled) {
+              setActionError(
+                formatUserErrorMessage(err, 'Unable to load batches and TG directory right now.')
+              );
+            }
+          });
+      }
     }
+
     if (currentUser.role === 'TG') {
       unsubs.push(authService.subscribeTGProfile(currentUser.uid, setTgProfile));
       if (isOperational) {
         unsubs.push(authService.subscribeStudentsForTG(currentUser.uid, setTgStudents));
       }
     }
+
     if (currentUser.role === 'HOD') {
-      unsubs.push(authService.subscribeAllUsersForHOD(setAllUsers));
-      unsubs.push(authService.subscribeAllInvitesForHOD(setAllInvites));
-      unsubs.push(authService.subscribeAllStudentProfilesForHOD(setAllStudentProfiles));
-      unsubs.push(authService.subscribeAllTGProfilesForHOD(setAllTgProfiles));
-      unsubs.push(guardScanService.subscribeGateScansForHOD(setGateScans));
+      void Promise.all([
+        batchService.fetchBatches(),
+        authService.fetchTGDirectory(),
+        authService.fetchHodDashboardCounts(),
+        authService.fetchStaleHodUsers(),
+      ])
+        .then(([fetchedBatches, fetchedTgs, counts, staleHods]) => {
+          if (cancelled) return;
+          setBatches(fetchedBatches);
+          setTgs(fetchedTgs);
+          setHodCounts(counts);
+          setStaleHodUsers(staleHods);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setActionError(formatUserErrorMessage(err, 'Unable to load dashboard summary.'));
+          }
+        });
     }
 
     return () => {
+      cancelled = true;
       unsubs.forEach((u) => u());
     };
   }, [
@@ -416,6 +453,48 @@ export default function App() {
     currentUser?.role,
     currentUser?.mustChangePassword,
     currentUser?.profileCompleted,
+  ]);
+
+  // Students read ONLY their own batch document and their own assigned TG directory entry
+  useEffect(() => {
+    if (
+      !authReady ||
+      !currentUser ||
+      currentUser.role !== 'STUDENT' ||
+      !currentUser.profileCompleted ||
+      !studentProfile
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.all([
+      studentProfile.batchId
+        ? batchService.getBatchById(studentProfile.batchId)
+        : Promise.resolve(null),
+      studentProfile.assignedTgUid
+        ? authService.getTGDirectoryEntry(studentProfile.assignedTgUid)
+        : Promise.resolve(null),
+    ])
+      .then(([ownBatch, ownTg]) => {
+        if (cancelled) return;
+        setBatches(ownBatch ? [ownBatch] : []);
+        setTgs(ownTg ? [ownTg] : []);
+      })
+      .catch(() => {
+        // Non-blocking fallback uses studentProfile fields
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authReady,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.profileCompleted,
+    studentProfile?.batchId,
+    studentProfile?.assignedTgUid,
   ]);
 
   // ── FCM Push Sync (Silent only when already granted), Foreground Listener & SW Clicks ──
@@ -433,6 +512,7 @@ export default function App() {
 
       if (currentUser.role === 'HOD') {
         if (section === 'HISTORY') setHodSection('HISTORY');
+        else if (section === 'SCANS') setHodSection('SCANS');
         else if (section === 'HOME' || !section) setHodSection('HOME');
         if (tab === 'ALL_REQUESTS') setHodHomeTab('ALL_REQUESTS');
         else setHodHomeTab('PENDING_APPROVAL');
@@ -773,23 +853,16 @@ export default function App() {
     pushRegistered,
   ]);
 
-  const mergedAuditLogs = useMemo(() => {
-    if (extraAuditLogs.length === 0) return auditLogs;
-    const map = new Map<string, AuditEvent>();
-    for (const ev of extraAuditLogs) map.set(ev.id, ev);
-    for (const ev of auditLogs) map.set(ev.id, ev);
-    return Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
-  }, [auditLogs, extraAuditLogs]);
-
   const handleLoadMoreHistory = useCallback(async () => {
     if (!currentUser || loadingMoreHistory || !hasMoreHistory) return;
     setLoadingMoreHistory(true);
     try {
       let cursor = historyCursorRef.current;
+      const liveCap = currentUser.role === 'HOD' ? 25 : currentUser.role === 'TG' ? 30 : 10;
       let page = await passService.fetchHistoryPage({
         role: currentUser.role,
         uid: currentUser.uid,
-        pageSize: cursor ? 50 : 100,
+        pageSize: cursor ? 50 : liveCap,
         cursor,
       });
       if (!cursor && page.hasMore && page.nextCursor) {
@@ -817,44 +890,6 @@ export default function App() {
       setLoadingMoreHistory(false);
     }
   }, [currentUser, loadingMoreHistory, hasMoreHistory]);
-
-  const handleLoadMoreAuditLogs = useCallback(async () => {
-    if (!currentUser || loadingMoreLogs || !hasMoreLogs) return;
-    setLoadingMoreLogs(true);
-    try {
-      let cursor = auditCursorRef.current;
-      const liveCap = currentUser.role === 'HOD' ? 100 : 50;
-      let page = await auditService.fetchAuditLogsPage({
-        role: currentUser.role,
-        uid: currentUser.uid,
-        pageSize: cursor ? 50 : liveCap,
-        cursor,
-      });
-      if (!cursor && page.hasMore && page.nextCursor) {
-        cursor = page.nextCursor;
-        page = await auditService.fetchAuditLogsPage({
-          role: currentUser.role,
-          uid: currentUser.uid,
-          pageSize: 50,
-          cursor,
-        });
-      }
-      auditCursorRef.current = page.nextCursor;
-      setHasMoreLogs(page.hasMore);
-      if (page.logs.length > 0) {
-        setExtraAuditLogs((prev) => {
-          const map = new Map<string, AuditEvent>();
-          for (const ev of prev) map.set(ev.id, ev);
-          for (const ev of page.logs) map.set(ev.id, ev);
-          return Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
-        });
-      }
-    } catch (err) {
-      setActionError(formatUserErrorMessage(err, 'Unable to load older audit events.'));
-    } finally {
-      setLoadingMoreLogs(false);
-    }
-  }, [currentUser, loadingMoreLogs, hasMoreLogs]);
 
   // ── Event-driven auto-expiration (server-time synced, role-staggered, visibility-aware) ──
   useEffect(() => {
@@ -1036,30 +1071,57 @@ export default function App() {
     }
   };
 
+  const renderResourceExhaustedBanner = () =>
+    resourceExhaustedBanner ? (
+      <div
+        role="alert"
+        className="w-full bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-3 z-50"
+      >
+        <div className="flex items-center gap-2 font-semibold">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>Service is busy, try again later.</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => clearResourceExhausted()}
+          aria-label="Dismiss service busy notice"
+          className="p-1 rounded-lg text-amber-700 hover:bg-amber-100"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+    ) : null;
+
   // ── Loading & Auth Pipeline Gates (Non-Bypassable) ───────────────────────
   // Dedicated Password Reset Link Handler (prioritized before auth gate)
   if (resetOobCode) {
     return (
-      <ResetPasswordScreen
-        oobCode={resetOobCode}
-        onBackToLogin={() => {
-          setResetOobCode(null);
-          if (typeof window !== 'undefined') {
-            window.history.replaceState({}, '', window.location.pathname);
-          }
-        }}
-      />
+      <>
+        {renderResourceExhaustedBanner()}
+        <ResetPasswordScreen
+          oobCode={resetOobCode}
+          onBackToLogin={() => {
+            setResetOobCode(null);
+            if (typeof window !== 'undefined') {
+              window.history.replaceState({}, '', window.location.pathname);
+            }
+          }}
+        />
+      </>
     );
   }
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-slate-900 text-white flex items-center justify-center p-6">
-        <div className="text-center space-y-3">
-          <div className="w-10 h-10 border-4 border-yellow-400 border-t-transparent rounded-full animate-spin mx-auto" />
-          <p className="text-xs text-slate-300 font-semibold tracking-wide">
-            Connecting to SISTec Digital Gate Pass…
-          </p>
+      <div className="min-h-screen bg-slate-900 text-white flex flex-col">
+        {renderResourceExhaustedBanner()}
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="text-center space-y-3">
+            <div className="w-10 h-10 border-4 border-yellow-400 border-t-transparent rounded-full animate-spin mx-auto" />
+            <p className="text-xs text-slate-300 font-semibold tracking-wide">
+              Connecting to SISTec Digital Gate Pass…
+            </p>
+          </div>
         </div>
       </div>
     );
@@ -1067,36 +1129,47 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <LoginPage
-        onLoginSuccess={handleLoginSuccess}
-        initialError={authError}
-        initialPasswordRecovery={pendingPasswordRecovery}
-        onClearPasswordRecovery={() => setPendingPasswordRecovery(null)}
-        onOpenResetOobCode={(code) => setResetOobCode(code)}
-      />
+      <>
+        {renderResourceExhaustedBanner()}
+        <LoginPage
+          onLoginSuccess={handleLoginSuccess}
+          initialError={authError}
+          initialPasswordRecovery={pendingPasswordRecovery}
+          onClearPasswordRecovery={() => setPendingPasswordRecovery(null)}
+          onOpenResetOobCode={(code) => setResetOobCode(code)}
+        />
+      </>
     );
   }
 
   // Dedicated Guard Dashboard (skips Student/TG onboarding, password gate, and push banners)
   if (currentUser.role === 'GUARD') {
-    return <GuardDashboardShell user={currentUser} onLogout={handleLogout} />;
+    return (
+      <>
+        {renderResourceExhaustedBanner()}
+        <GuardDashboardShell user={currentUser} onLogout={handleLogout} />
+      </>
+    );
   }
 
   // Gate 1: Mandatory First-Login Password Change (applies to BOTH Students and TGs)
   if (currentUser.mustChangePassword && currentUser.role !== 'HOD') {
     return (
-      <MandatoryPasswordChangeScreen
-        currentUser={currentUser}
-        onLogout={handleLogout}
-        onPasswordChanged={() => {
-          setCurrentUser((prev) =>
-            prev ? { ...prev, mustChangePassword: false } : prev
-          );
-          if (currentUser.role === 'STUDENT' && !currentUser.profileCompleted) {
-            setIsProfileModalOpen(true);
-          }
-        }}
-      />
+      <>
+        {renderResourceExhaustedBanner()}
+        <MandatoryPasswordChangeScreen
+          currentUser={currentUser}
+          onLogout={handleLogout}
+          onPasswordChanged={() => {
+            setCurrentUser((prev) =>
+              prev ? { ...prev, mustChangePassword: false } : prev
+            );
+            if (currentUser.role === 'STUDENT' && !currentUser.profileCompleted) {
+              setIsProfileModalOpen(true);
+            }
+          }}
+        />
+      </>
     );
   }
 
@@ -1109,53 +1182,59 @@ export default function App() {
   // Gate 2A: Mandatory TG Profile Onboarding
   if (currentUser.role === 'TG' && !currentUser.profileCompleted) {
     return (
-      <TGOnboardingModal
-        isOpen={true}
-        currentUser={currentUser}
-        existingProfile={tgProfile}
-        initialVerificationUrl={activeRecoveryVerify?.url || null}
-        initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
-        onLogout={handleLogout}
-        onComplete={() => {
-          setPendingRecoveryVerify(null);
-          setJustCompletedProfile(true);
-          setPushBannerDismissed(false);
-          setPushActivatedSuccess(false);
-          setCurrentUser((prev) =>
-            prev
-              ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
-              : prev
-          );
-        }}
-      />
+      <>
+        {renderResourceExhaustedBanner()}
+        <TGOnboardingModal
+          isOpen={true}
+          currentUser={currentUser}
+          existingProfile={tgProfile}
+          initialVerificationUrl={activeRecoveryVerify?.url || null}
+          initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
+          onLogout={handleLogout}
+          onComplete={() => {
+            setPendingRecoveryVerify(null);
+            setJustCompletedProfile(true);
+            setPushBannerDismissed(false);
+            setPushActivatedSuccess(false);
+            setCurrentUser((prev) =>
+              prev
+                ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
+                : prev
+            );
+          }}
+        />
+      </>
     );
   }
 
   // Gate 2B: Mandatory Student Profile & Live Photo Onboarding
   if (currentUser.role === 'STUDENT' && !currentUser.profileCompleted) {
     return (
-      <ProfileSetupModal
-        isOpen={true}
-        currentUser={currentUser}
-        existingProfile={studentProfile}
-        batches={batches}
-        tgs={tgs}
-        initialVerificationUrl={activeRecoveryVerify?.url || null}
-        initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
-        onLogout={handleLogout}
-        onComplete={() => {
-          setPendingRecoveryVerify(null);
-          setIsProfileModalOpen(false);
-          setJustCompletedProfile(true);
-          setPushBannerDismissed(false);
-          setPushActivatedSuccess(false);
-          setCurrentUser((prev) =>
-            prev
-              ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
-              : prev
-          );
-        }}
-      />
+      <>
+        {renderResourceExhaustedBanner()}
+        <ProfileSetupModal
+          isOpen={true}
+          currentUser={currentUser}
+          existingProfile={studentProfile}
+          batches={batches}
+          tgs={tgs}
+          initialVerificationUrl={activeRecoveryVerify?.url || null}
+          initialVerificationEmail={activeRecoveryVerify?.recoveryEmail || null}
+          onLogout={handleLogout}
+          onComplete={() => {
+            setPendingRecoveryVerify(null);
+            setIsProfileModalOpen(false);
+            setJustCompletedProfile(true);
+            setPushBannerDismissed(false);
+            setPushActivatedSuccess(false);
+            setCurrentUser((prev) =>
+              prev
+                ? { ...prev, profileCompleted: true, recoveryEmailVerified: true }
+                : prev
+            );
+          }}
+        />
+      </>
     );
   }
 
@@ -1187,9 +1266,9 @@ export default function App() {
   const tgAllRequests = mergedRequests.filter((r) => r.tgUid === currentUser.uid);
   const tgPendingRequests = tgAllRequests.filter((r) => r.status === 'PENDING_TG');
 
-  // HOD KPIs (driven from full active queue + recent/loaded records)
-  const totalStudents = allUsers.filter((u) => u.role === 'STUDENT').length;
-  const totalTGs = allUsers.filter((u) => u.role === 'TG' && u.accountStatus === 'ACTIVE').length;
+  // HOD KPIs (driven by getCountFromServer counts + live active/recent requests)
+  const totalStudents = hodCounts.totalStudents;
+  const totalTGs = hodCounts.totalTGs;
   const pendingTgRequests = mergedRequests.filter((r) => r.status === 'PENDING_TG');
   const pendingHodRequests = mergedRequests.filter((r) => r.status === 'PENDING_HOD');
   const pendingTgCount = pendingTgRequests.length;
@@ -1200,9 +1279,6 @@ export default function App() {
   const expiredOrPastCount = mergedRequests.filter(
     (r) => r.status === 'EXPIRED' || isPassLogicallyExpired(r, serverNowMs)
   ).length;
-  const staleHodUsers = allUsers.filter(
-    (u) => u.role === 'HOD' && u.loginId.toLowerCase() !== FIXED_HOD_EMAIL
-  );
 
   const renderNotificationBanner = () => (
     <NotificationEnableBanner
@@ -1261,6 +1337,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
+      {renderResourceExhaustedBanner()}
       {currentUser.role === 'HOD' ? (
         <HodDashboardShell
           currentUser={currentUser}
@@ -1288,19 +1365,11 @@ export default function App() {
           busyId={busyId}
           onInspectPass={setInspectPassTarget}
           batches={batches}
-          allUsers={allUsers}
-          allInvites={allInvites}
-          allStudentProfiles={allStudentProfiles}
-          allTgProfiles={allTgProfiles}
           tgs={tgs}
-          auditLogs={mergedAuditLogs}
-          gateScans={gateScans}
           hasMoreHistory={hasMoreHistory}
           loadingMoreHistory={loadingMoreHistory}
           onLoadMoreHistory={handleLoadMoreHistory}
-          hasMoreLogs={hasMoreLogs}
-          loadingMoreLogs={loadingMoreLogs}
-          onLoadMoreLogs={handleLoadMoreAuditLogs}
+          onRefreshHodData={() => void refreshHodSummary()}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
           pendingAlertControl={renderPendingAlertControl('HOD')}
@@ -1323,6 +1392,9 @@ export default function App() {
           onChangeStudentTab={setStudentTab}
           onOpenSetupProfile={() => setIsProfileModalOpen(true)}
           onOpenCreateRequest={() => setIsCreateOpen(true)}
+          hasMoreHistory={hasMoreHistory}
+          loadingMoreHistory={loadingMoreHistory}
+          onLoadMoreHistory={handleLoadMoreHistory}
           notificationBell={renderNotificationBell('dark')}
           notificationBanner={renderNotificationBanner()}
         />
@@ -1361,12 +1433,9 @@ export default function App() {
         isOpen={isCreateBatchOpen}
         onClose={() => setIsCreateBatchOpen(false)}
         batches={batches}
+        onBatchUpdated={() => void refreshHodSummary()}
         hodUid={currentUser.uid}
         hodName={currentUser.displayName}
-        allUsers={allUsers}
-        invites={allInvites}
-        studentProfiles={allStudentProfiles}
-        allRequests={mergedRequests}
       />
       <ProfileSetupModal
         isOpen={isProfileModalOpen && !currentUser.profileCompleted}

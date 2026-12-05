@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import type { Request, Response, Router } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Firestore as AdminFirestore } from 'firebase-admin/firestore';
 import type { BatchResponse } from 'firebase-admin/messaging';
 import { z } from 'zod';
@@ -271,6 +271,7 @@ async function enforcePushTestRateLimit(db: AdminFirestore, uid: string): Promis
         scope: 'PUSH_TEST',
         count: 1,
         windowStartedAt: now,
+        expiresAt: Timestamp.fromMillis(now + TEST_PUSH_WINDOW_MS),
         updatedAt: FieldValue.serverTimestamp(),
       });
       return true;
@@ -286,6 +287,7 @@ async function enforcePushTestRateLimit(db: AdminFirestore, uid: string): Promis
         scope: 'PUSH_TEST',
         count: 1,
         windowStartedAt: now,
+        expiresAt: Timestamp.fromMillis(now + TEST_PUSH_WINDOW_MS),
         updatedAt: FieldValue.serverTimestamp(),
       });
       return true;
@@ -297,6 +299,7 @@ async function enforcePushTestRateLimit(db: AdminFirestore, uid: string): Promis
 
     tx.update(ref, {
       count: count + 1,
+      expiresAt: Timestamp.fromMillis((windowStartedAt || now) + TEST_PUSH_WINDOW_MS),
       updatedAt: FieldValue.serverTimestamp(),
     });
     return true;

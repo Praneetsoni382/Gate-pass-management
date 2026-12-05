@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response, Router } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Firestore as AdminFirestore } from 'firebase-admin/firestore';
 import nodemailer from 'nodemailer';
 import { z } from 'zod';
@@ -23,7 +23,20 @@ import { createPushRouter, purgeUserNotificationRecords } from './pushService.js
 
 export { FIXED_HOD_EMAIL, loadAppletConfig };
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
-const EPHEMERAL_PROFILE_VERIFY_SECRET = crypto.randomBytes(32).toString('hex');
+
+function toMillis(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (value instanceof Timestamp) return value.toMillis();
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toMillis' in value &&
+    typeof (value as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+  return 0;
+}
 
 function getSafeClientIp(req: Request): string {
   const raw = String(req.headers['x-forwarded-for'] || req.ip || 'unknown')
@@ -334,34 +347,35 @@ async function sendTransactionalEmail(params: {
 const PROFILE_VERIFY_TTL_MS = 30 * 60 * 1000;
 const usedProfileVerifyNonces = new Set<string>();
 
-function getProfileVerifyHmacSecret(): string {
-  return (
-    (process.env.PROFILE_VERIFY_SECRET || '').trim() ||
-    (process.env.BREVO_API_KEY || '').trim() ||
-    (process.env.RESEND_API_KEY || '').trim() ||
-    (process.env.SMTP_PASS || '').trim() ||
-    EPHEMERAL_PROFILE_VERIFY_SECRET
-  );
+function getProfileVerifyHmacSecret(): string | null {
+  const secret = (process.env.PROFILE_VERIFY_SECRET || '').trim();
+  return secret.length > 0 ? secret : null;
 }
 
 type ProfileVerifyTokenPurpose = 'PROFILE_EMAIL_VERIFY' | 'HOD_EMAIL_CHANGE';
 
-function signProfileVerificationToken(payload: {
-  uid: string;
-  email: string;
-  exp: number;
-  nonce: string;
-  purpose?: ProfileVerifyTokenPurpose;
-}): string {
+function signProfileVerificationToken(
+  payload: {
+    uid: string;
+    email: string;
+    exp: number;
+    nonce: string;
+    purpose?: ProfileVerifyTokenPurpose;
+  },
+  secret: string
+): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', getProfileVerifyHmacSecret())
+    .createHmac('sha256', secret)
     .update(encoded)
     .digest('base64url');
   return `${encoded}.${sig}`;
 }
 
-function verifyProfileVerificationToken(token: string): {
+function verifyProfileVerificationToken(
+  token: string,
+  secret: string
+): {
   valid: boolean;
   payload?: {
     uid: string;
@@ -378,7 +392,7 @@ function verifyProfileVerificationToken(token: string): {
   }
   const [encoded, providedSig] = parts;
   const expectedSig = crypto
-    .createHmac('sha256', getProfileVerifyHmacSecret())
+    .createHmac('sha256', secret)
     .update(encoded)
     .digest('base64url');
 
@@ -432,57 +446,16 @@ async function enforceFirestoreRateLimit(
   return enforceSharedRateLimit(db, limitId, scope, maxCount, RATE_LIMIT_WINDOW_MS);
 }
 
-function buildAuditDoc(params: {
-  actorUid: string;
-  actorRole: 'HOD' | 'TG' | 'STUDENT';
-  actorName: string;
-  action:
-    | 'PASSWORD_RESET_REQUESTED'
-    | 'PASSWORD_RESET_EMAIL_SENT'
-    | 'PASSWORD_RESET_COMPLETED'
-    | 'INVALID_RECOVERY_ATTEMPT'
-    | 'HOD_PASSWORD_RESET'
-    | 'HOD_PROFILE_UPDATED'
-    | 'HOD_EMAIL_CHANGED'
-    | 'GUARD_PASSWORD_RESET';
-  requestId?: string;
-  metadata?: Record<string, unknown>;
-}) {
-  const id = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  return {
-    id,
-    payload: {
-      id,
-      ...(params.requestId ? { requestId: params.requestId } : {}),
-      actorUid: params.actorUid,
-      actorRole: params.actorRole,
-      actorName: params.actorName.slice(0, 100) || 'User',
-      action: params.action,
-      timestamp: FieldValue.serverTimestamp(),
-      ...(params.metadata ? { metadata: params.metadata } : {}),
-    },
-  };
-}
-
-function resolveAppBaseUrl(req: Request): string {
-  const envUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (envUrl) return envUrl;
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim();
-  if (hostHeader) {
-    const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-      .split(',')[0]
-      .trim();
-    return `${protoHeader}://${hostHeader}`;
+function getConfiguredAppBaseUrl(): string | null {
+  const raw = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  const vercelHost = (
-    process.env.VERCEL_PROJECT_PRODUCTION_URL ||
-    process.env.VERCEL_URL ||
-    'localhost:3000'
-  ).trim();
-  const proto = vercelHost.startsWith('localhost') ? 'http' : 'https';
-  return `${proto}://${vercelHost}`;
 }
 
 export function createRecoveryRouter(): Router {
@@ -492,9 +465,13 @@ export function createRecoveryRouter(): Router {
   router.get('/status', (_req: Request, res: Response) => {
     const adminRes = getAdminServices();
     const emailStatus = getEmailProviderStatus();
+    const hmacSecretConfigured = Boolean(getProfileVerifyHmacSecret());
+    const appBaseUrlConfigured = Boolean(getConfiguredAppBaseUrl());
     const missingConfig = [
       ...(adminRes.ok ? [] : adminRes.missingConfig),
       ...emailStatus.missing,
+      ...(hmacSecretConfigured ? [] : ['PROFILE_VERIFY_SECRET']),
+      ...(appBaseUrlConfigured ? [] : ['APP_BASE_URL']),
     ];
 
     res.json({
@@ -502,37 +479,12 @@ export function createRecoveryRouter(): Router {
       adminSdkConfigured: adminRes.ok,
       emailProviderConfigured: emailStatus.configured,
       emailProvider: emailStatus.provider,
+      hmacSecretConfigured,
+      appBaseUrlConfigured,
       firebaseLinkResetAvailable: adminRes.ok,
       missingConfig,
     });
   });
-
-function resolveSafeClientOrigin(req: Request, rawRequestedOrigin: string): string {
-  const serverBase = resolveAppBaseUrl(req);
-  const candidate = rawRequestedOrigin.trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(candidate)) {
-    return serverBase;
-  }
-
-  try {
-    const parsedCandidate = new URL(candidate);
-    const parsedServer = new URL(serverBase);
-    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
-
-    if (
-      parsedCandidate.host.toLowerCase() === parsedServer.host.toLowerCase() ||
-      (rawHost && parsedCandidate.host.toLowerCase() === rawHost)
-    ) {
-      return parsedCandidate.origin;
-    }
-  } catch {
-    // Fall back to serverBase
-  }
-  return serverBase;
-}
 
 function escapeEmailHtml(value: string): string {
   return value
@@ -552,6 +504,26 @@ function escapeEmailHtml(value: string): string {
         error:
           'External email delivery service is not configured on the server. Contact your system administrator.',
         missingConfig: emailStatus.missing,
+      });
+      return;
+    }
+
+    const hmacSecret = getProfileVerifyHmacSecret();
+    if (!hmacSecret) {
+      res.status(503).json({
+        code: 'MISSING_PROFILE_VERIFY_SECRET',
+        error: 'Server verification secret (PROFILE_VERIFY_SECRET) is not configured.',
+        missingConfig: ['PROFILE_VERIFY_SECRET'],
+      });
+      return;
+    }
+
+    const appBaseUrl = getConfiguredAppBaseUrl();
+    if (!appBaseUrl) {
+      res.status(503).json({
+        code: 'MISSING_APP_BASE_URL',
+        error: 'Application base URL (APP_BASE_URL) is not configured on the server.',
+        missingConfig: ['APP_BASE_URL'],
       });
       return;
     }
@@ -630,14 +602,15 @@ function escapeEmailHtml(value: string): string {
 
     const nonce = crypto.randomBytes(12).toString('hex');
     const exp = Date.now() + PROFILE_VERIFY_TTL_MS;
-    const token = signProfileVerificationToken({
-      uid: verifiedUid,
-      email: emailCheck.normalized,
-      exp,
-      nonce,
-    });
-
-    const appBaseUrl = resolveSafeClientOrigin(req, String(bodyParsed.data.origin || ''));
+    const token = signProfileVerificationToken(
+      {
+        uid: verifiedUid,
+        email: emailCheck.normalized,
+        exp,
+        nonce,
+      },
+      hmacSecret
+    );
 
     const verifyUrl = `${appBaseUrl}/?recoveryVerify=1&provider=brevo&token=${encodeURIComponent(
       token
@@ -655,7 +628,7 @@ function escapeEmailHtml(value: string): string {
           type: 'PROFILE_EMAIL_VERIFY',
           uid: verifiedUid,
           recoveryEmail: emailCheck.normalized,
-          expiresAt: exp,
+          expiresAt: Timestamp.fromMillis(exp),
           used: false,
           createdAt: FieldValue.serverTimestamp(),
         });
@@ -725,11 +698,21 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
+    const hmacSecret = getProfileVerifyHmacSecret();
+    if (!hmacSecret) {
+      res.status(503).json({
+        code: 'MISSING_PROFILE_VERIFY_SECRET',
+        error: 'Server verification secret (PROFILE_VERIFY_SECRET) is not configured.',
+        missingConfig: ['PROFILE_VERIFY_SECRET'],
+      });
+      return;
+    }
+
     const token = bodyParsed.data.token;
     const expectedEmail = String(bodyParsed.data.recoveryEmail || '').trim().toLowerCase();
     const expectedUid = String(bodyParsed.data.uid || '').trim();
 
-    const check = verifyProfileVerificationToken(token);
+    const check = verifyProfileVerificationToken(token, hmacSecret);
     if (!check.valid || !check.payload) {
       res.status(400).json({ error: check.error || 'Invalid or expired verification link.' });
       return;
@@ -795,7 +778,7 @@ function escapeEmailHtml(value: string): string {
               error: 'This verification link has already been used. Request a fresh verification link.',
             };
           }
-          if (Number(challenge.expiresAt || 0) <= Date.now()) {
+          if (toMillis(challenge.expiresAt) <= Date.now()) {
             return {
               ok: false as const,
               status: 400,
@@ -870,6 +853,26 @@ function escapeEmailHtml(value: string): string {
         error:
           'External email delivery service is not configured on the server. Contact your system administrator.',
         missingConfig: emailStatus.missing,
+      });
+      return;
+    }
+
+    const hmacSecret = getProfileVerifyHmacSecret();
+    if (!hmacSecret) {
+      res.status(503).json({
+        code: 'MISSING_PROFILE_VERIFY_SECRET',
+        error: 'Server verification secret (PROFILE_VERIFY_SECRET) is not configured.',
+        missingConfig: ['PROFILE_VERIFY_SECRET'],
+      });
+      return;
+    }
+
+    const appBaseUrl = getConfiguredAppBaseUrl();
+    if (!appBaseUrl) {
+      res.status(503).json({
+        code: 'MISSING_APP_BASE_URL',
+        error: 'Application base URL (APP_BASE_URL) is not configured on the server.',
+        missingConfig: ['APP_BASE_URL'],
       });
       return;
     }
@@ -959,15 +962,17 @@ function escapeEmailHtml(value: string): string {
 
       const nonce = crypto.randomBytes(12).toString('hex');
       const exp = Date.now() + PROFILE_VERIFY_TTL_MS;
-      const token = signProfileVerificationToken({
-        uid: hodAuth.uid,
-        email: cleanNewEmail,
-        exp,
-        nonce,
-        purpose: 'HOD_EMAIL_CHANGE',
-      });
+      const token = signProfileVerificationToken(
+        {
+          uid: hodAuth.uid,
+          email: cleanNewEmail,
+          exp,
+          nonce,
+          purpose: 'HOD_EMAIL_CHANGE',
+        },
+        hmacSecret
+      );
 
-      const appBaseUrl = resolveSafeClientOrigin(req, String(bodyParsed.data.origin || ''));
       const verifyUrl = `${appBaseUrl}/?hodEmailVerify=1&provider=brevo&token=${encodeURIComponent(
         token
       )}&uid=${encodeURIComponent(hodAuth.uid)}&newEmail=${encodeURIComponent(cleanNewEmail)}`;
@@ -978,7 +983,7 @@ function escapeEmailHtml(value: string): string {
         uid: hodAuth.uid,
         loginId: hodAuth.email,
         recoveryEmail: cleanNewEmail,
-        expiresAt: exp,
+        expiresAt: Timestamp.fromMillis(exp),
         used: false,
         createdAt: FieldValue.serverTimestamp(),
       });
@@ -1078,7 +1083,17 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
-    const check = verifyProfileVerificationToken(bodyParsed.data.token);
+    const hmacSecret = getProfileVerifyHmacSecret();
+    if (!hmacSecret) {
+      res.status(503).json({
+        code: 'MISSING_PROFILE_VERIFY_SECRET',
+        error: 'Server verification secret (PROFILE_VERIFY_SECRET) is not configured.',
+        missingConfig: ['PROFILE_VERIFY_SECRET'],
+      });
+      return;
+    }
+
+    const check = verifyProfileVerificationToken(bodyParsed.data.token, hmacSecret);
     if (!check.valid || !check.payload || check.payload.purpose !== 'HOD_EMAIL_CHANGE') {
       res.status(400).json({ error: check.error || 'Invalid or expired HOD email verification link.' });
       return;
@@ -1161,7 +1176,7 @@ function escapeEmailHtml(value: string): string {
             error: 'This verification link has already been used. Request a fresh verification link.',
           };
         }
-        if (Number(challenge.expiresAt || 0) <= Date.now()) {
+        if (toMillis(challenge.expiresAt) <= Date.now()) {
           return {
             ok: false as const,
             status: 400,
@@ -1249,19 +1264,6 @@ function escapeEmailHtml(value: string): string {
         recoveryEmailVerified: true,
         updatedAt: serverTs,
       });
-
-      const audit = buildAuditDoc({
-        actorUid: hodAuth.uid,
-        actorRole: 'HOD',
-        actorName: resolvedDisplayName,
-        action: 'HOD_EMAIL_CHANGED',
-        metadata: {
-          newEmail: cleanNewEmail,
-          sameUid: true,
-          verificationMethod: 'EMAIL_LINK',
-        },
-      });
-      batch.set(adminRes.db.collection('gatePassAuditEvents').doc(audit.id), audit.payload);
       await batch.commit();
 
       await adminRes.adminAuth.revokeRefreshTokens(hodAuth.uid).catch(() => {});
@@ -1303,7 +1305,7 @@ function escapeEmailHtml(value: string): string {
     const neutralMessage =
       'If this email matches the registered institutional HOD account, password reset instructions have been sent.';
 
-    const memIpAllowed = checkSlidingWindowMemoryLimit(`hod_forgot_ip:${clientIp}`, 15);
+    const memIpAllowed = checkSlidingWindowMemoryLimit(`hod_forgot_ip:${clientIp}`, 60);
     const memEmailAllowed = checkSlidingWindowMemoryLimit(`hod_forgot_email:${cleanEmail}`, 6);
     if (!memIpAllowed || !memEmailAllowed) {
       res.status(429).json({
@@ -1324,17 +1326,6 @@ function escapeEmailHtml(value: string): string {
     }
 
     try {
-      const [dbIpAllowed, dbEmailAllowed] = await Promise.all([
-        enforceFirestoreRateLimit(adminRes.db, `hod_forgot_ip_${clientIp}`, 'FORGOT_PASSWORD_IP', 15),
-        enforceFirestoreRateLimit(adminRes.db, `hod_forgot_${cleanEmail}`, 'HOD_FORGOT_PASSWORD', 6),
-      ]);
-      if (!dbIpAllowed || !dbEmailAllowed) {
-        res.status(429).json({
-          error: 'Too many password reset requests. Please wait 15 minutes and try again.',
-        });
-        return;
-      }
-
       const hod = await resolveAuthoritativeHod(adminRes.db);
       if (!hod || hod.email !== cleanEmail) {
         res.json({
@@ -1345,14 +1336,16 @@ function escapeEmailHtml(value: string): string {
         return;
       }
 
-      const reqAudit = buildAuditDoc({
-        actorUid: hod.uid,
-        actorRole: 'HOD',
-        actorName: hod.displayName,
-        action: 'PASSWORD_RESET_REQUESTED',
-        metadata: { loginId: hod.email },
-      });
-      await adminRes.db.collection('gatePassAuditEvents').doc(reqAudit.id).set(reqAudit.payload);
+      const [dbIpAllowed, dbEmailAllowed] = await Promise.all([
+        enforceFirestoreRateLimit(adminRes.db, `hod_forgot_ip_${clientIp}`, 'FORGOT_PASSWORD_IP', 60),
+        enforceFirestoreRateLimit(adminRes.db, `hod_forgot_${cleanEmail}`, 'HOD_FORGOT_PASSWORD', 6),
+      ]);
+      if (!dbIpAllowed || !dbEmailAllowed) {
+        res.status(429).json({
+          error: 'Too many password reset requests. Please wait 15 minutes and try again.',
+        });
+        return;
+      }
 
       const emailStatus = getEmailProviderStatus();
       if (!emailStatus.configured) {
@@ -1364,13 +1357,22 @@ function escapeEmailHtml(value: string): string {
         return;
       }
 
+      const appBaseUrl = getConfiguredAppBaseUrl();
+      if (!appBaseUrl) {
+        res.status(503).json({
+          code: 'MISSING_APP_BASE_URL',
+          error: 'Application base URL (APP_BASE_URL) is not configured on the server.',
+          missingConfig: ['APP_BASE_URL'],
+        });
+        return;
+      }
+
       const firebaseResetUrl = await adminRes.adminAuth.generatePasswordResetLink(hod.email);
       const oobCode = extractOobCodeFromResetLink(firebaseResetUrl);
       if (!oobCode) {
         throw new Error('Failed to extract Firebase password reset token.');
       }
 
-      const appBaseUrl = resolveSafeClientOrigin(req, String(parsed.data.origin || ''));
       const appResetLink = `${appBaseUrl}/?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}`;
       const safeName = escapeEmailHtml(hod.displayName);
       const safeEmail = escapeEmailHtml(hod.email);
@@ -1405,18 +1407,6 @@ function escapeEmailHtml(value: string): string {
           </div>
         `,
       });
-
-      const sentAudit = buildAuditDoc({
-        actorUid: hod.uid,
-        actorRole: 'HOD',
-        actorName: hod.displayName,
-        action: 'PASSWORD_RESET_EMAIL_SENT',
-        metadata: {
-          loginId: hod.email,
-          maskedRecoveryEmail: maskEmailAddress(hod.email),
-        },
-      });
-      await adminRes.db.collection('gatePassAuditEvents').doc(sentAudit.id).set(sentAudit.payload);
 
       res.json({
         accepted: true,
@@ -1501,7 +1491,7 @@ function escapeEmailHtml(value: string): string {
     const clientIp = getSafeClientIp(req);
 
     const memIdAllowed = checkSlidingWindowMemoryLimit(`forgot_id:${rawLoginId}`, 5);
-    const memIpAllowed = checkSlidingWindowMemoryLimit(`forgot_ip:${clientIp}`, 15);
+    const memIpAllowed = checkSlidingWindowMemoryLimit(`forgot_ip:${clientIp}`, 60);
     if (!memIdAllowed || !memIpAllowed) {
       res.status(429).json({
         error: 'Too many password reset attempts. Please wait 15 minutes and try again.',
@@ -1513,17 +1503,6 @@ function escapeEmailHtml(value: string): string {
       'If the institutional account is eligible for password recovery, reset instructions have been sent to its registered recovery email.';
 
     try {
-      const [dbIdAllowed, dbIpAllowed] = await Promise.all([
-        enforceFirestoreRateLimit(adminRes.db, `forgot_${rawLoginId}`, 'FORGOT_PASSWORD', 5),
-        enforceFirestoreRateLimit(adminRes.db, `forgot_ip_${clientIp}`, 'FORGOT_PASSWORD_IP', 15),
-      ]);
-      if (!dbIdAllowed || !dbIpAllowed) {
-        res.status(429).json({
-          error: 'Too many password reset requests. Wait 15 minutes and try again.',
-        });
-        return;
-      }
-
       const usersSnap = await adminRes.db
         .collection('users')
         .where('loginId', '==', rawLoginId)
@@ -1552,14 +1531,16 @@ function escapeEmailHtml(value: string): string {
         return;
       }
 
-      const reqAudit = buildAuditDoc({
-        actorUid: uid,
-        actorRole: role as 'STUDENT' | 'TG',
-        actorName: String(userData.displayName || 'User'),
-        action: 'PASSWORD_RESET_REQUESTED',
-        metadata: { loginId: rawLoginId },
-      });
-      await adminRes.db.collection('gatePassAuditEvents').doc(reqAudit.id).set(reqAudit.payload);
+      const [dbIdAllowed, dbIpAllowed] = await Promise.all([
+        enforceFirestoreRateLimit(adminRes.db, `forgot_${rawLoginId}`, 'FORGOT_PASSWORD', 5),
+        enforceFirestoreRateLimit(adminRes.db, `forgot_ip_${clientIp}`, 'FORGOT_PASSWORD_IP', 60),
+      ]);
+      if (!dbIdAllowed || !dbIpAllowed) {
+        res.status(429).json({
+          error: 'Too many password reset requests. Wait 15 minutes and try again.',
+        });
+        return;
+      }
 
       const recoveryEmail = String(userData.recoveryEmail || '').trim().toLowerCase();
       const recoveryCheck = validatePersonalRecoveryEmail(recoveryEmail);
@@ -1570,22 +1551,6 @@ function escapeEmailHtml(value: string): string {
         recoveryCheck.valid;
 
       if (!isEligible) {
-        const badAudit = buildAuditDoc({
-          actorUid: uid,
-          actorRole: role as 'STUDENT' | 'TG',
-          actorName: String(userData.displayName || 'User'),
-          action: 'INVALID_RECOVERY_ATTEMPT',
-          metadata: {
-            stage: 'FORGOT_PASSWORD',
-            reason:
-              userData.accountStatus !== 'ACTIVE'
-                ? 'ACCOUNT_INACTIVE'
-                : userData.profileCompleted !== true
-                  ? 'PROFILE_INCOMPLETE'
-                  : 'RECOVERY_EMAIL_UNVERIFIED',
-          },
-        });
-        await adminRes.db.collection('gatePassAuditEvents').doc(badAudit.id).set(badAudit.payload);
         if (!emailStatus.configured) {
           res.status(400).json({
             error:
@@ -1600,20 +1565,6 @@ function escapeEmailHtml(value: string): string {
       // Firebase Email Link path (zero SMTP/Resend needed — requires exact match on registered recoveryEmail)
       if (!emailStatus.configured) {
         if (confirmRecoveryEmailRaw !== recoveryEmail) {
-          const mismatchAudit = buildAuditDoc({
-            actorUid: uid,
-            actorRole: role as 'STUDENT' | 'TG',
-            actorName: String(userData.displayName || 'User'),
-            action: 'INVALID_RECOVERY_ATTEMPT',
-            metadata: {
-              stage: 'FORGOT_PASSWORD_LINK_MATCH',
-              reason: 'RECOVERY_EMAIL_MISMATCH',
-            },
-          });
-          await adminRes.db
-            .collection('gatePassAuditEvents')
-            .doc(mismatchAudit.id)
-            .set(mismatchAudit.payload);
           res.status(400).json({
             error:
               'The entered email does not match the registered personal recovery email for this institutional account.',
@@ -1627,7 +1578,7 @@ function escapeEmailHtml(value: string): string {
           uid,
           loginId: rawLoginId,
           recoveryEmail,
-          expiresAt: Date.now() + 15 * 60 * 1000,
+          expiresAt: Timestamp.fromMillis(Date.now() + 15 * 60 * 1000),
           used: false,
           createdAt: FieldValue.serverTimestamp(),
         });
@@ -1645,13 +1596,22 @@ function escapeEmailHtml(value: string): string {
         return;
       }
 
+      const appBaseUrl = getConfiguredAppBaseUrl();
+      if (!appBaseUrl) {
+        res.status(503).json({
+          code: 'MISSING_APP_BASE_URL',
+          error: 'Application base URL (APP_BASE_URL) is not configured on the server.',
+          missingConfig: ['APP_BASE_URL'],
+        });
+        return;
+      }
+
       const firebaseResetUrl = await adminRes.adminAuth.generatePasswordResetLink(rawLoginId);
       const oobCode = extractOobCodeFromResetLink(firebaseResetUrl);
       if (!oobCode) {
         throw new Error('Failed to extract Firebase password reset token.');
       }
 
-      const appBaseUrl = resolveAppBaseUrl(req);
       const appResetLink = `${appBaseUrl}/?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}`;
 
       await sendTransactionalEmail({
@@ -1687,18 +1647,6 @@ function escapeEmailHtml(value: string): string {
           </div>
         `,
       });
-
-      const sentAudit = buildAuditDoc({
-        actorUid: uid,
-        actorRole: role as 'STUDENT' | 'TG',
-        actorName: String(userData.displayName || 'User'),
-        action: 'PASSWORD_RESET_EMAIL_SENT',
-        metadata: {
-          loginId: rawLoginId,
-          maskedRecoveryEmail: maskEmailAddress(recoveryEmail),
-        },
-      });
-      await adminRes.db.collection('gatePassAuditEvents').doc(sentAudit.id).set(sentAudit.payload);
 
       res.json({
         accepted: true,
@@ -1792,7 +1740,7 @@ function escapeEmailHtml(value: string): string {
         }
 
         const challenge = challengeSnap.data()!;
-        if (challenge.used === true || Number(challenge.expiresAt || 0) <= Date.now()) {
+        if (challenge.used === true || toMillis(challenge.expiresAt) <= Date.now()) {
           return {
             ok: false as const,
             status: 400,
@@ -1857,25 +1805,10 @@ function escapeEmailHtml(value: string): string {
       await adminRes.adminAuth.updateUser(txResult.uid, { password: newPassword });
       await adminRes.adminAuth.revokeRefreshTokens(txResult.uid);
 
-      const audit = buildAuditDoc({
-        actorUid: txResult.uid,
-        actorRole: txResult.role,
-        actorName: txResult.displayName,
-        action: 'PASSWORD_RESET_COMPLETED',
-        metadata: {
-          loginId: txResult.loginId,
-          method: 'FIREBASE_EMAIL_LINK',
-          tokensRevoked: true,
-        },
-      });
-
-      const batch = adminRes.db.batch();
-      batch.update(adminRes.db.collection('users').doc(txResult.uid), {
+      await adminRes.db.collection('users').doc(txResult.uid).update({
         mustChangePassword: false,
         updatedAt: FieldValue.serverTimestamp(),
       });
-      batch.set(adminRes.db.collection('gatePassAuditEvents').doc(audit.id), audit.payload);
-      await batch.commit();
 
       res.json({ success: true, loginId: txResult.loginId });
     } catch (err) {
@@ -1957,7 +1890,6 @@ function escapeEmailHtml(value: string): string {
 
       const userData = userSnap.data()!;
       const role = String(userData.role || '');
-      let auditAction: 'PASSWORD_RESET_COMPLETED' | 'HOD_PASSWORD_RESET' = 'PASSWORD_RESET_COMPLETED';
 
       if (role === 'HOD') {
         const activeHod = await resolveAuthoritativeHod(adminRes.db);
@@ -1970,7 +1902,6 @@ function escapeEmailHtml(value: string): string {
           res.status(403).json({ error: 'Account is not authorized for HOD password reset.' });
           return;
         }
-        auditAction = 'HOD_PASSWORD_RESET';
       } else if (
         (role !== 'STUDENT' && role !== 'TG') ||
         userData.accountStatus !== 'ACTIVE' ||
@@ -1996,26 +1927,11 @@ function escapeEmailHtml(value: string): string {
 
       await adminRes.adminAuth.revokeRefreshTokens(authUser.uid);
 
-      const audit = buildAuditDoc({
-        actorUid: authUser.uid,
-        actorRole: role as 'HOD' | 'STUDENT' | 'TG',
-        actorName: String(userData.displayName || 'User'),
-        action: auditAction,
-        metadata: {
-          loginId: targetEmail,
-          tokensRevoked: true,
-        },
-      });
-
-      const batch = adminRes.db.batch();
-      batch.update(
-        userRef,
+      await userRef.update(
         role === 'HOD'
           ? { updatedAt: FieldValue.serverTimestamp() }
           : { mustChangePassword: false, updatedAt: FieldValue.serverTimestamp() }
       );
-      batch.set(adminRes.db.collection('gatePassAuditEvents').doc(audit.id), audit.payload);
-      await batch.commit();
 
       res.json({
         success: true,
@@ -2055,7 +1971,13 @@ function escapeEmailHtml(value: string): string {
     const resetGuardSchema = z
       .object({
         guardUid: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
-        newPassword: strongPasswordSchema,
+        newPassword: z
+          .string()
+          .min(8, 'Password must be at least 8 characters')
+          .max(128)
+          .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
+          .regex(/[0-9]/, 'Password must contain at least one digit')
+          .regex(/[^A-Za-z0-9]/, 'Password must contain at least one special character'),
       })
       .strict();
 
@@ -2104,29 +2026,11 @@ function escapeEmailHtml(value: string): string {
       }
 
       const guardEmail = String(guardSnap.data()?.loginId || '').trim().toLowerCase();
-      const guardName = String(guardSnap.data()?.displayName || 'Security Guard').trim();
 
       await adminRes.adminAuth.updateUser(guardUid, { password: newPassword });
       await adminRes.adminAuth.revokeRefreshTokens(guardUid);
 
-      const audit = buildAuditDoc({
-        actorUid: hodAuth.uid,
-        actorRole: 'HOD',
-        actorName: hodAuth.displayName,
-        action: 'GUARD_PASSWORD_RESET',
-        requestId: guardUid,
-        metadata: {
-          guardUid,
-          guardName,
-          guardEmail,
-          tokensRevoked: true,
-        },
-      });
-
-      const batch = adminRes.db.batch();
-      batch.update(guardRef, { updatedAt: FieldValue.serverTimestamp() });
-      batch.set(adminRes.db.collection('gatePassAuditEvents').doc(audit.id), audit.payload);
-      await batch.commit();
+      await guardRef.update({ updatedAt: FieldValue.serverTimestamp() });
 
       res.json({
         success: true,
@@ -2576,29 +2480,6 @@ function escapeEmailHtml(value: string): string {
 
       const totalPurgedRequests = Math.max(clientRequestsCount, deletedRequestIds.size);
 
-      if (serverFullPurge || batchStillExisted) {
-        const auditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-        await adminRes.db
-          .collection('gatePassAuditEvents')
-          .doc(auditId)
-          .set({
-            id: auditId,
-            requestId: batchId,
-            actorUid: decoded.uid,
-            actorRole: 'HOD',
-            actorName: (hodName || 'Dr. Vivek Sharma (HOD)').slice(0, 100),
-            action: 'BATCH_PURGED',
-            timestamp: FieldValue.serverTimestamp(),
-            metadata: {
-              batchId,
-              batchName: effectiveBatchName,
-              purgedStudentsCount: finalUids.length,
-              purgedRequestsCount: totalPurgedRequests,
-              purgedFirestoreDocs: cleanedServerRecordsCount,
-            },
-          });
-      }
-
       res.json({
         success: true,
         serverPurgeCompleted: true,
@@ -2919,27 +2800,6 @@ function escapeEmailHtml(value: string): string {
         deletedRequestIds.size
       );
 
-      if (serverFullPurge) {
-        const auditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-        await adminRes.db
-          .collection('gatePassAuditEvents')
-          .doc(auditId)
-          .set({
-            id: auditId,
-            requestId: 'ALL_TGS',
-            actorUid: decoded.uid,
-            actorRole: 'HOD',
-            actorName: (hodName || 'Dr. Vivek Sharma (HOD)').slice(0, 100),
-            action: 'ALL_TGS_PURGED',
-            timestamp: FieldValue.serverTimestamp(),
-            metadata: {
-              purgedTgsCount: finalUids.length,
-              purgedPendingRequestsCount: totalPurgedPendingRequests,
-              purgedFirestoreDocs: cleanedServerRecordsCount,
-            },
-          });
-      }
-
       res.json({
         success: true,
         serverPurgeCompleted: true,
@@ -3181,21 +3041,6 @@ function escapeEmailHtml(value: string): string {
             loginId: outcome.row.loginId,
             error: outcome.error,
           });
-          const failAuditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-          dbBatch.set(adminRes.db.collection('gatePassAuditEvents').doc(failAuditId), {
-            id: failAuditId,
-            actorUid: decoded.uid,
-            actorRole: 'HOD',
-            actorName: hodName.slice(0, 100),
-            action: 'PROVISIONING_FAILED',
-            timestamp: serverTimestamp,
-            metadata: {
-              role,
-              rowNumber: outcome.row.rowNumber,
-              loginId: outcome.row.loginId,
-              reason: outcome.error.slice(0, 160),
-            },
-          });
           continue;
         }
 
@@ -3308,27 +3153,9 @@ function escapeEmailHtml(value: string): string {
         }
       }
 
-      const totalSucceeded = cumulativeSucceeded + credentials.length;
-      const totalFailed = cumulativeFailed + failed.length;
-      if (isFinalChunk && totalSucceeded > 0) {
-        const exportAuditId = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-        dbBatch.set(adminRes.db.collection('gatePassAuditEvents').doc(exportAuditId), {
-          id: exportAuditId,
-          actorUid: decoded.uid,
-          actorRole: 'HOD',
-          actorName: hodName.slice(0, 100),
-          action: 'CREDENTIALS_EXPORTED',
-          timestamp: serverTimestamp,
-          metadata: {
-            role,
-            batchName: batch?.name || 'All',
-            succeeded: totalSucceeded,
-            failed: totalFailed,
-          },
-        });
+      if (credentials.length > 0) {
+        await dbBatch.commit();
       }
-
-      await dbBatch.commit();
 
       res.json({
         ok: true,

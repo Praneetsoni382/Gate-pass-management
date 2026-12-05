@@ -4,7 +4,6 @@ import {
   FolderPlus,
   GraduationCap,
   Users,
-  ShieldCheck,
   User,
   LogOut,
   Menu,
@@ -20,14 +19,11 @@ import {
   Eye,
   RotateCcw,
   Shield,
+  QrCode,
 } from 'lucide-react';
 import {
   AcademicBatch,
-  AccountInvite,
-  AuditEvent,
   GatePassRequest,
-  GateScanRecord,
-  StudentProfile,
   TGProfile,
   UserAccount,
 } from '../../types';
@@ -36,10 +32,10 @@ import { filterPendingHodRequests } from '../../utils/historyFilters';
 import { StudentsManagementView } from './StudentsManagementView';
 import { TGsManagementView } from './TGsManagementView';
 import { GuardsManagementView } from './GuardsManagementView';
-import { AuditLogsView } from './AuditLogsView';
+import { GateScansView } from './GateScansView';
 import { HodGatePassHistoryView } from './HodGatePassHistoryView';
 
-export type HodSection = 'HOME' | 'HISTORY' | 'AUDIT' | 'STUDENTS' | 'TGS' | 'GUARDS';
+export type HodSection = 'HOME' | 'HISTORY' | 'SCANS' | 'STUDENTS' | 'TGS' | 'GUARDS';
 export type HodHomeTab = 'PENDING_APPROVAL' | 'ALL_REQUESTS';
 
 interface HodDashboardShellProps {
@@ -68,19 +64,11 @@ interface HodDashboardShellProps {
   busyId: string | null;
   onInspectPass: (req: GatePassRequest) => void;
   batches: AcademicBatch[];
-  allUsers: UserAccount[];
-  allInvites: AccountInvite[];
-  allStudentProfiles: StudentProfile[];
-  allTgProfiles: TGProfile[];
   tgs: TGProfile[];
-  auditLogs: AuditEvent[];
-  gateScans?: GateScanRecord[];
   hasMoreHistory?: boolean;
   loadingMoreHistory?: boolean;
   onLoadMoreHistory?: () => void;
-  hasMoreLogs?: boolean;
-  loadingMoreLogs?: boolean;
-  onLoadMoreLogs?: () => void;
+  onRefreshHodData?: () => void | Promise<void>;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
   pendingAlertControl?: React.ReactNode;
@@ -100,7 +88,6 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   onOpenCreateBatch,
   searchQuery,
   onChangeSearchQuery,
-
   totalStudents,
   totalTGs,
   pendingTgCount,
@@ -112,19 +99,11 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   allRequests,
   onInspectPass,
   batches,
-  allUsers,
-  allInvites,
-  allStudentProfiles,
-  allTgProfiles,
   tgs,
-  auditLogs,
-  gateScans = [],
   hasMoreHistory = false,
   loadingMoreHistory = false,
   onLoadMoreHistory,
-  hasMoreLogs = false,
-  loadingMoreLogs = false,
-  onLoadMoreLogs,
+  onRefreshHodData,
   notificationBell,
   notificationBanner,
   pendingAlertControl,
@@ -148,10 +127,10 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   }> = [
     { id: 'HOME', label: 'Dashboard', icon: Home },
     { id: 'HISTORY', label: 'Gate Pass History', icon: History },
+    { id: 'SCANS', label: 'Gate Scans', icon: QrCode },
     { id: 'STUDENTS', label: 'Manage Students', icon: GraduationCap },
     { id: 'TGS', label: 'Manage TGs', icon: Users },
     { id: 'GUARDS', label: 'Manage Guards', icon: Shield },
-    { id: 'AUDIT', label: 'Audit Logs', icon: ShieldCheck },
   ];
 
   const handleToggleSidebar = () => {
@@ -308,7 +287,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
       ? 'SISTec College - Teacher Guardian Administration'
       : hodSection === 'GUARDS'
       ? 'SISTec College - Security Guard Access Management'
-      : 'SISTec College - System Audit Trail';
+      : 'SISTec College - Security Gate QR Scan Log';
 
   return (
     <div
@@ -853,48 +832,37 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
             />
           )}
 
-          {/* 3. AUDIT TRAIL */}
-          {hodSection === 'AUDIT' && (
-            <AuditLogsView
-              logs={auditLogs}
-              gateScans={gateScans}
-              hasMoreLogs={hasMoreLogs}
-              loadingMoreLogs={loadingMoreLogs}
-              onLoadMoreLogs={onLoadMoreLogs}
-            />
-          )}
+          {/* 3. GATE SCANS LOG */}
+          {hodSection === 'SCANS' && <GateScansView />}
 
-          {/* 3. STUDENTS MANAGEMENT */}
+          {/* 4. STUDENTS MANAGEMENT */}
           {hodSection === 'STUDENTS' && (
             <StudentsManagementView
               batches={batches}
-              allUsers={allUsers}
-              invites={allInvites}
-              studentProfiles={allStudentProfiles}
               allRequests={allRequests}
               hodUid={currentUser.uid}
               hodName={currentUser.displayName}
+              onDataMutated={onRefreshHodData}
             />
           )}
 
-          {/* 4. TGs MANAGEMENT */}
+          {/* 5. TGs MANAGEMENT */}
           {hodSection === 'TGS' && (
             <TGsManagementView
-              allUsers={allUsers}
-              tgProfiles={allTgProfiles}
               tgDirectory={tgs}
               batches={batches}
               allRequests={allRequests}
               hodUid={currentUser.uid}
               hodName={currentUser.displayName}
+              onDataMutated={onRefreshHodData}
             />
           )}
 
-          {/* 5. GUARDS MANAGEMENT */}
+          {/* 6. GUARDS MANAGEMENT */}
           {hodSection === 'GUARDS' && (
             <GuardsManagementView
-              allUsers={allUsers}
               hodEmail={currentUser.loginId}
+              onDataMutated={onRefreshHodData}
             />
           )}
         </main>

@@ -52,8 +52,27 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
   const [sendingTest, setSendingTest] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const prefDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingPrefsRef = useRef<{ pushEnabled?: boolean; inAppEnabled?: boolean } | null>(null);
+  const isMountedRef = useRef(true);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (prefDebounceTimerRef.current !== null) {
+        clearTimeout(prefDebounceTimerRef.current);
+        prefDebounceTimerRef.current = null;
+      }
+      if (pendingPrefsRef.current) {
+        const pending = pendingPrefsRef.current;
+        pendingPrefsRef.current = null;
+        void pushService.updateMyPreferences(pending).catch(() => {});
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -74,14 +93,20 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
         pushService.getMyDevices(),
         pushService.getMyPreferences(),
       ]);
-      setDevices(devList);
-      setPrefs(userPrefs);
+      if (isMountedRef.current) {
+        setDevices(devList);
+        setPrefs(userPrefs);
+      }
     } catch (err: unknown) {
-      setSettingsError(
-        formatUserErrorMessage(err, 'Unable to load notification settings right now.')
-      );
+      if (isMountedRef.current) {
+        setSettingsError(
+          formatUserErrorMessage(err, 'Unable to load notification settings right now.')
+        );
+      }
     } finally {
-      setLoadingSettings(false);
+      if (isMountedRef.current) {
+        setLoadingSettings(false);
+      }
     }
   };
 
@@ -91,19 +116,47 @@ export const NotificationBellInbox: React.FC<NotificationBellInboxProps> = ({
     }
   }, [isOpen, activeTab]);
 
-  const handleTogglePref = async (
+  const handleTogglePref = (
     key: 'pushEnabled' | 'inAppEnabled',
     nextVal: boolean
   ) => {
     setSettingsError(null);
-    try {
-      const updated = await pushService.updateMyPreferences({ [key]: nextVal });
-      if (updated) setPrefs(updated);
-    } catch (err: unknown) {
-      setSettingsError(
-        formatUserErrorMessage(err, 'Unable to update notification preferences.')
-      );
+    setPrefs((prev) =>
+      prev
+        ? { ...prev, [key]: nextVal, updatedAt: Date.now() }
+        : prev
+    );
+
+    pendingPrefsRef.current = {
+      ...(pendingPrefsRef.current || {}),
+      [key]: nextVal,
+    };
+
+    if (prefDebounceTimerRef.current !== null) {
+      clearTimeout(prefDebounceTimerRef.current);
     }
+
+    prefDebounceTimerRef.current = setTimeout(() => {
+      prefDebounceTimerRef.current = null;
+      const payload = pendingPrefsRef.current;
+      pendingPrefsRef.current = null;
+      if (!payload) return;
+
+      void pushService
+        .updateMyPreferences(payload)
+        .then((updated) => {
+          if (isMountedRef.current && updated && !pendingPrefsRef.current) {
+            setPrefs(updated);
+          }
+        })
+        .catch((err: unknown) => {
+          if (isMountedRef.current) {
+            setSettingsError(
+              formatUserErrorMessage(err, 'Unable to update notification preferences.')
+            );
+          }
+        });
+    }, 2200);
   };
 
   const handleSendTest = async () => {

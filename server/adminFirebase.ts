@@ -412,7 +412,7 @@ export async function enforceSharedRateLimit(
   maxCount: number,
   windowMs = DEFAULT_RATE_LIMIT_WINDOW_MS
 ): Promise<boolean> {
-  const { FieldValue } = await import('firebase-admin/firestore');
+  const { FieldValue, Timestamp } = await import('firebase-admin/firestore');
   const safeId = limitId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   const ref = db.collection('recoveryRateLimits').doc(safeId);
   const now = Date.now();
@@ -425,6 +425,7 @@ export async function enforceSharedRateLimit(
         scope,
         count: 1,
         windowStartedAt: now,
+        expiresAt: Timestamp.fromMillis(now + windowMs),
         updatedAt: FieldValue.serverTimestamp(),
       });
       return true;
@@ -440,6 +441,7 @@ export async function enforceSharedRateLimit(
         scope,
         count: 1,
         windowStartedAt: now,
+        expiresAt: Timestamp.fromMillis(now + windowMs),
         updatedAt: FieldValue.serverTimestamp(),
       });
       return true;
@@ -451,6 +453,7 @@ export async function enforceSharedRateLimit(
 
     tx.update(ref, {
       count: count + 1,
+      expiresAt: Timestamp.fromMillis((windowStartedAt || now) + windowMs),
       updatedAt: FieldValue.serverTimestamp(),
     });
     return true;

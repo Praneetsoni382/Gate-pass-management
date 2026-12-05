@@ -706,90 +706,6 @@
         "tgName"
       ]
     },
-    "AuditEvent": {
-      "title": "AuditEvent",
-      "description": "Append-only tamper-resistant audit event log.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "requestId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "actorUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "actorRole": {
-          "type": "string",
-          "enum": ["HOD", "TG", "STUDENT", "GUARD"]
-        },
-        "actorName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 100
-        },
-        "action": {
-          "type": "string",
-          "enum": [
-            "ACCOUNT_PROVISIONED",
-            "PROVISIONING_FAILED",
-            "PASSWORD_CHANGED",
-            "HOD_PASSWORD_RESET",
-            "HOD_PROFILE_UPDATED",
-            "HOD_EMAIL_CHANGED",
-            "GUARD_CREATED",
-            "GUARD_STATUS_CHANGED",
-            "GUARD_PASSWORD_RESET",
-            "TG_DEACTIVATED",
-            "TG_DELETED",
-            "STUDENT_PURGED",
-            "TG_PURGED",
-            "ALL_TGS_PURGED",
-            "PROFILE_COMPLETED",
-            "RECOVERY_EMAIL_LINKED",
-            "RECOVERY_EMAIL_VERIFIED",
-            "PASSWORD_RESET_REQUESTED",
-            "PASSWORD_RESET_EMAIL_SENT",
-            "PASSWORD_RESET_COMPLETED",
-            "INVALID_RECOVERY_ATTEMPT",
-            "REQUEST_CREATED",
-            "TG_APPROVED",
-            "TG_REJECTED",
-            "HOD_APPROVED",
-            "HOD_REJECTED",
-            "PASS_EXPIRED",
-            "BATCH_CREATED",
-            "BATCH_ARCHIVED",
-            "BATCH_PURGED",
-            "CREDENTIALS_EXPORTED"
-          ]
-        },
-        "fromStatus": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "toStatus": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "timestamp": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "metadata": {
-          "type": "object"
-        }
-      },
-      "required": ["id", "actorUid", "actorRole", "actorName", "action", "timestamp"]
-    },
     "RecoveryRateLimit": {
       "title": "RecoveryRateLimit",
       "description": "Server-only rate limiting record for recovery OTP and forgot-password requests.",
@@ -1030,10 +946,6 @@
     "/gatePassRequests/{requestId}": {
       "schema": { "$ref": "#/entities/GatePassRequest" },
       "description": "Gate pass requests and 30-minute active passes."
-    },
-    "/gatePassAuditEvents/{eventId}": {
-      "schema": { "$ref": "#/entities/AuditEvent" },
-      "description": "Append-only immutable audit events."
     },
     "/recoveryRateLimits/{limitId}": {
       "schema": { "$ref": "#/entities/RecoveryRateLimit" },

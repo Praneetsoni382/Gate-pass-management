@@ -11,8 +11,18 @@ import {
 const IDB_NAME = 'sistec_gatepass_push_db';
 const IDB_STORE = 'kv';
 const DEVICE_ID_KEY = 'sistec_browser_device_id';
+const PUSH_REG_CACHE_PREFIX = 'push_reg_cache_';
+const PUSH_REG_TTL_MS = 24 * 60 * 60 * 1000;
 const memoryKvFallback = new Map<string, string>();
 let inFlightDeviceIdPromise: Promise<string> | null = null;
+
+interface CachedPushRegistration {
+  uid: string;
+  deviceId: string;
+  fcmToken: string;
+  permissionState: NotificationPermission;
+  registeredAt: number;
+}
 
 function openPushIdb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) {
@@ -363,6 +373,35 @@ export const pushService = {
         };
       }
 
+      const uid = auth.currentUser?.uid || '';
+      const deviceId = await getOrCreateBrowserDeviceId();
+
+      if (uid) {
+        try {
+          const cachedRaw = await idbGet(`${PUSH_REG_CACHE_PREFIX}${uid}`);
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw) as Partial<CachedPushRegistration>;
+            if (
+              cached.uid === uid &&
+              cached.deviceId === deviceId &&
+              cached.fcmToken === fcmToken &&
+              cached.permissionState === 'granted' &&
+              permission === 'granted' &&
+              typeof cached.registeredAt === 'number' &&
+              Date.now() - cached.registeredAt < PUSH_REG_TTL_MS
+            ) {
+              return {
+                ok: true,
+                status: 'REGISTERED',
+                deviceId,
+              };
+            }
+          }
+        } catch {
+          // Ignore malformed cache and re-register cleanly
+        }
+      }
+
       const headers = await getActiveAuthHeader();
       if (!headers) {
         return {
@@ -372,7 +411,6 @@ export const pushService = {
         };
       }
 
-      const deviceId = await getOrCreateBrowserDeviceId();
       const meta = detectBrowserMetadata();
       const resp = await fetch('/api/push/register', {
         method: 'POST',
@@ -388,6 +426,9 @@ export const pushService = {
       });
 
       if (!resp.ok) {
+        if (uid) {
+          await idbSet(`${PUSH_REG_CACHE_PREFIX}${uid}`, '').catch(() => {});
+        }
         const rawText = await resp.text().catch(() => '');
         let parsedError = '';
         try {
@@ -405,6 +446,17 @@ export const pushService = {
           status: 'BACKEND_UNAVAILABLE',
           message: detail,
         };
+      }
+
+      if (uid) {
+        const cacheEntry: CachedPushRegistration = {
+          uid,
+          deviceId,
+          fcmToken,
+          permissionState: permission,
+          registeredAt: Date.now(),
+        };
+        await idbSet(`${PUSH_REG_CACHE_PREFIX}${uid}`, JSON.stringify(cacheEntry)).catch(() => {});
       }
 
       return {
@@ -432,6 +484,10 @@ export const pushService = {
 
   async unregisterCurrentDeviceOnLogout(): Promise<void> {
     try {
+      const uid = auth.currentUser?.uid || '';
+      if (uid) {
+        await idbSet(`${PUSH_REG_CACHE_PREFIX}${uid}`, '').catch(() => {});
+      }
       const headers = await getActiveAuthHeader();
       if (!headers) return;
       const deviceId = await getOrCreateBrowserDeviceId();

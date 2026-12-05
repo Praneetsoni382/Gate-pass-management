@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import {
   Search,
   Eye,
@@ -8,6 +9,7 @@ import {
   Users,
   CheckCircle2,
   UserPlus,
+  RefreshCw,
 } from 'lucide-react';
 import { AcademicBatch, GatePassRequest, TGProfile, UserAccount } from '../../types';
 import { buildTGVaultRecords, TGVaultRecord } from '../../utils/vaultHelpers';
@@ -19,27 +21,33 @@ import { formatUserErrorMessage } from '../../utils/errorMessage';
 const BULK_TG_CONFIRM_PHRASE = 'DELETE ALL TGS';
 
 interface TGsManagementViewProps {
-  allUsers: UserAccount[];
-  tgProfiles: TGProfile[];
   tgDirectory: TGProfile[];
   batches: AcademicBatch[];
   allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
+  onDataMutated?: () => void | Promise<void>;
 }
 
 export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
-  allUsers,
-  tgProfiles,
   tgDirectory,
   batches,
   allRequests = [],
   hodUid,
   hodName,
+  onDataMutated,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeVaultTG, setActiveVaultTG] = useState<TGVaultRecord | null>(null);
   const [isImportOpen, setIsImportOpen] = useState(false);
+
+  const [loadedUsers, setLoadedUsers] = useState<UserAccount[]>([]);
+  const [loadedProfiles, setLoadedProfiles] = useState<TGProfile[]>([]);
+  const [hasMoreTgs, setHasMoreTgs] = useState(false);
+  const [loadingTgs, setLoadingTgs] = useState(true);
+  const [loadingMoreTgs, setLoadingMoreTgs] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   // Permanent TG purge confirmation state
   const [purgeConfirmTarget, setPurgeConfirmTarget] = useState<TGVaultRecord | null>(null);
@@ -53,9 +61,53 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   const [bulkPurgeSubmitting, setBulkPurgeSubmitting] = useState(false);
   const [bulkPurgeError, setBulkPurgeError] = useState<string | null>(null);
 
+  const loadTgs = useCallback(async (forceRefresh = false) => {
+    setLoadingTgs(true);
+    setLoadError(null);
+    try {
+      const res = await authService.fetchTGsPageForHOD({ pageSize: 50, forceRefresh });
+      setLoadedUsers(res.users);
+      setLoadedProfiles(res.profiles);
+      cursorRef.current = res.cursor;
+      setHasMoreTgs(res.hasMore);
+    } catch (err: unknown) {
+      setLoadError(formatUserErrorMessage(err, 'Unable to load Teacher Guardian records.'));
+    } finally {
+      setLoadingTgs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTgs(false);
+  }, [loadTgs]);
+
+  const handleLoadMoreTgs = async () => {
+    if (loadingMoreTgs || !hasMoreTgs || !cursorRef.current) return;
+    setLoadingMoreTgs(true);
+    setLoadError(null);
+    try {
+      const res = await authService.fetchTGsPageForHOD({
+        cursor: cursorRef.current,
+        pageSize: 50,
+      });
+      setLoadedUsers(res.users);
+      setLoadedProfiles(res.profiles);
+      cursorRef.current = res.cursor;
+      setHasMoreTgs(res.hasMore);
+    } catch (err: unknown) {
+      setLoadError(formatUserErrorMessage(err, 'Unable to load more Teacher Guardians.'));
+    } finally {
+      setLoadingMoreTgs(false);
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    await Promise.all([loadTgs(true), onDataMutated?.()]);
+  };
+
   const tgRecords = useMemo(
-    () => buildTGVaultRecords(allUsers, tgProfiles, tgDirectory, batches),
-    [allUsers, tgProfiles, tgDirectory, batches]
+    () => buildTGVaultRecords(loadedUsers, loadedProfiles, tgDirectory, batches),
+    [loadedUsers, loadedProfiles, tgDirectory, batches]
   );
 
   const filteredTGs = useMemo(() => {
@@ -96,6 +148,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       if (activeVaultTG?.uid === purgeConfirmTarget.uid) {
         setActiveVaultTG(null);
       }
+      await Promise.all([loadTgs(true), onDataMutated?.()]);
     } catch (err: unknown) {
       setPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently purge TG account.')
@@ -130,6 +183,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       setBulkPurgeConfirmText('');
       setActiveVaultTG(null);
       setPurgeConfirmTarget(null);
+      await Promise.all([loadTgs(true), onDataMutated?.()]);
     } catch (err: unknown) {
       setBulkPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently delete all Teacher Guardian accounts.')
@@ -166,6 +220,15 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
           <span className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
             {filteredTGs.length} TG(s)
           </span>
+          <button
+            type="button"
+            disabled={loadingTgs}
+            onClick={() => void handleManualRefresh()}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-sm font-extrabold transition-colors whitespace-nowrap disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${loadingTgs ? 'animate-spin' : ''}`} />
+            <span>{loadingTgs ? 'Loading…' : 'Refresh'}</span>
+          </button>
           <button
             type="button"
             onClick={() => setIsImportOpen(true)}
@@ -226,9 +289,31 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
         </div>
       )}
 
+      {loadError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-900 px-5 py-4 rounded-2xl text-sm font-semibold flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLoadError(null)}
+            className="text-rose-700 hover:text-rose-900 p-1"
+            aria-label="Dismiss error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* TGs Table */}
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        {filteredTGs.length === 0 ? (
+        {loadingTgs && filteredTGs.length === 0 ? (
+          <div className="p-12 text-center space-y-2 text-sm font-semibold text-slate-600">
+            <RefreshCw className="w-8 h-8 text-blue-500 mx-auto animate-spin" />
+            <p>Loading Teacher Guardians…</p>
+          </div>
+        ) : filteredTGs.length === 0 ? (
           <div className="p-12 text-center space-y-2 text-sm font-medium text-slate-600">
             <Users className="w-10 h-10 text-slate-300 mx-auto" />
             <p className="font-extrabold text-[#0b235a] text-base">No Teacher Guardians found</p>
@@ -317,6 +402,22 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
                 ))}
               </tbody>
             </table>
+
+            {hasMoreTgs && (
+              <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs font-bold text-slate-600">
+                <span className="tabular-nums">
+                  Loaded {loadedUsers.length} Teacher Guardian(s)
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingMoreTgs}
+                  onClick={() => void handleLoadMoreTgs()}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] font-extrabold disabled:opacity-50"
+                >
+                  {loadingMoreTgs ? 'Loading More…' : 'Load More'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -665,10 +766,13 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
         isOpen={isImportOpen}
         onClose={() => setIsImportOpen(false)}
         batches={batches}
-        existingUsers={allUsers}
+        existingUsers={loadedUsers}
         hodUid={hodUid}
         hodName={hodName}
         lockedRole="TG"
+        onImportComplete={() => {
+          void Promise.all([loadTgs(true), onDataMutated?.()]);
+        }}
       />
     </div>
   );
