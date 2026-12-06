@@ -392,6 +392,13 @@ export async function verifyAuthoritativeHodCaller(
   };
 }
 
+const PROTECTED_HOD_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedProtectedHodEmail: { email: string | null; fetchedAt: number } | null = null;
+
+export function clearProtectedHodEmailCache(): void {
+  cachedProtectedHodEmail = null;
+}
+
 export async function isProtectedHodEmail(
   db: AdminFirestore,
   rawEmail: string
@@ -399,8 +406,18 @@ export async function isProtectedHodEmail(
   const clean = String(rawEmail || '').trim().toLowerCase();
   if (!clean) return false;
   if (clean === FIXED_HOD_EMAIL) return true;
-  const hod = await resolveAuthoritativeHod(db);
-  return Boolean(hod && hod.email === clean);
+  const now = Date.now();
+  if (
+    !cachedProtectedHodEmail ||
+    now - cachedProtectedHodEmail.fetchedAt >= PROTECTED_HOD_CACHE_TTL_MS
+  ) {
+    const hod = await resolveAuthoritativeHod(db);
+    cachedProtectedHodEmail = {
+      email: hod?.email ?? null,
+      fetchedAt: now,
+    };
+  }
+  return Boolean(cachedProtectedHodEmail.email && cachedProtectedHodEmail.email === clean);
 }
 
 export const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;

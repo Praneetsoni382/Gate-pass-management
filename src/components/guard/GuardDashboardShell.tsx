@@ -145,7 +145,6 @@ export const GuardDashboardShell: React.FC<GuardDashboardShellProps> = ({ user, 
                   result: 'REJECTED',
                   reason: formatUserErrorMessage(err, 'Verification failed. Do not allow.'),
                   requestId: 'INVALID_QR',
-                  scanRecordWritten: false,
                 });
                 setViewState('RESULT');
               }

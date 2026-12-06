@@ -1,21 +1,8 @@
 import {
-  collection,
-  doc,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-} from 'firebase/firestore';
-import {
-  db,
-  handleFirestoreError,
   logFirestoreError,
   OperationType,
-  timestampToMillis,
 } from '../firebase';
-import { GatePassRequest, GateScanRecord, GateScanResult } from '../types';
+import { GatePassRequest, GateScanResult } from '../types';
 import {
   constantTimeHexEqual,
   PASS_VALIDITY_MS,
@@ -29,16 +16,12 @@ import {
   syncServerTimeOffset,
 } from '../utils/serverTime';
 
-const GATE_SCANS_COL = 'gateScans';
-
 // Session-local memory of verified pass timestamps so re-scans display
-// "Previously scanned at <time>" without requiring read access on gateScans.
+// "Previously scanned at <time>" without requiring Firestore reads/writes.
 const sessionScanTimestamps = new Map<string, number>();
-let cachedHodGateScans: GateScanRecord[] | null = null;
 
 export function clearGuardScanSessionCache(): void {
   sessionScanTimestamps.clear();
-  cachedHodGateScans = null;
 }
 
 export interface GuardVerificationOutcome {
@@ -47,36 +30,6 @@ export interface GuardVerificationOutcome {
   requestId: string;
   pass?: GatePassRequest;
   previousScanAt?: number;
-  scanRecordWritten: boolean;
-}
-
-async function writeGateScanRecord(params: {
-  requestId: string;
-  guardUid: string;
-  guardName: string;
-  result: GateScanResult;
-  reason: string;
-}): Promise<boolean> {
-  const safeReqId = /^[a-zA-Z0-9_-]{1,128}$/.test(params.requestId)
-    ? params.requestId
-    : 'INVALID_QR';
-  const rand = crypto.getRandomValues(new Uint32Array(2));
-  const scanId = `scan_${Date.now()}_${rand[0].toString(36)}${rand[1].toString(36)}`.slice(0, 120);
-
-  try {
-    await setDoc(doc(db, GATE_SCANS_COL, scanId), {
-      requestId: safeReqId,
-      guardUid: params.guardUid,
-      guardName: (params.guardName || 'Security Guard').trim().slice(0, 100),
-      result: params.result,
-      reason: (params.reason || params.result).trim().slice(0, 200),
-      scannedAt: serverTimestamp(),
-    });
-    return true;
-  } catch (error) {
-    logFirestoreError(error, OperationType.CREATE, `${GATE_SCANS_COL}/${scanId}`);
-    return false;
-  }
 }
 
 export const guardScanService = {
@@ -91,7 +44,6 @@ export const guardScanService = {
         result: 'REJECTED',
         reason: parsed.reason,
         requestId: 'INVALID_QR',
-        scanRecordWritten: false,
       };
     }
 
@@ -112,7 +64,6 @@ export const guardScanService = {
         result: 'REJECTED',
         reason,
         requestId,
-        scanRecordWritten: false,
       };
     }
 
@@ -121,7 +72,6 @@ export const guardScanService = {
         result: 'REJECTED',
         reason: 'Gate pass record not found.',
         requestId,
-        scanRecordWritten: false,
       };
     }
 
@@ -130,7 +80,6 @@ export const guardScanService = {
         result: 'REJECTED',
         reason: 'Invalid QR security token. Do not allow.',
         requestId,
-        scanRecordWritten: false,
       };
     }
 
@@ -145,7 +94,6 @@ export const guardScanService = {
         result: 'REJECTED',
         reason,
         requestId,
-        scanRecordWritten: false,
       };
     }
 
@@ -162,7 +110,6 @@ export const guardScanService = {
         result: 'REJECTED',
         reason: 'PASS EXPIRED',
         requestId,
-        scanRecordWritten: false,
       };
     }
 
@@ -170,61 +117,12 @@ export const guardScanService = {
     const previousScanAt = sessionScanTimestamps.get(cacheKey);
     sessionScanTimestamps.set(cacheKey, nowMs);
 
-    const scanRecordWritten = await writeGateScanRecord({
-      requestId,
-      guardUid: params.guardUid,
-      guardName: params.guardName,
-      result: 'VERIFIED',
-      reason: 'Active gate pass verified',
-    });
-
-    if (scanRecordWritten) {
-      cachedHodGateScans = null;
-    }
-
     return {
       result: 'VERIFIED',
       reason: 'Active gate pass verified',
       requestId,
       pass,
       previousScanAt,
-      scanRecordWritten,
     };
-  },
-
-  async fetchRecentGateScansForHOD(
-    maxCount = 50,
-    forceRefresh = false
-  ): Promise<GateScanRecord[]> {
-    if (!forceRefresh && cachedHodGateScans !== null) {
-      return cachedHodGateScans;
-    }
-
-    const q = query(
-      collection(db, GATE_SCANS_COL),
-      orderBy('scannedAt', 'desc'),
-      limit(Math.min(Math.max(maxCount, 1), 100))
-    );
-
-    try {
-      const snapshot = await getDocs(q);
-      const list: GateScanRecord[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          requestId: String(data.requestId || ''),
-          guardUid: String(data.guardUid || ''),
-          guardName: String(data.guardName || 'Security Guard'),
-          result: data.result === 'VERIFIED' ? 'VERIFIED' : 'REJECTED',
-          reason: String(data.reason || ''),
-          scannedAt: timestampToMillis(data.scannedAt),
-        };
-      });
-      list.sort((a, b) => b.scannedAt - a.scannedAt);
-      cachedHodGateScans = list;
-      return list;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, GATE_SCANS_COL);
-    }
   },
 };

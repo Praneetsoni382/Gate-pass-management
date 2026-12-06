@@ -21,6 +21,7 @@ import { authService, FIXED_HOD_EMAIL } from '../../services/authService';
 import { generateTemporaryPassword } from '../../utils/idGenerator';
 import { formatIST } from '../../utils/date';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
+import { isResourceExhaustedActive, isResourceExhaustedError } from '../../firebase';
 
 interface GuardsManagementViewProps {
   hodEmail: string;
@@ -41,6 +42,8 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
   const [loadingGuards, setLoadingGuards] = useState(true);
   const [loadingMoreGuards, setLoadingMoreGuards] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [refreshCooldown, setRefreshCooldown] = useState(false);
+  const refreshTimerRef = useRef<number | null>(null);
   const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
@@ -64,6 +67,12 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
   const [resetError, setResetError] = useState<string | null>(null);
 
   const loadGuards = useCallback(async (forceRefresh = false) => {
+    if (forceRefresh && isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
     setLoadingGuards(true);
     setLoadError(null);
     try {
@@ -72,7 +81,11 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
       cursorRef.current = res.cursor;
       setHasMoreGuards(res.hasMore);
     } catch (err: unknown) {
-      setLoadError(formatUserErrorMessage(err, 'Unable to load security guard accounts.'));
+      setLoadError(
+        isResourceExhaustedError(err)
+          ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+          : formatUserErrorMessage(err, 'Unable to load security guard accounts.')
+      );
     } finally {
       setLoadingGuards(false);
     }
@@ -82,8 +95,41 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
     void loadGuards(false);
   }, [loadGuards]);
 
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleManualRefresh = async () => {
+    if (loadingGuards || refreshCooldown) return;
+    if (isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
+    setRefreshCooldown(true);
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      setRefreshCooldown(false);
+      refreshTimerRef.current = null;
+    }, 60_000);
+    await loadGuards(true);
+  };
+
   const handleLoadMoreGuards = async () => {
     if (loadingMoreGuards || !hasMoreGuards || !cursorRef.current) return;
+    if (isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
     setLoadingMoreGuards(true);
     setLoadError(null);
     try {
@@ -95,7 +141,11 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
       cursorRef.current = res.cursor;
       setHasMoreGuards(res.hasMore);
     } catch (err: unknown) {
-      setLoadError(formatUserErrorMessage(err, 'Unable to load more guard accounts.'));
+      setLoadError(
+        isResourceExhaustedError(err)
+          ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+          : formatUserErrorMessage(err, 'Unable to load more guard accounts.')
+      );
     } finally {
       setLoadingMoreGuards(false);
     }
@@ -265,12 +315,14 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
           </span>
           <button
             type="button"
-            disabled={loadingGuards}
-            onClick={() => void loadGuards(true)}
+            disabled={loadingGuards || refreshCooldown}
+            onClick={() => void handleManualRefresh()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-xs font-extrabold transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingGuards ? 'animate-spin' : ''}`} />
-            <span>{loadingGuards ? 'Loading…' : 'Refresh'}</span>
+            <span>
+              {loadingGuards ? 'Loading…' : refreshCooldown ? 'Updated just now' : 'Refresh'}
+            </span>
           </button>
         </div>
       </div>

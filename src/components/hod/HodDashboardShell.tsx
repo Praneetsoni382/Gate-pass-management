@@ -19,7 +19,6 @@ import {
   Eye,
   RotateCcw,
   Shield,
-  QrCode,
 } from 'lucide-react';
 import {
   AcademicBatch,
@@ -32,10 +31,9 @@ import { filterPendingHodRequests } from '../../utils/historyFilters';
 import { StudentsManagementView } from './StudentsManagementView';
 import { TGsManagementView } from './TGsManagementView';
 import { GuardsManagementView } from './GuardsManagementView';
-import { GateScansView } from './GateScansView';
 import { HodGatePassHistoryView } from './HodGatePassHistoryView';
 
-export type HodSection = 'HOME' | 'HISTORY' | 'SCANS' | 'STUDENTS' | 'TGS' | 'GUARDS';
+export type HodSection = 'HOME' | 'HISTORY' | 'STUDENTS' | 'TGS' | 'GUARDS';
 export type HodHomeTab = 'PENDING_APPROVAL' | 'ALL_REQUESTS';
 
 interface HodDashboardShellProps {
@@ -127,7 +125,6 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   }> = [
     { id: 'HOME', label: 'Dashboard', icon: Home },
     { id: 'HISTORY', label: 'Gate Pass History', icon: History },
-    { id: 'SCANS', label: 'Gate Scans', icon: QrCode },
     { id: 'STUDENTS', label: 'Manage Students', icon: GraduationCap },
     { id: 'TGS', label: 'Manage TGs', icon: Users },
     { id: 'GUARDS', label: 'Manage Guards', icon: Shield },
@@ -285,9 +282,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
       ? 'SISTec College - Student Directory & Batch Roster'
       : hodSection === 'TGS'
       ? 'SISTec College - Teacher Guardian Administration'
-      : hodSection === 'GUARDS'
-      ? 'SISTec College - Security Guard Access Management'
-      : 'SISTec College - Security Gate QR Scan Log';
+      : 'SISTec College - Security Guard Access Management';
 
   return (
     <div
@@ -832,13 +827,11 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
             />
           )}
 
-          {/* 3. GATE SCANS LOG */}
-          {hodSection === 'SCANS' && <GateScansView />}
-
-          {/* 4. STUDENTS MANAGEMENT */}
+          {/* 3. STUDENTS MANAGEMENT */}
           {hodSection === 'STUDENTS' && (
             <StudentsManagementView
               batches={batches}
+              tgs={tgs}
               allRequests={allRequests}
               hodUid={currentUser.uid}
               hodName={currentUser.displayName}

@@ -148,16 +148,6 @@ export interface GatePassRequest {
 
 export type GateScanResult = 'VERIFIED' | 'REJECTED';
 
-export interface GateScanRecord {
-  id: string;
-  requestId: string;
-  guardUid: string;
-  guardName: string;
-  result: GateScanResult;
-  reason: string;
-  scannedAt: number;
-}
-
 // Zod Validation Schemas
 export const studentRequestSchema = z.object({
   reason: z

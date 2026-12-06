@@ -14,7 +14,7 @@
 
 | Service | Status | Implementation Details |
 |---|---|---|
-| **Cloud Firestore** | Provisioned & Active | Native mode in `asia-south1`, named database bound in `src/firebase.ts` and `server/recoveryService.ts`. Real-time `onSnapshot` listeners for active workflow queues and notifications, paired with on-demand cached `getDocs` queries for HOD directories and gate scans. |
+| **Cloud Firestore** | Provisioned & Active | Native mode in `asia-south1`, named database bound in `src/firebase.ts` and `server/recoveryService.ts`. Real-time `onSnapshot` listeners for active workflow queues and notifications, paired with on-demand cached `getDocs` queries for HOD directories. |
 | **Firebase Authentication (Primary + Isolated Email-Link Verifier)** | Institutional Email/Password Only | Google Sign-In permanently removed. Students (`@sistec.com`) and TGs (`@tg.com`) always sign in via their institutional login ID; HOD uses `praneetsoni20480@gmail.com`. Recovery email verification runs through an isolated in-memory secondary Auth app (`getRecoveryAuth()`) via `sendSignInLinkToEmail` + `signInWithEmailLink`, followed by immediate temporary shadow-account cleanup (`deleteUser`) so the primary institutional login identity is untouched. |
 | **Trusted Node.js Express Backend (`/server.ts`, `/server/recoveryService.ts`)** | Implemented (Spark-Compatible) | Runs on port `3000` serving Vite/SPA + `/api/recovery/*` endpoints (`status`, `forgot-password`, `confirm-reset`) using Firebase Admin SDK + transactional email (`RESEND_API_KEY` or `SMTP_*`). Returns HTTP `503` honestly if external credentials aren't configured. |
 | **Firestore Security Rules (`/firestore.rules`)** | Deployed | Zero-Trust ABAC rules enforcing `sign_in_provider == 'password'`, fixed HOD identity, approve-only gate pass transitions, one-time immutable finalized profiles (`studentProfiles`, `tgProfiles`, `users`), and default-deny on `recoveryRateLimits`. |
@@ -27,7 +27,7 @@
 1. **HOD (`praneetsoni20480@gmail.com`):**
    - Logs in strictly via Firebase Auth Email/Password (`sign_in_provider == 'password'`).
    - Forgot password uses `sendPasswordResetEmail()` directly to `praneetsoni20480@gmail.com`.
-   - Permanent 20:80 sidebar (`Dashboard`, `Create Batch`, `Gate Pass History`, `Manage Students`, `Manage TGs`, `Manage Guards`, `Gate Scans`).
+   - Permanent 20:80 sidebar (`Dashboard`, `Create Batch`, `Gate Pass History`, `Manage Students`, `Manage TGs`, `Manage Guards`).
 2. **Teacher Guardian (`@tg.com`) & Student (`@sistec.com`):**
    - **Step 1:** Sign in using HOD-provisioned institutional ID + initial password.
    - **Step 2 (`MandatoryPasswordChangeScreen`):** Change temporary password in Firebase Auth (`mustChangePassword: false`).

@@ -16,10 +16,9 @@ admins/{uid} ──────────────────────�
 users/{uid} ◄─── invites/{inviteId} (HOD-provisioned roster metadata)
   ├── role == 'STUDENT' ──► studentProfiles/{uid} (Immutable after Email Link verification)
   ├── role == 'TG'      ──► tgDirectory/{uid} & tgProfiles/{uid} (Immutable after Email Link verification)
-  ├── role == 'GUARD'   ──► gateScans/{scanId} (Append-only QR verification logs)
+  ├── role == 'GUARD'   ──► Read-only verification on gatePassRequests/{requestId} + studentPhotoVersions/{photoVersionId}
   ├── recoveryRateLimits/{limitId}     (Backend-only rate-limit counters)
   └── gatePassRequests/{gatePassNo} ◄──► studentRequestLocks/{studentUid} (1:1 active lock)
-           └──► gateScans/{scanId} (immutable Guard scan verifications)
 ```
 
 ---
@@ -63,6 +62,4 @@ Sliding/fixed window counters for `FORGOT_PASSWORD`, `GUARD_PASSWORD_RESET`, and
 ### 12. `recoveryChallenges/{challengeId}` *(Backend-Only)*
 Single-use, short-lived (15m) password recovery challenges bound to a verified personal recovery email (`recoveryEmail`). Client read/write completely denied (`allow read, write: if false;`).
 
-### 13. `gateScans/{scanId}` *(Guard Verification Log)*
-Immutable scan verification log (`requestId`, `guardUid`, `guardName`, `result: 'VERIFIED' | 'REJECTED'`, `reason`, `scannedAt`).
-- **Access:** Active `GUARD` may `create` (`guardUid == request.auth.uid && scannedAt == request.time`); `HOD` may `get` and `list`; `update` and `delete` permanently denied (`if false`).
+> **Note:** `gateScans` and `gatePassAuditEvents` were removed from the active schema and fall under global default-deny (`allow read, write: if false`).

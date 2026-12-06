@@ -17,6 +17,7 @@ import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
+import { isResourceExhaustedActive, isResourceExhaustedError } from '../../firebase';
 
 const BULK_TG_CONFIRM_PHRASE = 'DELETE ALL TGS';
 
@@ -47,6 +48,8 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   const [loadingTgs, setLoadingTgs] = useState(true);
   const [loadingMoreTgs, setLoadingMoreTgs] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [refreshCooldown, setRefreshCooldown] = useState(false);
+  const refreshTimerRef = useRef<number | null>(null);
   const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   // Permanent TG purge confirmation state
@@ -62,6 +65,12 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   const [bulkPurgeError, setBulkPurgeError] = useState<string | null>(null);
 
   const loadTgs = useCallback(async (forceRefresh = false) => {
+    if (forceRefresh && isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
     setLoadingTgs(true);
     setLoadError(null);
     try {
@@ -71,7 +80,11 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       cursorRef.current = res.cursor;
       setHasMoreTgs(res.hasMore);
     } catch (err: unknown) {
-      setLoadError(formatUserErrorMessage(err, 'Unable to load Teacher Guardian records.'));
+      setLoadError(
+        isResourceExhaustedError(err)
+          ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+          : formatUserErrorMessage(err, 'Unable to load Teacher Guardian records.')
+      );
     } finally {
       setLoadingTgs(false);
     }
@@ -83,6 +96,12 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
 
   const handleLoadMoreTgs = async () => {
     if (loadingMoreTgs || !hasMoreTgs || !cursorRef.current) return;
+    if (isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
     setLoadingMoreTgs(true);
     setLoadError(null);
     try {
@@ -95,13 +114,40 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       cursorRef.current = res.cursor;
       setHasMoreTgs(res.hasMore);
     } catch (err: unknown) {
-      setLoadError(formatUserErrorMessage(err, 'Unable to load more Teacher Guardians.'));
+      setLoadError(
+        isResourceExhaustedError(err)
+          ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+          : formatUserErrorMessage(err, 'Unable to load more Teacher Guardians.')
+      );
     } finally {
       setLoadingMoreTgs(false);
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleManualRefresh = async () => {
+    if (loadingTgs || refreshCooldown) return;
+    if (isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
+    setRefreshCooldown(true);
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      setRefreshCooldown(false);
+      refreshTimerRef.current = null;
+    }, 60_000);
     await Promise.all([loadTgs(true), onDataMutated?.()]);
   };
 
@@ -222,12 +268,14 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
           </span>
           <button
             type="button"
-            disabled={loadingTgs}
+            disabled={loadingTgs || refreshCooldown}
             onClick={() => void handleManualRefresh()}
             className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-sm font-extrabold transition-colors whitespace-nowrap disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${loadingTgs ? 'animate-spin' : ''}`} />
-            <span>{loadingTgs ? 'Loading…' : 'Refresh'}</span>
+            <span>
+              {loadingTgs ? 'Loading…' : refreshCooldown ? 'Updated just now' : 'Refresh'}
+            </span>
           </button>
           <button
             type="button"

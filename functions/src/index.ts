@@ -1,6 +1,6 @@
 import * as admin from 'firebase-admin';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getFirestore } from 'firebase-admin/firestore';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { z } from 'zod';
 
@@ -80,11 +80,10 @@ async function assertAuthorizedHOD(authContext: { uid: string; token?: Record<st
 
 async function executePermanentUserPurge(params: {
   hodUid: string;
-  hodName: string;
   targetUid: string;
   forcedRole?: 'STUDENT' | 'TG';
 }) {
-  const { hodUid, hodName, targetUid, forcedRole } = params;
+  const { hodUid, targetUid, forcedRole } = params;
 
   if (targetUid === hodUid) {
     throw new HttpsError('failed-precondition', 'Cannot delete the HOD administrator account.');
@@ -106,7 +105,6 @@ async function executePermanentUserPurge(params: {
   }
 
   const targetLoginId = String(targetData.loginId || '').trim().toLowerCase();
-  const targetName = String(targetData.displayName || '');
 
   // Delete Firebase Auth account permanently
   try {
@@ -176,26 +174,9 @@ async function executePermanentUserPurge(params: {
     }
   }
 
-  const auditId = `audit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  batch.set(db.collection('gatePassAuditEvents').doc(auditId), {
-    id: auditId,
-    requestId: targetUid,
-    actorUid: hodUid,
-    actorRole: 'HOD',
-    actorName: hodName.slice(0, 100),
-    action: targetRole === 'STUDENT' ? 'STUDENT_PURGED' : 'TG_PURGED',
-    timestamp: FieldValue.serverTimestamp(),
-    metadata: {
-      targetUid,
-      targetRole,
-      targetName,
-      targetLoginId,
-      purgedFirestoreDocs: allRefs.length,
-      authDeleted: true,
-    },
-  });
-
-  await batch.commit();
+  if (count > 0) {
+    await batch.commit();
+  }
 
   return {
     success: true,
@@ -218,14 +199,13 @@ export const ping = onCall({ region: REGION }, async () => {
  * Privileged HOD-only Permanent Student / TG Purge (Auth + all Firestore records)
  */
 export const hodPurgeUserAccount = onCall({ region: REGION }, async (request) => {
-  const { hodUid, hodName } = await assertAuthorizedHOD(request.auth);
+  const { hodUid } = await assertAuthorizedHOD(request.auth);
   const parsed = purgeUserInputSchema.safeParse(request.data);
   if (!parsed.success) {
     throw new HttpsError('invalid-argument', 'Invalid target UID or role.');
   }
   return executePermanentUserPurge({
     hodUid,
-    hodName,
     targetUid: parsed.data.targetUid,
     forcedRole: parsed.data.expectedRole,
   });
@@ -235,14 +215,13 @@ export const hodPurgeUserAccount = onCall({ region: REGION }, async (request) =>
  * Privileged HOD-only Teacher Guardian Permanent Purge
  */
 export const hodDeleteTgAccount = onCall({ region: REGION }, async (request) => {
-  const { hodUid, hodName } = await assertAuthorizedHOD(request.auth);
+  const { hodUid } = await assertAuthorizedHOD(request.auth);
   const parsed = purgeUserInputSchema.safeParse(request.data);
   if (!parsed.success) {
     throw new HttpsError('invalid-argument', 'Invalid TG UID.');
   }
   return executePermanentUserPurge({
     hodUid,
-    hodName,
     targetUid: parsed.data.targetUid,
     forcedRole: 'TG',
   });

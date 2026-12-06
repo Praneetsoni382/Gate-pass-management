@@ -475,21 +475,6 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidGateScan(data) {
-      return data.keys().hasAll([
-          'requestId', 'guardUid', 'guardName', 'result', 'reason', 'scannedAt'
-        ])
-        && data.keys().hasOnly([
-          'requestId', 'guardUid', 'guardName', 'result', 'reason', 'scannedAt'
-        ])
-        && isValidId(data.requestId)
-        && isValidId(data.guardUid)
-        && data.guardName is string && data.guardName.size() >= 2 && data.guardName.size() <= 100
-        && data.result in ['VERIFIED', 'REJECTED']
-        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 200
-        && data.scannedAt is timestamp;
-    }
-
     // ─── Collection Rules ──────────────────────────────────────────────────
 
     match /admins/{uid} {
@@ -811,7 +796,22 @@ service cloud.firestore {
           )
         );
 
-      allow update: if false;
+      // Student profiles remain permanently immutable to students and TGs.
+      // Only the HOD may reassign a student's Teacher Guardian to an active TG directory entry.
+      allow update: if isHOD()
+        && isValidId(uid)
+        && isValidStudentProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().loginId == existing().loginId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'assignedTgUid', 'assignedTgName', 'updatedAt'
+        ])
+        && exists(/databases/$(database)/documents/tgDirectory/$(incoming().assignedTgUid))
+        && getTgDirectory(incoming().assignedTgUid).active == true
+        && incoming().assignedTgName == getTgDirectory(incoming().assignedTgUid).fullName;
+
       allow delete: if isHOD() && isValidId(uid);
     }
 
@@ -1084,10 +1084,6 @@ service cloud.firestore {
       allow delete: if isHOD() && isValidId(requestId);
     }
 
-    match /gatePassAuditEvents/{eventId} {
-      allow read, write: if false;
-    }
-
     match /recoveryRateLimits/{limitId} {
       allow read, write: if false;
     }
@@ -1156,16 +1152,6 @@ service cloud.firestore {
 
     match /notificationEventLocks/{lockId} {
       allow read, write: if false;
-    }
-
-    match /gateScans/{scanId} {
-      allow get, list: if isHOD();
-      allow create: if isGuard()
-        && isValidId(scanId)
-        && isValidGateScan(incoming())
-        && incoming().guardUid == request.auth.uid
-        && incoming().scannedAt == request.time;
-      allow update, delete: if false;
     }
   }
 }

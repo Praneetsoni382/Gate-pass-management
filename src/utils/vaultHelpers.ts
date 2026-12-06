@@ -20,6 +20,7 @@ export interface StudentVaultRecord {
   profileStatusLabel: string;
   contactNumber: string;
   parentContact: string;
+  assignedTgUid: string;
   assignedTgName: string;
   photoVersionId?: string;
   photoUpdatedAt?: number;
@@ -112,6 +113,7 @@ export function buildStudentVaultRecords(
         profileStatusLabel: isProfileDone ? 'Completed' : 'Pending',
         contactNumber: profile?.contactNumber || 'Pending',
         parentContact: profile?.parentContact || 'Pending',
+        assignedTgUid: profile?.assignedTgUid || '',
         assignedTgName: profile?.assignedTgName || 'Pending',
         photoVersionId: profile?.photoVersionId,
         photoUpdatedAt: profile?.photoUpdatedAt,
@@ -198,6 +200,7 @@ export function buildStudentVaultRecordForTG(profile: StudentProfile): StudentVa
     profileStatusLabel: 'Completed & Locked',
     contactNumber: profile.contactNumber || '—',
     parentContact: profile.parentContact || '—',
+    assignedTgUid: profile.assignedTgUid || '',
     assignedTgName: profile.assignedTgName || '—',
     photoVersionId: profile.photoVersionId,
     photoUpdatedAt: profile.photoUpdatedAt,

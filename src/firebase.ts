@@ -9,9 +9,8 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
   Timestamp,
-  doc,
-  getDocFromServer,
 } from 'firebase/firestore';
 import { getFunctions } from 'firebase/functions';
 import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
@@ -20,22 +19,19 @@ import firebaseConfig from '../firebase-applet-config.json';
 // Initialize primary Firebase App from provisioned firebase-applet-config.json
 export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Firestore targeting the provisioned named database
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-
-async function testConnection() {
+// Initialize Firestore targeting the provisioned named database with automatic
+// long-polling fallback for environments/iframes where WebChannel streaming fails.
+export const db = (() => {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
-}
-
-if (typeof window !== 'undefined') {
-  void testConnection();
-}
+})();
 
 // Initialize Auth with explicit device-local persistence (IndexedDB -> browser persistence fallback)
 // so returning users on this device enter directly into their own active session
@@ -164,6 +160,10 @@ export function clearResourceExhausted(): void {
       // Ignore subscriber errors
     }
   });
+}
+
+export function isResourceExhaustedActive(): boolean {
+  return resourceExhaustedActive;
 }
 
 export function subscribeResourceExhausted(cb: ResourceExhaustedListener): () => void {

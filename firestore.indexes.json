@@ -25,14 +25,6 @@
       ]
     },
     {
-      "collectionGroup": "gatePassAuditEvents",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "actorUid", "mode": "ASCENDING" },
-        { "fieldPath": "timestamp", "mode": "DESCENDING" }
-      ]
-    },
-    {
       "collectionGroup": "studentProfiles",
       "queryScope": "COLLECTION",
       "fields": [

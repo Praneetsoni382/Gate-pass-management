@@ -11,6 +11,7 @@ import nodemailer from 'nodemailer';
 import { z } from 'zod';
 import {
   FIXED_HOD_EMAIL,
+  clearProtectedHodEmailCache,
   enforceSharedRateLimit,
   getAdminServices,
   isProtectedHodEmail,
@@ -446,16 +447,33 @@ async function enforceFirestoreRateLimit(
   return enforceSharedRateLimit(db, limitId, scope, maxCount, RATE_LIMIT_WINDOW_MS);
 }
 
-function getConfiguredAppBaseUrl(): string | null {
+function getConfiguredAppBaseUrl(req?: Request): string | null {
   const raw = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed.origin;
-  } catch {
-    return null;
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore invalid URL
+    }
   }
+
+  if (req) {
+    const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (host) {
+      return `${proto}://${host}`;
+    }
+  }
+
+  const vercelUrl = (process.env.VERCEL_URL || '').trim().replace(/\/+$/, '');
+  if (vercelUrl) {
+    return `https://${vercelUrl}`;
+  }
+
+  return null;
 }
 
 export function createRecoveryRouter(): Router {
@@ -466,12 +484,12 @@ export function createRecoveryRouter(): Router {
     const adminRes = getAdminServices();
     const emailStatus = getEmailProviderStatus();
     const hmacSecretConfigured = Boolean(getProfileVerifyHmacSecret());
-    const appBaseUrlConfigured = Boolean(getConfiguredAppBaseUrl());
+    const appBaseUrlConfigured = Boolean(getConfiguredAppBaseUrl(_req));
     const missingConfig = [
       ...(adminRes.ok ? [] : adminRes.missingConfig),
       ...emailStatus.missing,
       ...(hmacSecretConfigured ? [] : ['PROFILE_VERIFY_SECRET']),
-      ...(appBaseUrlConfigured ? [] : ['APP_BASE_URL']),
+      ...(appBaseUrlConfigured ? [] : []),
     ];
 
     res.json({
@@ -547,6 +565,13 @@ function escapeEmailHtml(value: string): string {
     let displayName = String(bodyParsed.data.displayName || 'SISTec User').trim().slice(0, 100);
     let loginId = String(bodyParsed.data.loginId || '').trim().toLowerCase();
     const clientIp = getSafeClientIp(req);
+    const memIpAllowed = checkSlidingWindowMemoryLimit(`profile_verify_ip:${clientIp}`, 12);
+    if (!memIpAllowed) {
+      res.status(429).json({
+        error: 'Too many verification emails requested. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
 
     const adminRes = getAdminServices();
     if (adminRes.ok) {
@@ -732,6 +757,14 @@ function escapeEmailHtml(value: string): string {
     if (expectedUid && uid !== expectedUid) {
       res.status(403).json({
         error: 'This verification link belongs to a different institutional account.',
+      });
+      return;
+    }
+
+    const clientIp = getSafeClientIp(req);
+    if (!checkSlidingWindowMemoryLimit(`verify_profile_ip:${clientIp}`, 30)) {
+      res.status(429).json({
+        error: 'Too many verification attempts. Please wait 15 minutes and try again.',
       });
       return;
     }
@@ -1265,6 +1298,7 @@ function escapeEmailHtml(value: string): string {
         updatedAt: serverTs,
       });
       await batch.commit();
+      clearProtectedHodEmailCache();
 
       await adminRes.adminAuth.revokeRefreshTokens(hodAuth.uid).catch(() => {});
 
@@ -1451,6 +1485,15 @@ function escapeEmailHtml(value: string): string {
       return;
     }
 
+    const clientIp = getSafeClientIp(req);
+    const memIpAllowed = checkSlidingWindowMemoryLimit(`forgot_ip:${clientIp}`, 60);
+    if (!memIpAllowed) {
+      res.status(429).json({
+        error: 'Too many password reset attempts. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
+
     if (await isProtectedHodEmail(adminRes.db, rawLoginId)) {
       res.status(400).json({
         error: 'HOD accounts must use the HOD Password Reset flow.',
@@ -1488,11 +1531,8 @@ function escapeEmailHtml(value: string): string {
       }
     }
 
-    const clientIp = getSafeClientIp(req);
-
     const memIdAllowed = checkSlidingWindowMemoryLimit(`forgot_id:${rawLoginId}`, 5);
-    const memIpAllowed = checkSlidingWindowMemoryLimit(`forgot_ip:${clientIp}`, 60);
-    if (!memIdAllowed || !memIpAllowed) {
+    if (!memIdAllowed) {
       res.status(429).json({
         error: 'Too many password reset attempts. Please wait 15 minutes and try again.',
       });
@@ -1707,6 +1747,13 @@ function escapeEmailHtml(value: string): string {
     const { challengeId, recoveryIdToken, newPassword } = parsed.data;
     const clientIp = getSafeClientIp(req);
 
+    if (!checkSlidingWindowMemoryLimit(`confirm_link_ip:${clientIp}`, 10)) {
+      res.status(429).json({
+        error: 'Too many password reset confirmation attempts. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
+
     try {
       const ipAllowed = await enforceFirestoreRateLimit(
         adminRes.db,
@@ -1846,6 +1893,13 @@ function escapeEmailHtml(value: string): string {
     const identityToolkitUrl = `https://identitytoolkit.googleapis.com/v1/accounts:resetPassword?key=${encodeURIComponent(
       adminRes.appletConfig.apiKey
     )}`;
+
+    if (!checkSlidingWindowMemoryLimit(`confirm_reset_ip:${clientIp}`, 10)) {
+      res.status(429).json({
+        error: 'Too many password reset confirmation attempts. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
 
     try {
       const ipAllowed = await enforceFirestoreRateLimit(

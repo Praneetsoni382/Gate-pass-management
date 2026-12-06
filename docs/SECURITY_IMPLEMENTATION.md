@@ -25,8 +25,7 @@ All direct browser access to Cloud Firestore is governed by `/firestore.rules`, 
    - `POST /api/recovery/confirm-reset` confirms the reset via Firebase Identity Toolkit and calls `adminAuth.revokeRefreshTokens(uid)`.
 8. **Security Guard Role & Cryptographic QR Pass Verification:**
    - `isGuard()` permits active `GUARD` accounts to read (`allow get` only; `allow list` denied) single `gatePassRequests/{requestId}` documents and `studentPhotoVersions/{photoVersionId}` only when tied to an `APPROVED_ACTIVE` pass (`isGuardPhotoForActivePass`), preventing roster or profile enumeration.
-   - HOD final approval (`PENDING_HOD` → `APPROVED_ACTIVE`) atomically sets a once-written 128-bit hex `qrNonce` (`^[a-f0-9]{32}$`), verified via strict `GP1.<requestId>.<qrNonce>` parsing, constant-time hex comparison, and server-synced 30-minute expiry validation (`serverTime.ts`).
-   - Every verification attempt writes an immutable `gateScans/{scanId}` record (`allow create: if isGuard() && incoming().guardUid == request.auth.uid && incoming().scannedAt == request.time`, `allow get, list: if isHOD()`, `allow update, delete: if false`).
+   - HOD final approval (`PENDING_HOD` → `APPROVED_ACTIVE`) atomically sets a once-written 128-bit hex `qrNonce` (`^[a-f0-9]{32}$`), verified via strict `GP1.<requestId>.<qrNonce>` parsing, constant-time hex comparison, and server-synced 30-minute expiry validation (`serverTime.ts`). Scan verification is read-only (`gateScans` removed under global default-deny).
 
 ---
 

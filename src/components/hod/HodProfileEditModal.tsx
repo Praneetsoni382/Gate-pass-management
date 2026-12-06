@@ -127,7 +127,7 @@ export const HodProfileEditModal: React.FC<HodProfileEditModalProps> = ({
     setNameSaving(true);
     try {
       const updated = await authService.updateHodDisplayName(currentUser.uid, cleaned);
-      setNameSuccess('HOD display name updated across dashboard and audit records.');
+      setNameSuccess('HOD display name updated across the dashboard.');
       onNameUpdated(updated.displayName);
     } catch (err: unknown) {
       setNameError(formatUserErrorMessage(err, 'Failed to update HOD display name.'));

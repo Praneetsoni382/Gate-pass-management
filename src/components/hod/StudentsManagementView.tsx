@@ -16,6 +16,7 @@ import {
   AccountInvite,
   GatePassRequest,
   StudentProfile,
+  TGProfile,
   UserAccount,
 } from '../../types';
 import {
@@ -27,10 +28,12 @@ import { authService, HodStudentsPageResult } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
+import { isResourceExhaustedActive, isResourceExhaustedError } from '../../firebase';
 import { StudentPhoto } from '../common/StudentPhoto';
 
 interface StudentsManagementViewProps {
   batches: AcademicBatch[];
+  tgs?: TGProfile[];
   allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
@@ -39,6 +42,7 @@ interface StudentsManagementViewProps {
 
 export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   batches,
+  tgs = [],
   allRequests = [],
   hodUid,
   hodName,
@@ -59,6 +63,9 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   const [profilesWarning, setProfilesWarning] = useState(false);
   const [searchData, setSearchData] = useState<HodStudentsPageResult | null>(null);
   const [searching, setSearching] = useState(false);
+  const [refreshCooldown, setRefreshCooldown] = useState(false);
+  const refreshTimerRef = useRef<number | null>(null);
+  const loadSeqRef = useRef(0);
   const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   const [batchCounts, setBatchCounts] = useState<Map<string, number>>(new Map());
@@ -79,6 +86,12 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   const [batchPurgeSubmitting, setBatchPurgeSubmitting] = useState(false);
   const [batchPurgeError, setBatchPurgeError] = useState<string | null>(null);
 
+  // HOD Teacher Guardian reassignment state (per-student & bulk orphan repair)
+  const [vaultReassignTgUid, setVaultReassignTgUid] = useState('');
+  const [bulkReassignTgUid, setBulkReassignTgUid] = useState('');
+  const [reassignSubmitting, setReassignSubmitting] = useState(false);
+  const [reassignError, setReassignError] = useState<string | null>(null);
+
   const effectiveBatchId =
     selectedBatchId === 'ALL'
       ? 'ALL'
@@ -93,11 +106,17 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
 
   const loadBatchCounts = useCallback(
     async (forceRefresh = false) => {
+      if (isResourceExhaustedActive()) return;
       try {
         const counts = await authService.fetchBatchStudentCountsForHOD(batches, forceRefresh);
         setBatchCounts(counts);
       } catch (err: unknown) {
-        setLoadError((prev) => prev || formatUserErrorMessage(err, 'Unable to load batch counts.'));
+        setLoadError((prev) =>
+          prev ||
+          (isResourceExhaustedError(err)
+            ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+            : formatUserErrorMessage(err, 'Unable to load batch counts.'))
+        );
       }
     },
     [batches]
@@ -105,6 +124,15 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
 
   const loadStudents = useCallback(
     async (forceRefresh = false) => {
+      if (forceRefresh && isResourceExhaustedActive()) {
+        setLoadError(
+          'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+        );
+        return;
+      }
+      const seq = ++loadSeqRef.current;
+      cursorRef.current = null;
+      setHasMoreStudents(false);
       setLoadingStudents(true);
       setLoadError(null);
       try {
@@ -113,6 +141,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           pageSize: 50,
           forceRefresh,
         });
+        if (seq !== loadSeqRef.current) return;
         setLoadedUsers(res.users);
         setLoadedInvites(res.invites);
         setLoadedProfiles(res.profiles);
@@ -120,9 +149,16 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         cursorRef.current = res.cursor;
         setHasMoreStudents(res.hasMore);
       } catch (err: unknown) {
-        setLoadError(formatUserErrorMessage(err, 'Unable to load student records right now.'));
+        if (seq !== loadSeqRef.current) return;
+        setLoadError(
+          isResourceExhaustedError(err)
+            ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+            : formatUserErrorMessage(err, 'Unable to load student records right now.')
+        );
       } finally {
-        setLoadingStudents(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingStudents(false);
+        }
       }
     },
     [effectiveBatchId]
@@ -136,8 +172,23 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     void loadBatchCounts(false);
   }, [loadBatchCounts]);
 
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleLoadMoreStudents = async () => {
     if (loadingMoreStudents || !hasMoreStudents || !cursorRef.current) return;
+    if (isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
+    const seq = loadSeqRef.current;
     setLoadingMoreStudents(true);
     setLoadError(null);
     try {
@@ -146,49 +197,85 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         cursor: cursorRef.current,
         pageSize: 50,
       });
+      if (seq !== loadSeqRef.current) return;
       setLoadedUsers(res.users);
       setLoadedInvites(res.invites);
       setLoadedProfiles(res.profiles);
+      setProfilesWarning(Boolean(res.profilesUnavailable));
       cursorRef.current = res.cursor;
       setHasMoreStudents(res.hasMore);
     } catch (err: unknown) {
-      setLoadError(formatUserErrorMessage(err, 'Unable to load more students right now.'));
+      if (seq === loadSeqRef.current) {
+        setLoadError(
+          isResourceExhaustedError(err)
+            ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+            : formatUserErrorMessage(err, 'Unable to load more students right now.')
+        );
+      }
     } finally {
-      setLoadingMoreStudents(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingMoreStudents(false);
+      }
     }
   };
 
   const handleManualRefresh = async () => {
+    if (loadingStudents || refreshCooldown) return;
+    if (isResourceExhaustedActive()) {
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
+    setRefreshCooldown(true);
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      setRefreshCooldown(false);
+      refreshTimerRef.current = null;
+    }, 60_000);
     await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
   };
 
-  // Server-backed search: the table only holds one page (50) of "All Batches", so typing in the
-  // search box also looks up the full roster and merges the matches into the table.
+  // Server-backed search: the table only holds one page (50) at a time, so typing 3+ characters
+  // in the search box looks up the cached student roster and fetches up to 20 matching profiles.
   useEffect(() => {
     const q = searchQuery.trim();
-    if (q.length < 2) {
+    if (q.length < 3) {
       setSearchData(null);
       setSearching(false);
+      return;
+    }
+    if (isResourceExhaustedActive()) {
+      setSearching(false);
+      setLoadError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
       return;
     }
     let cancelled = false;
     setSearching(true);
     const timer = window.setTimeout(() => {
       authService
-        .searchStudentsForHOD({ term: q, batchId: effectiveBatchId })
+        .searchStudentsForHOD({ term: q, batchId: effectiveBatchId, maxResults: 20 })
         .then((res) => {
           if (!cancelled) setSearchData(res);
         })
         .catch((err: unknown) => {
           if (!cancelled) {
             setSearchData(null);
-            setLoadError(formatUserErrorMessage(err, 'Unable to search students right now.'));
+            setLoadError(
+              isResourceExhaustedError(err)
+                ? 'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+                : formatUserErrorMessage(err, 'Unable to search students right now.')
+            );
           }
         })
         .finally(() => {
           if (!cancelled) setSearching(false);
         });
-    }, 350);
+    }, 700);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -280,10 +367,81 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     });
   }, [allStudentRecords, selectedBatch, searchQuery]);
 
+  const activeTgIdSet = useMemo(() => new Set(tgs.map((t) => t.uid)), [tgs]);
+
+  const studentsWithUnavailableTg = useMemo(
+    () =>
+      filteredStudents.filter(
+        (s) =>
+          s.profileCompleted &&
+          (!s.assignedTgUid || !activeTgIdSet.has(s.assignedTgUid))
+      ),
+    [filteredStudents, activeTgIdSet]
+  );
+
+  useEffect(() => {
+    if (tgs.length === 0) {
+      setBulkReassignTgUid('');
+      return;
+    }
+    if (!bulkReassignTgUid || !activeTgIdSet.has(bulkReassignTgUid)) {
+      setBulkReassignTgUid(tgs[0].uid);
+    }
+  }, [tgs, bulkReassignTgUid, activeTgIdSet]);
+
   const openVault = (student: StudentVaultRecord) => {
     setActiveVaultStudent(student);
     setPurgeConfirmTarget(null);
     setPurgeError(null);
+    setReassignError(null);
+    const currentValid =
+      student.assignedTgUid && activeTgIdSet.has(student.assignedTgUid)
+        ? student.assignedTgUid
+        : tgs[0]?.uid || '';
+    setVaultReassignTgUid(currentValid);
+  };
+
+  const applyLocalTgReassignment = (
+    studentUids: string[],
+    assignedTgUid: string,
+    assignedTgName: string
+  ) => {
+    const uidSet = new Set(studentUids);
+    const patchProfile = (p: StudentProfile): StudentProfile =>
+      uidSet.has(p.uid) ? { ...p, assignedTgUid, assignedTgName } : p;
+
+    setLoadedProfiles((prev) => prev.map(patchProfile));
+    setSearchData((prev) =>
+      prev ? { ...prev, profiles: prev.profiles.map(patchProfile) } : prev
+    );
+    setActiveVaultStudent((prev) =>
+      prev && uidSet.has(prev.uid) ? { ...prev, assignedTgUid, assignedTgName } : prev
+    );
+  };
+
+  const handleReassignStudentTGs = async (studentUids: string[], newTgUid: string) => {
+    if (reassignSubmitting || studentUids.length === 0 || !newTgUid) return;
+    setReassignError(null);
+    setPurgeSuccess(null);
+    setReassignSubmitting(true);
+
+    try {
+      const res = await authService.reassignStudentsTGByHOD({
+        studentUids,
+        newTgUid,
+      });
+      applyLocalTgReassignment(studentUids, res.assignedTgUid, res.assignedTgName);
+      setPurgeSuccess(
+        `Reassigned ${res.updatedCount} student(s) to Teacher Guardian ${res.assignedTgName}. They can submit gate pass requests immediately.`
+      );
+      await loadStudents(true);
+    } catch (err: unknown) {
+      setReassignError(
+        formatUserErrorMessage(err, 'Failed to reassign Teacher Guardian.')
+      );
+    } finally {
+      setReassignSubmitting(false);
+    }
   };
 
   const handleConfirmPurgeStudent = async () => {
@@ -401,12 +559,14 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           </div>
           <button
             type="button"
-            disabled={loadingStudents}
+            disabled={loadingStudents || refreshCooldown}
             onClick={() => void handleManualRefresh()}
             className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-sm font-extrabold transition-colors whitespace-nowrap disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${loadingStudents ? 'animate-spin' : ''}`} />
-            <span>{loadingStudents ? 'Loading…' : 'Refresh'}</span>
+            <span>
+              {loadingStudents ? 'Loading…' : refreshCooldown ? 'Updated just now' : 'Refresh'}
+            </span>
           </button>
           <button
             type="button"
@@ -473,8 +633,61 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <span>
             Students are listed, but their profile details (branch, contact, TG) could not be read.
-            Deploy the latest Firestore rules to the database, then press Refresh.
+            Deploy the latest database security rules, then press Refresh.
           </span>
+        </div>
+      )}
+
+      {studentsWithUnavailableTg.length > 0 && !loadingStudents && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-950 px-5 py-4 rounded-2xl text-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-extrabold">
+                {studentsWithUnavailableTg.length} completed student(s) in this view have an unavailable or removed Teacher Guardian.
+              </p>
+              <p className="text-xs text-amber-800 font-medium mt-0.5">
+                {tgs.length > 0
+                  ? 'Select an active Teacher Guardian to reassign these students so they can create gate pass requests.'
+                  : 'No active Teacher Guardians exist right now. Import or add a Teacher Guardian in the Teacher Guardians tab first.'}
+              </p>
+              {reassignError && !activeVaultStudent && (
+                <p className="text-xs text-rose-700 font-bold mt-1">{reassignError}</p>
+              )}
+            </div>
+          </div>
+          {tgs.length > 0 && (
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              <select
+                aria-label="Select Teacher Guardian for affected students"
+                value={bulkReassignTgUid}
+                onChange={(e) => setBulkReassignTgUid(e.target.value)}
+                disabled={reassignSubmitting}
+                className="text-xs px-3 py-2 border border-amber-300 rounded-xl bg-white font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                {tgs.map((tg) => (
+                  <option key={tg.uid} value={tg.uid}>
+                    {tg.fullName}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={reassignSubmitting || !bulkReassignTgUid}
+                onClick={() =>
+                  void handleReassignStudentTGs(
+                    studentsWithUnavailableTg.map((s) => s.uid),
+                    bulkReassignTgUid
+                  )
+                }
+                className="px-4 py-2 bg-[#0b235a] hover:bg-[#1768eb] text-white rounded-xl text-xs font-extrabold whitespace-nowrap disabled:opacity-50"
+              >
+                {reassignSubmitting
+                  ? 'Reassigning…'
+                  : `Reassign ${studentsWithUnavailableTg.length} Student(s)`}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -787,16 +1000,24 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
 
                 <div className="space-y-2.5">
                   <div className="font-extrabold text-[#0b235a]">Guardian &amp; Contact Information</div>
-                  <div className="flex justify-between py-1 border-b border-slate-100">
+                  <div className="flex justify-between py-1 border-b border-slate-100 gap-2">
                     <span className="text-slate-500">Contact TG</span>
                     <span
-                      className={`font-bold ${
+                      className={`font-bold text-right ${
                         activeVaultStudent.assignedTgName === 'Pending'
                           ? 'text-amber-700'
-                          : 'text-slate-900'
+                          : activeVaultStudent.profileCompleted &&
+                              (!activeVaultStudent.assignedTgUid ||
+                                !activeTgIdSet.has(activeVaultStudent.assignedTgUid))
+                            ? 'text-rose-700'
+                            : 'text-slate-900'
                       }`}
                     >
                       {activeVaultStudent.assignedTgName}
+                      {activeVaultStudent.profileCompleted &&
+                        (!activeVaultStudent.assignedTgUid ||
+                          !activeTgIdSet.has(activeVaultStudent.assignedTgUid)) &&
+                        ' (Unavailable / Removed)'}
                     </span>
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-100">
@@ -845,6 +1066,66 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Reassign Teacher Guardian (HOD Administration) */}
+              {activeVaultStudent.profileCompleted && (
+                <div className="pt-4 border-t border-slate-200 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="font-extrabold text-[#0b235a] text-sm">
+                        Assign / Reassign Teacher Guardian
+                      </div>
+                      <p className="text-xs text-slate-600 font-medium">
+                        Update this student&apos;s assigned active Teacher Guardian for future gate pass requests.
+                      </p>
+                    </div>
+                    {tgs.length > 0 ? (
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        <select
+                          aria-label="Reassign Teacher Guardian"
+                          value={vaultReassignTgUid}
+                          onChange={(e) => setVaultReassignTgUid(e.target.value)}
+                          disabled={reassignSubmitting}
+                          className="text-xs px-3 py-2 border border-slate-300 rounded-xl bg-white font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          {tgs.map((tg) => (
+                            <option key={tg.uid} value={tg.uid}>
+                              {tg.fullName}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={
+                            reassignSubmitting ||
+                            !vaultReassignTgUid ||
+                            vaultReassignTgUid === activeVaultStudent.assignedTgUid
+                          }
+                          onClick={() =>
+                            void handleReassignStudentTGs(
+                              [activeVaultStudent.uid],
+                              vaultReassignTgUid
+                            )
+                          }
+                          className="px-3.5 py-2 bg-[#0b235a] hover:bg-[#1768eb] text-white rounded-xl text-xs font-extrabold whitespace-nowrap disabled:opacity-50"
+                        >
+                          {reassignSubmitting ? 'Updating…' : 'Update TG'}
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-xs font-bold text-amber-700">
+                        No active Teacher Guardians available
+                      </span>
+                    )}
+                  </div>
+                  {reassignError && (
+                    <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-semibold flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <span>{reassignError}</span>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Permanent Student Purge (HOD Administration) */}
               <div className="pt-4 border-t border-slate-200 space-y-3">

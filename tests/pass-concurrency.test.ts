@@ -65,10 +65,12 @@ describe('Concurrency, ID Uniqueness, Bounded Queries & Transaction Contracts', 
     expect(authServiceText).toContain('fetchGuardsPageForHOD(');
     expect(authServiceText).toContain('limit(500)');
 
-    // Guard scans only write gateScans on VERIFIED result and cache HOD reads
+    // Guard verification performs read-only pass/photo checks with zero gateScans writes or HOD scan logs
     expect(guardScanServiceText).toContain("result: 'VERIFIED'");
-    expect(guardScanServiceText).not.toMatch(/writeGateScanRecord\(\{[\s\S]*?result:\s*'REJECTED'/);
-    expect(guardScanServiceText).toContain('fetchRecentGateScansForHOD(');
+    expect(guardScanServiceText).not.toContain('writeGateScanRecord');
+    expect(guardScanServiceText).not.toContain('fetchRecentGateScansForHOD');
+    expect(guardScanServiceText).not.toContain('gateScans');
+    expect(fs.existsSync(path.join(rootDir, 'src/components/hod/GateScansView.tsx'))).toBe(false);
 
     // 24h client push token registration cache & debounced notification preferences
     expect(pushServiceText).toContain('24 * 60 * 60 * 1000');

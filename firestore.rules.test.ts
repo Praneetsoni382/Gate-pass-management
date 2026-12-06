@@ -131,36 +131,35 @@ describe('2. Firestore Rules Security Contract & Onboarding Gates', () => {
     );
   });
 
-  it('enforces strict state machine, ghost-field prevention (hasOnly), and complete audit collection lockdown', () => {
+  it('enforces strict state machine, ghost-field prevention (hasOnly), and global default-deny audit removal', () => {
     expect(rulesText).toContain('data.keys().hasOnly([');
     expect(rulesText).toContain("incoming().status in ['PENDING', 'CLAIMED']");
     expect(rulesText).toContain("incoming().status == 'PENDING_TG'");
     expect(rulesText).toContain("incoming().status == 'PENDING_HOD'");
     expect(rulesText).toContain("incoming().status == 'APPROVED_ACTIVE'");
     expect(rulesText).toContain("incoming().status == 'EXPIRED'");
-    expect(rulesText).toMatch(
-      /match \/gatePassAuditEvents\/\{eventId\}\s*\{\s*allow read, write: if false;\s*\}/
-    );
+    expect(rulesText).toContain('match /{document=**}');
+    expect(rulesText).not.toContain('match /gatePassAuditEvents/');
+    expect(rulesText).not.toContain('match /gateScans/');
   });
 
-  it('covers all 17 blueprint Firestore collections inside firestore.rules, removes audit helpers, and hardens notifications/preferences', () => {
+  it('covers all 16 blueprint Firestore collections inside firestore.rules, removes audit/scan collections, and hardens notifications/preferences', () => {
     const collections = Object.keys(blueprint.firestore).map((p) => p.split('/')[1]);
-    expect(collections.length).toBe(17);
+    expect(collections.length).toBe(16);
     expect(collections).toContain('studentPhotoVersions');
-    expect(collections).toContain('gateScans');
+    expect(collections).not.toContain('gateScans');
     expect(collections).not.toContain('gatePassAuditEvents');
     expect(blueprint.entities.AuditEvent).toBeUndefined();
+    expect(blueprint.entities.GateScan).toBeUndefined();
     for (const col of collections) {
       expect(rulesText).toContain(`match /${col}/`);
     }
     expect(rulesText).not.toContain('recoveryVerificationTokens');
 
-    // Applied rules completely lock down gatePassAuditEvents, enforce existing().read == false, and enforce 2s preference cooldown
-    expect(rulesText).toMatch(
-      /match \/gatePassAuditEvents\/\{eventId\}\s*\{\s*allow read, write: if false;\s*\}/
-    );
+    // Global default-deny covers removed audit/scan paths; enforce existing().read == false and 2s preference cooldown
     expect(rulesText).not.toContain('isValidAuditEvent');
     expect(rulesText).not.toContain('isValidAuditActionForRole');
+    expect(rulesText).not.toContain('isValidGateScan');
     expect(rulesText).toMatch(
       /match \/notifications\/\{notificationId\}[\s\S]*existing\(\)\.read == false/
     );
@@ -502,9 +501,9 @@ describe('7. Permanent Student/TG Purge Architecture (Firestore + Server + Cloud
 });
 
 describe('8. Firebase Email Link Verification, Immutable Profiles & Institutional Reset Architecture', () => {
-  it('enforces one-time verified creation, immutable updates, and HOD-only permanent purge rules in firestore.rules', () => {
+  it('enforces one-time verified creation, HOD-only TG reassignment, and permanent purge rules in firestore.rules', () => {
     expect(rulesText).toMatch(
-      /match \/studentProfiles\/\{uid\}[\s\S]*incoming\(\)\.recoveryEmailVerified == true[\s\S]*allow update: if false;[\s\S]*allow delete: if isHOD\(\) && isValidId\(uid\);/
+      /match \/studentProfiles\/\{uid\}[\s\S]*incoming\(\)\.recoveryEmailVerified == true[\s\S]*allow update: if isHOD\(\)[\s\S]*affectedKeys\(\)\.hasOnly\(\[\s*'assignedTgUid', 'assignedTgName', 'updatedAt'\s*\]\)[\s\S]*allow delete: if isHOD\(\) && isValidId\(uid\);/
     );
     expect(rulesText).toMatch(
       /match \/tgProfiles\/\{uid\}[\s\S]*!\('profileCompletedAt' in existing\(\)\)[\s\S]*allow delete: if isHOD\(\) && isValidId\(uid\);/
@@ -1192,6 +1191,22 @@ describe('13. Null-Resource Get Guards & Sanitized User Error Formatting', () =>
 
     expect(formatUserErrorMessage(new Error('REAUTH_REQUIRED'))).toBe('REAUTH_REQUIRED');
     expect(formatUserErrorMessage(new Error('The client is offline.'))).toContain('internet connection');
+    expect(
+      formatUserErrorMessage('[code=unavailable]: Failed to get document because the client is offline.')
+    ).toContain('internet connection');
+    expect(
+      formatUserErrorMessage(new Error('Could not reach Cloud Firestore backend.'))
+    ).toContain('internet connection');
+    expect(
+      formatUserErrorMessage('Your assigned Teacher Guardian is currently unavailable. Contact HOD.')
+    ).toBe('Your assigned Teacher Guardian is currently unavailable. Contact HOD.');
+    expect(
+      formatUserErrorMessage(
+        'Institutional sign-in is temporarily unavailable. Please contact your department administrator.'
+      )
+    ).toBe(
+      'Institutional sign-in is temporarily unavailable. Please contact your department administrator.'
+    );
     expect(formatUserErrorMessage({ code: 'resource-exhausted' }, 'Safe fallback')).toBe(
       'Service is busy, try again later.'
     );
@@ -1360,16 +1375,18 @@ describe('15. Guard Role, QR Nonce Integrity & Gate Scan Security Contracts', ()
     expect(constantTimeHexEqual(nonce, 'short')).toBe(false);
   });
 
-  it('enforces Guard RBAC, scoped single-doc pass reads, once-written qrNonce, and immutable gateScans in rules & blueprint', () => {
+  it('enforces Guard RBAC, scoped single-doc pass reads, once-written qrNonce, and removes gateScans from rules & blueprint', () => {
     const typesText = fs.readFileSync(path.join(rootDir, 'src/types/index.ts'), 'utf8');
 
     expect(typesText).toContain("'GUARD'");
-    expect(typesText).toContain('export interface GateScanRecord');
+    expect(typesText).toContain("export type GateScanResult = 'VERIFIED' | 'REJECTED';");
+    expect(typesText).not.toContain('GateScanRecord');
 
     // Rules checks for Guard role & strict isolation
     expect(rulesText).toContain('function isGuard()');
     expect(rulesText).toContain('function isGuardPhotoForActivePass(');
-    expect(rulesText).toContain('function isValidGateScan(');
+    expect(rulesText).not.toContain('isValidGateScan');
+    expect(rulesText).not.toContain('match /gateScans/');
     expect(rulesText).toContain("data.role in ['HOD', 'TG', 'STUDENT', 'GUARD']");
     expect(rulesText).toContain("incoming().role == 'GUARD'");
     expect(rulesText).toContain("incoming().role in ['TG', 'STUDENT', 'GUARD']");
@@ -1386,18 +1403,10 @@ describe('15. Guard Role, QR Nonce Integrity & Gate Scan Security Contracts', ()
     expect(gatePassBlock).toContain("!('qrNonce' in existing())");
     expect(gatePassBlock).toContain("incoming().qrNonce.matches('^[a-f0-9]{32}$')");
 
-    // gateScans: HOD-only read/list, active Guard-only create, immutable update/delete
-    const gateScansBlock = rulesText.match(/match \/gateScans\/\{scanId\}[\s\S]*?\n    \}/)?.[0] || '';
-    expect(gateScansBlock).toContain('allow get, list: if isHOD();');
-    expect(gateScansBlock).toContain('allow create: if isGuard()');
-    expect(gateScansBlock).toContain('incoming().guardUid == request.auth.uid');
-    expect(gateScansBlock).toContain('incoming().scannedAt == request.time');
-    expect(gateScansBlock).toContain('allow update, delete: if false;');
-
     // Blueprint parity
     expect(blueprint.entities.UserAccount.properties.role.enum).toContain('GUARD');
-    expect(blueprint.entities.GateScan).toBeTruthy();
-    expect(blueprint.firestore['/gateScans/{scanId}']).toBeTruthy();
+    expect(blueprint.entities.GateScan).toBeUndefined();
+    expect(blueprint.firestore['/gateScans/{scanId}']).toBeUndefined();
   });
 });
 

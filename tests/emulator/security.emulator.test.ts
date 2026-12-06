@@ -980,56 +980,53 @@ describe.skipIf(!hasEmulator)(
         })
       );
 
-      // Attack 31: Disabled Guard cannot read pass or create gateScans
+      // Attack 31: Disabled Guard cannot read passes
       await assertFails(getDoc(doc(disabledGuardDb, 'gatePassRequests', passId)));
-      await assertFails(
-        setDoc(doc(disabledGuardDb, 'gateScans', 'scan_disabled_1'), {
-          requestId: passId,
-          guardUid: DISABLED_GUARD_UID,
-          guardName: 'Disabled Guard',
-          result: 'REJECTED',
-          reason: 'Disabled guard attempt',
-          scannedAt: serverTimestamp(),
-        })
-      );
 
-      // Attack 32: Student/TG cannot create gateScans; Guard cannot spoof guardUid
-      await assertFails(
-        setDoc(doc(stu1Db, 'gateScans', 'scan_stu_1'), {
-          requestId: passId,
-          guardUid: STU1_UID,
-          guardName: 'Aarav Patel',
-          result: 'VERIFIED',
-          reason: 'Self scan',
-          scannedAt: serverTimestamp(),
-        })
-      );
-      await assertFails(
-        setDoc(doc(guardDb, 'gateScans', 'scan_spoof_1'), {
-          requestId: passId,
-          guardUid: 'someone_else',
-          guardName: 'Main Gate Guard',
-          result: 'VERIFIED',
-          reason: 'Active gate pass verified',
-          scannedAt: serverTimestamp(),
-        })
-      );
+      // Attack 32: gateScans is completely denied (read and write) for every role under default-deny
+      const sampleScanPayload = {
+        requestId: passId,
+        guardUid: GUARD_UID,
+        guardName: 'Main Gate Guard',
+        result: 'VERIFIED',
+        reason: 'Active gate pass verified',
+        scannedAt: serverTimestamp(),
+      };
+      await assertFails(setDoc(doc(guardDb, 'gateScans', 'scan_guard_1'), sampleScanPayload));
+      await assertFails(setDoc(doc(disabledGuardDb, 'gateScans', 'scan_disabled_1'), {
+        ...sampleScanPayload,
+        guardUid: DISABLED_GUARD_UID,
+      }));
+      await assertFails(setDoc(doc(stu1Db, 'gateScans', 'scan_stu_1'), {
+        ...sampleScanPayload,
+        guardUid: STU1_UID,
+      }));
+      await assertFails(setDoc(doc(tg1Db, 'gateScans', 'scan_tg_1'), {
+        ...sampleScanPayload,
+        guardUid: TG1_UID,
+      }));
+      await assertFails(setDoc(doc(hodDb, 'gateScans', 'scan_hod_1'), sampleScanPayload));
 
-      // Attack 33: Active Guard creates immutable gateScan; HOD reads it; update/delete rejected
-      await assertSucceeds(
-        setDoc(doc(guardDb, 'gateScans', 'scan_valid_1'), {
-          requestId: passId,
-          guardUid: GUARD_UID,
-          guardName: 'Main Gate Guard',
-          result: 'VERIFIED',
-          reason: 'Active gate pass verified',
-          scannedAt: serverTimestamp(),
-        })
-      );
-      await assertSucceeds(getDoc(doc(hodDb, 'gateScans', 'scan_valid_1')));
+      await assertFails(getDoc(doc(hodDb, 'gateScans', 'scan_valid_1')));
+      await assertFails(getDocs(query(collection(hodDb, 'gateScans'), limit(10))));
       await assertFails(getDoc(doc(guardDb, 'gateScans', 'scan_valid_1')));
-      await assertFails(updateDoc(doc(hodDb, 'gateScans', 'scan_valid_1'), { result: 'REJECTED' }));
-      await assertFails(deleteDoc(doc(hodDb, 'gateScans', 'scan_valid_1')));
+      await assertFails(getDoc(doc(stu1Db, 'gateScans', 'scan_valid_1')));
+      await assertFails(getDoc(doc(tg1Db, 'gateScans', 'scan_valid_1')));
+
+      // Attack 33: gatePassAuditEvents is completely denied (read and write) for every role under default-deny
+      const sampleAuditPayload = {
+        requestId: passId,
+        actorUid: HOD_UID,
+        actorRole: 'HOD',
+        action: 'PASS_APPROVED',
+        timestamp: serverTimestamp(),
+      };
+      await assertFails(setDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_hod_1'), sampleAuditPayload));
+      await assertFails(setDoc(doc(tg1Db, 'gatePassAuditEvents', 'audit_tg_1'), sampleAuditPayload));
+      await assertFails(setDoc(doc(stu1Db, 'gatePassAuditEvents', 'audit_stu_1'), sampleAuditPayload));
+      await assertFails(setDoc(doc(guardDb, 'gatePassAuditEvents', 'audit_guard_1'), sampleAuditPayload));
+      await assertFails(getDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_hod_1')));
+      await assertFails(getDocs(query(collection(hodDb, 'gatePassAuditEvents'), limit(10))));
     });
   }
 );

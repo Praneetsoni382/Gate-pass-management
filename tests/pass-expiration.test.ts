@@ -629,7 +629,7 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
     expect(String(reqState.qrNonce)).toMatch(/^[a-f0-9]{32}$/);
     expect(lockState.status).toBe('APPROVED_ACTIVE');
 
-    // Step 3: Guard QR Scan (valid pass -> VERIFIED and writes 1 gateScans doc)
+    // Step 3: Guard QR Scan (valid pass -> VERIFIED with zero gateScans writes)
     const qrPayload = buildGatePassQrPayload('GP2026-FLOW1', String(reqState.qrNonce));
     const verifiedOutcome = await guardScanService.verifyAndRecordQrScan({
       rawQrText: qrPayload,
@@ -637,10 +637,9 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
       guardName: 'Ramesh Kumar',
     });
     expect(verifiedOutcome.result).toBe('VERIFIED');
-    expect(verifiedOutcome.scanRecordWritten).toBe(true);
-    expect(mockSetDoc).toHaveBeenCalledTimes(1);
+    expect(mockSetDoc).not.toHaveBeenCalled();
 
-    // Invalid QR nonce must return REJECTED with zero additional gateScans writes
+    // Invalid QR nonce must return REJECTED with zero writes
     const badNonce = `${String(reqState.qrNonce).slice(0, 31)}${
       String(reqState.qrNonce).endsWith('0') ? '1' : '0'
     }`;
@@ -650,7 +649,6 @@ describe('Server Clock Offset & Event-Driven Gate Pass Expiration', () => {
       guardName: 'Ramesh Kumar',
     });
     expect(rejectedOutcome.result).toBe('REJECTED');
-    expect(rejectedOutcome.scanRecordWritten).toBe(false);
-    expect(mockSetDoc).toHaveBeenCalledTimes(1);
+    expect(mockSetDoc).not.toHaveBeenCalled();
   });
 });

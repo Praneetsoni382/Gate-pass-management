@@ -14,11 +14,14 @@ import {
   Unsubscribe,
   QueryDocumentSnapshot,
   DocumentData,
+  DocumentReference,
 } from 'firebase/firestore';
 import {
   db,
   OperationType,
   handleFirestoreError,
+  isResourceExhaustedActive,
+  isResourceExhaustedError,
   logFirestoreError,
   timestampToMillis,
 } from '../firebase';
@@ -43,16 +46,42 @@ const inFlightExpireMap = new Map<string, Promise<boolean>>();
 function isNetworkOfflineError(error: unknown): boolean {
   const code =
     error && typeof error === 'object' && 'code' in error
-      ? String((error as { code?: unknown }).code || '')
+      ? String((error as { code?: unknown }).code || '').trim().toLowerCase()
       : '';
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
   return (
     code === 'unavailable' ||
-    msg.includes('unavailable') ||
+    code === 'deadline-exceeded' ||
+    /\[code=unavailable\]|\bcode[:=]\s*unavailable\b|\(unavailable\)/.test(msg) ||
     msg.includes('client is offline') ||
+    msg.includes('could not reach cloud') ||
+    msg.includes("backend didn't respond") ||
     msg.includes('failed to fetch') ||
-    msg.includes('network')
+    msg.includes('networkerror') ||
+    msg.includes('network error') ||
+    msg.includes('network request failed')
   );
+}
+
+async function getDocWithRetry(docRef: DocumentReference, retries = 2) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await getDoc(docRef);
+    } catch (err) {
+      lastError = err;
+      if (
+        isResourceExhaustedActive() ||
+        isResourceExhaustedError(err) ||
+        !isNetworkOfflineError(err) ||
+        attempt === retries
+      ) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+  throw lastError;
 }
 
 export function generateUniqueGatePassNo(year = new Date().getFullYear()): string {
@@ -357,7 +386,7 @@ export const passService = {
     const lockRef = doc(db, LOCKS_COL, data.studentUid);
     let initialLockSnap;
     try {
-      initialLockSnap = await getDoc(lockRef);
+      initialLockSnap = await getDocWithRetry(lockRef);
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, `${LOCKS_COL}/${data.studentUid}`);
     }
@@ -460,8 +489,10 @@ export const passService = {
     let createdRequestPayload: GatePassRequest | undefined;
 
     try {
-      await runTransaction(db, async (tx) => {
-        transactionStage = 'reading student profile and request lock';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await runTransaction(db, async (tx) => {
+            transactionStage = 'reading student profile and request lock';
         const profileRef = doc(db, PROFILES_COL, data.studentUid);
         const [lockSnap, profileSnap] = await Promise.all([
           tx.get(lockRef),
@@ -563,7 +594,21 @@ export const passService = {
           createdAt: getEstimatedServerNow(),
           updatedAt: getEstimatedServerNow(),
         };
-      });
+          });
+          break;
+        } catch (txError) {
+          if (
+            txError instanceof RequestRejectedError ||
+            isResourceExhaustedActive() ||
+            isResourceExhaustedError(txError) ||
+            !isNetworkOfflineError(txError) ||
+            attempt === 1
+          ) {
+            throw txError;
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
     } catch (error) {
       if (error instanceof RequestRejectedError) {
         return { success: false, error: error.message };
@@ -718,6 +763,9 @@ export const passService = {
     }
 
     const expirePromise = (async () => {
+      if (isResourceExhaustedActive()) {
+        return false;
+      }
       if (!hasSyncedServerClock() || isServerClockStale(60_000)) {
         await syncServerTimeOffset(isServerClockStale(60_000));
       }
@@ -778,7 +826,7 @@ export const passService = {
           error && typeof error === 'object' && 'code' in error
             ? String((error as { code?: unknown }).code)
             : '';
-        if (errCode === 'permission-denied') {
+        if (errCode === 'permission-denied' && !isResourceExhaustedActive() && !isResourceExhaustedError(error)) {
           await syncServerTimeOffset(true);
           await new Promise((r) => setTimeout(r, 1200));
           try {
@@ -809,6 +857,9 @@ export const passService = {
     staggerMs?: number;
     maxBatch?: number;
   }): Promise<{ expiredIds: string[]; failedIds: string[] }> {
+    if (isResourceExhaustedActive()) {
+      return { expiredIds: [], failedIds: [] };
+    }
     if (!hasSyncedServerClock() || isServerClockStale(60_000)) {
       await syncServerTimeOffset(isServerClockStale(60_000));
     }
@@ -825,6 +876,7 @@ export const passService = {
     const failedIds: string[] = [];
 
     for (const req of candidates) {
+      if (isResourceExhaustedActive()) break;
       const ok = await this.expirePass(
         req.id,
         req.studentUid,

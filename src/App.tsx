@@ -1,7 +1,12 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
-import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
-import { clearResourceExhausted, subscribeResourceExhausted } from './firebase';
+import { doc, getDoc, type QueryDocumentSnapshot, type DocumentData } from 'firebase/firestore';
+import {
+  clearResourceExhausted,
+  db,
+  isResourceExhaustedActive,
+  subscribeResourceExhausted,
+} from './firebase';
 import { formatIST, formatISTWithSeconds } from './utils/date';
 import {
   getEstimatedServerNow,
@@ -85,6 +90,7 @@ export default function App() {
   const historyCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   const [resourceExhaustedBanner, setResourceExhaustedBanner] = useState(false);
+  const [listenerEpoch, setListenerEpoch] = useState(0);
 
   const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
@@ -244,11 +250,20 @@ export default function App() {
     };
 
     const unsubClockSync = subscribeServerClockSync(refreshEstimatedClock);
+    let lastResyncAttemptMs = Date.now();
     void syncServerTimeOffset(true);
     refreshEstimatedClock();
 
     const triggerResync = () => {
       expiryBackoffRef.current.clear();
+      const now = Date.now();
+      if (hasSyncedServerClock() && !isServerClockStale(120_000) && now - lastResyncAttemptMs < 120_000) {
+        return;
+      }
+      if (!hasSyncedServerClock() && now - lastResyncAttemptMs < 15_000) {
+        return;
+      }
+      lastResyncAttemptMs = now;
       void syncServerTimeOffset(true);
     };
 
@@ -275,6 +290,7 @@ export default function App() {
       const wallJump = Math.abs(wallNow - lastWallTickMs);
       lastWallTickMs = wallNow;
       if (wallJump > 5000) {
+        lastResyncAttemptMs = wallNow;
         void syncServerTimeOffset(true);
       }
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
@@ -284,9 +300,10 @@ export default function App() {
 
     const periodicResyncTimer = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        lastResyncAttemptMs = Date.now();
         void syncServerTimeOffset(true);
       }
-    }, 60_000);
+    }, 300_000);
 
     return () => {
       unsubClockSync();
@@ -325,7 +342,37 @@ export default function App() {
     return subscribeResourceExhausted(setResourceExhaustedBanner);
   }, []);
 
+  useEffect(() => {
+    if (!resourceExhaustedBanner || !authReady || !currentUser || !isTabVisible) {
+      return;
+    }
+    const PROBE_INTERVAL_MS = 10 * 60 * 1000;
+    const timerId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      void getDoc(doc(db, 'users', currentUser.uid))
+        .then(() => {
+          clearResourceExhausted();
+          setListenerEpoch((prev) => prev + 1);
+        })
+        .catch(() => {
+          // Quota still exhausted or offline; keep current UI state until next 10-minute probe
+        });
+    }, PROBE_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [resourceExhaustedBanner, authReady, currentUser?.uid, isTabVisible]);
+
   const refreshHodSummary = useCallback(async () => {
+    if (isResourceExhaustedActive()) {
+      setActionError(
+        'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
+      );
+      return;
+    }
     try {
       const [fetchedBatches, fetchedTgs, counts, staleHods] = await Promise.all([
         batchService.fetchBatches(true),
@@ -453,6 +500,7 @@ export default function App() {
     currentUser?.role,
     currentUser?.mustChangePassword,
     currentUser?.profileCompleted,
+    listenerEpoch,
   ]);
 
   // Students read ONLY their own batch document and their own assigned TG directory entry
@@ -512,8 +560,7 @@ export default function App() {
 
       if (currentUser.role === 'HOD') {
         if (section === 'HISTORY') setHodSection('HISTORY');
-        else if (section === 'SCANS') setHodSection('SCANS');
-        else if (section === 'HOME' || !section) setHodSection('HOME');
+        else setHodSection('HOME');
         if (tab === 'ALL_REQUESTS') setHodHomeTab('ALL_REQUESTS');
         else setHodHomeTab('PENDING_APPROVAL');
         if (reqId) {
@@ -893,7 +940,15 @@ export default function App() {
 
   // ── Event-driven auto-expiration (server-time synced, role-staggered, visibility-aware) ──
   useEffect(() => {
-    if (!currentUser || currentUser.role === 'GUARD' || !isTabVisible || mergedRequests.length === 0) return;
+    if (
+      !currentUser ||
+      currentUser.role === 'GUARD' ||
+      !isTabVisible ||
+      resourceExhaustedBanner ||
+      mergedRequests.length === 0
+    ) {
+      return;
+    }
 
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -1008,7 +1063,7 @@ export default function App() {
         clearTimeout(timerId);
       }
     };
-  }, [mergedRequests, currentUser, isTabVisible]);
+  }, [mergedRequests, currentUser, isTabVisible, resourceExhaustedBanner]);
 
   // ── Auth handlers ────────────────────────────────────────────────────────
   const handleLoginSuccess = (user: UserAccount) => {
@@ -1079,7 +1134,9 @@ export default function App() {
       >
         <div className="flex items-center gap-2 font-semibold">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-          <span>Service is busy, try again later.</span>
+          <span>
+            Service is busy, try again later. Active gate passes and core approvals continue; admin screens resume automatically after the daily reset.
+          </span>
         </div>
         <button
           type="button"

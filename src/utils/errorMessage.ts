@@ -124,11 +124,16 @@ export function formatUserErrorMessage(
 
   if (
     rawCode === 'unavailable' ||
+    effectiveLower === 'unavailable' ||
+    /\[code=unavailable\]|\bcode[:=]\s*unavailable\b|\(unavailable\)/.test(effectiveLower) ||
     effectiveLower.includes('the client is offline') ||
-    effectiveLower.includes('unavailable') ||
+    effectiveLower.includes('client is offline') ||
+    effectiveLower.includes('could not reach cloud') ||
+    effectiveLower.includes("backend didn't respond") ||
     effectiveLower.includes('failed to fetch') ||
     effectiveLower.includes('networkerror') ||
-    effectiveLower.includes('network error')
+    effectiveLower.includes('network error') ||
+    effectiveLower.includes('network request failed')
   ) {
     return 'Unable to reach the server right now. Check your internet connection and try again.';
   }

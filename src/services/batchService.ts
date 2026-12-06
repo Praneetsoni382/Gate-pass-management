@@ -22,6 +22,8 @@ import { makeSafeDocId } from '../utils/idGenerator';
 const BATCHES_COLLECTION = 'batches';
 
 let cachedBatches: AcademicBatch[] | null = null;
+let inFlightBatchesPromise: Promise<AcademicBatch[]> | null = null;
+let batchCacheEpoch = 0;
 
 function mapBatchDoc(data: Record<string, unknown>, id: string): AcademicBatch {
   return {
@@ -38,27 +40,48 @@ function mapBatchDoc(data: Record<string, unknown>, id: string): AcademicBatch {
 
 export const batchService = {
   clearBatchCache(): void {
+    batchCacheEpoch += 1;
     cachedBatches = null;
+    inFlightBatchesPromise = null;
   },
 
   async fetchBatches(forceRefresh = false): Promise<AcademicBatch[]> {
     if (!forceRefresh && cachedBatches !== null) {
       return cachedBatches;
     }
-
-    try {
-      const q = query(
-        collection(db, BATCHES_COLLECTION),
-        where('status', 'in', ['ACTIVE', 'ARCHIVED'])
-      );
-      const snapshot = await getDocs(q);
-      const list = snapshot.docs.map((d) => mapBatchDoc(d.data(), d.id));
-      list.sort((a, b) => b.createdAt - a.createdAt);
-      cachedBatches = list;
-      return list;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, BATCHES_COLLECTION);
+    if (!forceRefresh && inFlightBatchesPromise) {
+      return inFlightBatchesPromise;
     }
+
+    const startEpoch = batchCacheEpoch;
+    const promise = (async () => {
+      try {
+        const q = query(
+          collection(db, BATCHES_COLLECTION),
+          where('status', 'in', ['ACTIVE', 'ARCHIVED'])
+        );
+        const snapshot = await getDocs(q);
+        const list = snapshot.docs.map((d) => mapBatchDoc(d.data(), d.id));
+        list.sort((a, b) => b.createdAt - a.createdAt);
+        if (batchCacheEpoch === startEpoch) {
+          cachedBatches = list;
+        }
+        return list;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, BATCHES_COLLECTION);
+      }
+    })();
+
+    const tracked = promise.finally(() => {
+      if (inFlightBatchesPromise === tracked) {
+        inFlightBatchesPromise = null;
+      }
+    });
+
+    if (!forceRefresh) {
+      inFlightBatchesPromise = tracked;
+    }
+    return tracked;
   },
 
   async getBatchById(batchId: string): Promise<AcademicBatch | null> {
@@ -114,7 +137,7 @@ export const batchService = {
       });
 
       await batch.commit();
-      cachedBatches = null;
+      this.clearBatchCache();
     } catch (error) {
       logFirestoreError(error, OperationType.WRITE, BATCHES_COLLECTION);
     }
@@ -154,6 +177,8 @@ export const batchService = {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+    batchCacheEpoch += 1;
+    inFlightBatchesPromise = null;
     cachedBatches = cachedBatches ? [created, ...cachedBatches] : null;
     return created;
   },

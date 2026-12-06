@@ -80,6 +80,7 @@ Gate_pass/
 
 2. **Configure environment:**
    Copy `.env.example` to `.env` and verify your Firebase project credentials.
+   - Set `VITE_FIREBASE_RECAPTCHA_SITE_KEY` to your Google reCAPTCHA v3 site key if enabling Firebase App Check enforcement in production (`src/firebase.ts` activates `ReCaptchaV3Provider` automatically when this key is present).
 
 3. **Start development server:**
    ```bash

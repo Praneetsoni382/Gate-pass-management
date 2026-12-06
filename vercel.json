@@ -12,6 +12,10 @@
   },
   "rewrites": [
     {
+      "source": "/api/server-time",
+      "destination": "/api/server-time"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api"
     },
