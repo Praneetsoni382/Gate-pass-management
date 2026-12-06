@@ -518,7 +518,8 @@ service cloud.firestore {
     match /users/{uid} {
       // Owner may inspect own status doc (for disabled/session checks); HOD may inspect any user doc
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isHOD());
-      allow list: if isHOD() && existing().role in ['HOD', 'TG', 'STUDENT', 'GUARD'];
+      // HOD may list users with any query shape (incl. documentId 'in' lookups used by the Students view)
+      allow list: if isHOD();
 
       allow create: if isSignedIn()
         && isValidId(uid)

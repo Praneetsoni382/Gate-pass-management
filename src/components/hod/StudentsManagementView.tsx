@@ -23,7 +23,7 @@ import {
   normalizeBatchMatch,
   StudentVaultRecord,
 } from '../../utils/vaultHelpers';
-import { authService } from '../../services/authService';
+import { authService, HodStudentsPageResult } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
@@ -56,6 +56,9 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   const [loadingStudents, setLoadingStudents] = useState(true);
   const [loadingMoreStudents, setLoadingMoreStudents] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [profilesWarning, setProfilesWarning] = useState(false);
+  const [searchData, setSearchData] = useState<HodStudentsPageResult | null>(null);
+  const [searching, setSearching] = useState(false);
   const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
 
   const [batchCounts, setBatchCounts] = useState<Map<string, number>>(new Map());
@@ -113,6 +116,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         setLoadedUsers(res.users);
         setLoadedInvites(res.invites);
         setLoadedProfiles(res.profiles);
+        setProfilesWarning(Boolean(res.profilesUnavailable));
         cursorRef.current = res.cursor;
         setHasMoreStudents(res.hasMore);
       } catch (err: unknown) {
@@ -158,9 +162,65 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
   };
 
+  // Server-backed search: the table only holds one page (50) of "All Batches", so typing in the
+  // search box also looks up the full roster and merges the matches into the table.
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setSearchData(null);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      authService
+        .searchStudentsForHOD({ term: q, batchId: effectiveBatchId })
+        .then((res) => {
+          if (!cancelled) setSearchData(res);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setSearchData(null);
+            setLoadError(formatUserErrorMessage(err, 'Unable to search students right now.'));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, effectiveBatchId]);
+
+  const mergedSource = useMemo(() => {
+    if (!searchData) {
+      return { users: loadedUsers, invites: loadedInvites, profiles: loadedProfiles };
+    }
+    const users = new Map<string, UserAccount>();
+    const invites = new Map<string, AccountInvite>();
+    const profiles = new Map<string, StudentProfile>();
+    [...loadedUsers, ...searchData.users].forEach((u) => users.set(u.uid, u));
+    [...loadedInvites, ...searchData.invites].forEach((i) => invites.set(i.id, i));
+    [...loadedProfiles, ...searchData.profiles].forEach((p) => profiles.set(p.uid, p));
+    return {
+      users: Array.from(users.values()),
+      invites: Array.from(invites.values()),
+      profiles: Array.from(profiles.values()),
+    };
+  }, [loadedUsers, loadedInvites, loadedProfiles, searchData]);
+
   const allStudentRecords = useMemo(
-    () => buildStudentVaultRecords(loadedUsers, loadedInvites, loadedProfiles, batches),
-    [loadedUsers, loadedInvites, loadedProfiles, batches]
+    () =>
+      buildStudentVaultRecords(
+        mergedSource.users,
+        mergedSource.invites,
+        mergedSource.profiles,
+        batches
+      ),
+    [mergedSource, batches]
   );
 
   const totalBatchesStudentCount = useMemo(() => {
@@ -333,7 +393,11 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
             />
           </div>
           <div className="text-sm text-slate-700 font-bold whitespace-nowrap tabular-nums">
-            Showing {filteredStudents.length} loaded student(s)
+            {searching
+              ? 'Searching…'
+              : searchQuery.trim()
+                ? `Found ${filteredStudents.length} student(s)`
+                : `Showing ${filteredStudents.length} loaded student(s)`}
           </div>
           <button
             type="button"
@@ -401,6 +465,16 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {profilesWarning && !loadError && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 px-5 py-3 rounded-2xl text-sm font-semibold flex items-start gap-2.5">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <span>
+            Students are listed, but their profile details (branch, contact, TG) could not be read.
+            Deploy the latest Firestore rules to the database, then press Refresh.
+          </span>
         </div>
       )}
 

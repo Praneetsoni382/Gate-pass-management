@@ -231,6 +231,8 @@ export interface HodStudentsPageResult {
   profiles: StudentProfile[];
   cursor: QueryDocumentSnapshot<DocumentData> | null;
   hasMore: boolean;
+  /** True when student profile documents could not be read (e.g. rules not deployed). */
+  profilesUnavailable?: boolean;
 }
 
 export interface HodTgsPageResult {
@@ -251,6 +253,7 @@ let cachedHodCounts: CachedHodCounts | null = null;
 let cachedStaleHodUsers: UserAccount[] | null = null;
 let cachedBatchCounts: Map<string, number> | null = null;
 let cachedAllStudentsPage: HodStudentsPageResult | null = null;
+let cachedAllStudentInvites: AccountInvite[] | null = null;
 const cachedBatchStudentsMap = new Map<string, HodStudentsPageResult>();
 let cachedTgsPage: HodTgsPageResult | null = null;
 let cachedGuardsPage: HodGuardsPageResult | null = null;
@@ -261,6 +264,7 @@ export function clearHodSessionCaches(): void {
   cachedStaleHodUsers = null;
   cachedBatchCounts = null;
   cachedAllStudentsPage = null;
+  cachedAllStudentInvites = null;
   cachedBatchStudentsMap.clear();
   cachedTgsPage = null;
   cachedGuardsPage = null;
@@ -1769,16 +1773,24 @@ export const authService = {
       }
 
       try {
+        let profilesUnavailable = false;
         const [invitesSnap, profilesSnap] = await Promise.all([
           getDocs(query(collection(db, INVITES_COL), where('batchId', '==', batchId))),
-          getDocs(query(collection(db, STUDENT_PROFILES_COL), where('batchId', '==', batchId))),
+          getDocs(
+            query(collection(db, STUDENT_PROFILES_COL), where('batchId', '==', batchId))
+          ).catch((err: unknown) => {
+            // Do not blank the whole table if only profile documents are unreadable.
+            logFirestoreError(err, OperationType.LIST, STUDENT_PROFILES_COL);
+            profilesUnavailable = true;
+            return null;
+          }),
         ]);
 
         const invites = invitesSnap.docs
           .map((d) => mapInviteDoc(d.data(), d.id))
           .filter((inv) => inv.role === 'STUDENT');
         const profileMap = new Map<string, StudentProfile>();
-        profilesSnap.docs.forEach((d) => {
+        (profilesSnap?.docs ?? []).forEach((d) => {
           const p = mapStudentProfileDoc(d.data(), d.id);
           profileMap.set(p.uid, p);
         });
@@ -1794,7 +1806,15 @@ export const authService = {
 
         const [userDocs, extraProfileDocs] = await Promise.all([
           fetchDocsInChunksByIds(USERS_COL, uidList),
-          fetchDocsInChunksByIds(STUDENT_PROFILES_COL, missingProfileUids),
+          profilesUnavailable
+            ? Promise.resolve([] as QueryDocumentSnapshot<DocumentData>[])
+            : fetchDocsInChunksByIds(STUDENT_PROFILES_COL, missingProfileUids).catch(
+                (err: unknown) => {
+                  logFirestoreError(err, OperationType.LIST, STUDENT_PROFILES_COL);
+                  profilesUnavailable = true;
+                  return [] as QueryDocumentSnapshot<DocumentData>[];
+                }
+              ),
         ]);
 
         const users = userDocs.map((d) => mapUserDoc(d.data(), d.id));
@@ -1809,8 +1829,9 @@ export const authService = {
           profiles: Array.from(profileMap.values()),
           cursor: null,
           hasMore: false,
+          profilesUnavailable,
         };
-        cachedBatchStudentsMap.set(batchId, result);
+        if (!profilesUnavailable) cachedBatchStudentsMap.set(batchId, result);
         return result;
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
@@ -1889,6 +1910,70 @@ export const authService = {
       return mergedResult;
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, USERS_COL);
+    }
+  },
+
+  /**
+   * Full-roster search for the HOD Students view. The roster (<= ~800 invite docs) is read once and
+   * cached for the session, matched in memory (name / login ID / branch / batch, "contains"),
+   * then only the matching students' user + profile docs are fetched (max `maxResults`).
+   */
+  async searchStudentsForHOD(params: {
+    term: string;
+    batchId?: string;
+    maxResults?: number;
+    forceRefresh?: boolean;
+  }): Promise<HodStudentsPageResult> {
+    const q = params.term.trim().toLowerCase();
+    const maxResults = Math.min(Math.max(params.maxResults || 40, 10), 60);
+    const empty: HodStudentsPageResult = {
+      users: [],
+      invites: [],
+      profiles: [],
+      cursor: null,
+      hasMore: false,
+    };
+    if (!q) return empty;
+
+    try {
+      if (params.forceRefresh || cachedAllStudentInvites === null) {
+        const snap = await getDocs(
+          query(collection(db, INVITES_COL), where('role', '==', 'STUDENT'))
+        );
+        cachedAllStudentInvites = snap.docs.map((d) => mapInviteDoc(d.data(), d.id));
+      }
+
+      const wantedBatch = params.batchId && params.batchId !== 'ALL' ? params.batchId : '';
+      const matches = cachedAllStudentInvites
+        .filter((inv) => {
+          if (wantedBatch && inv.batchId !== wantedBatch) return false;
+          return (
+            (inv.displayName || '').toLowerCase().includes(q) ||
+            (inv.loginId || '').toLowerCase().includes(q) ||
+            (inv.branch || '').toLowerCase().includes(q) ||
+            (inv.batchName || '').toLowerCase().includes(q)
+          );
+        })
+        .slice(0, maxResults);
+
+      const uids = matches.map((inv) => inv.claimedByUid || '').filter(Boolean);
+      const [userDocs, profileDocs] = await Promise.all([
+        fetchDocsInChunksByIds(USERS_COL, uids),
+        fetchDocsInChunksByIds(STUDENT_PROFILES_COL, uids).catch((err: unknown) => {
+          logFirestoreError(err, OperationType.LIST, STUDENT_PROFILES_COL);
+          return [] as QueryDocumentSnapshot<DocumentData>[];
+        }),
+      ]);
+
+      return {
+        users: userDocs.map((d) => mapUserDoc(d.data(), d.id)),
+        invites: matches,
+        profiles: profileDocs.map((d) => mapStudentProfileDoc(d.data(), d.id)),
+        cursor: null,
+        hasMore: false,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, INVITES_COL);
     }
   },
 
