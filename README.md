@@ -47,7 +47,7 @@ Designed to replace manual paper gate passes with a transparent, digital approva
 Gate_pass/
 ├── .firebaserc                     # Active Firebase project configuration
 ├── firebase.json                   # Hosting, Firestore, Storage & Emulator config
-├── firestore.rules                 # Strict least-privilege Firestore rules
+├── firestore.rules                 # Strict least-privilege Firestore security rules
 ├── firestore.indexes.json          # Composite query indexes
 ├── storage.rules                   # Private camera photo storage rules
 ├── .env.example                    # Environment template
