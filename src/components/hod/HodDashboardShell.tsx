@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   Home,
   FolderPlus,
   GraduationCap,
@@ -23,11 +24,16 @@ import {
 import {
   AcademicBatch,
   GatePassRequest,
+  HodRefreshTarget,
   TGProfile,
   UserAccount,
 } from '../../types';
 import { formatIST } from '../../utils/date';
 import { filterPendingHodRequests } from '../../utils/historyFilters';
+import type { StreamSyncMetadata } from '../../services/cache';
+import { SyncStatusBadge } from '../common/SyncStatusBadge';
+import { LiveClock } from '../common/LiveClock';
+import { CacheDiagnosticsModal } from './CacheDiagnosticsModal';
 import { StudentsManagementView } from './StudentsManagementView';
 import { TGsManagementView } from './TGsManagementView';
 import { GuardsManagementView } from './GuardsManagementView';
@@ -38,7 +44,8 @@ export type HodHomeTab = 'PENDING_APPROVAL' | 'ALL_REQUESTS';
 
 interface HodDashboardShellProps {
   currentUser: UserAccount;
-  currentTime: string;
+  currentTime?: string;
+  syncMeta?: StreamSyncMetadata;
   actionError: string | null;
   onDismissActionError: () => void;
   onLogout: () => void;
@@ -66,7 +73,7 @@ interface HodDashboardShellProps {
   hasMoreHistory?: boolean;
   loadingMoreHistory?: boolean;
   onLoadMoreHistory?: () => void;
-  onRefreshHodData?: () => void | Promise<void>;
+  onRefreshHodData?: (domains?: HodRefreshTarget[]) => void | Promise<void>;
   notificationBell?: React.ReactNode;
   notificationBanner?: React.ReactNode;
   pendingAlertControl?: React.ReactNode;
@@ -75,7 +82,8 @@ interface HodDashboardShellProps {
 
 export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   currentUser,
-  currentTime,
+  currentTime: _currentTime,
+  syncMeta,
   actionError,
   onDismissActionError,
   onLogout,
@@ -111,12 +119,26 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [pendingSearchQuery, setPendingSearchQuery] = useState('');
   const [pendingPageSize, setPendingPageSize] = useState(25);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
 
-  const filteredPendingHodRequests = filterPendingHodRequests(
-    pendingHodRequests,
-    pendingSearchQuery
+  const filteredPendingHodRequests = useMemo(
+    () => filterPendingHodRequests(pendingHodRequests, pendingSearchQuery),
+    [pendingHodRequests, pendingSearchQuery]
   );
-  const visiblePendingHodRequests = filteredPendingHodRequests.slice(0, pendingPageSize);
+  const visiblePendingHodRequests = useMemo(
+    () => filteredPendingHodRequests.slice(0, pendingPageSize),
+    [filteredPendingHodRequests, pendingPageSize]
+  );
+  const filteredPendingTgRequests = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return pendingTgRequests;
+    return pendingTgRequests.filter(
+      (r) =>
+        r.studentName.toLowerCase().includes(q) ||
+        r.gatePassNo.toLowerCase().includes(q) ||
+        r.tgName.toLowerCase().includes(q)
+    );
+  }, [pendingTgRequests, searchQuery]);
 
   const navItems: ReadonlyArray<{
     id: HodSection;
@@ -263,6 +285,18 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
 
         <button
           type="button"
+          onClick={() => {
+            setDiagnosticsOpen(true);
+            setMobileMenuOpen(false);
+          }}
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-blue-100 text-xs font-bold transition-colors"
+        >
+          <Activity className="w-3.5 h-3.5 text-emerald-300" />
+          <span>Cache &amp; Sync Status</span>
+        </button>
+
+        <button
+          type="button"
           onClick={onLogout}
           className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-white/30 hover:bg-white/10 text-white text-sm font-bold transition-colors"
         >
@@ -332,9 +366,10 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <SyncStatusBadge meta={syncMeta} variant="light" />
             <div className="hidden sm:inline-flex items-center gap-2 px-4 py-2 rounded-full border border-slate-300 bg-slate-50/80 text-[13px] sm:text-sm font-bold text-slate-800 tabular-nums">
               <Calendar className="w-4 h-4 text-[#1768eb]" />
-              <span>IST: {currentTime}</span>
+              <LiveClock />
             </div>
 
             {notificationBell}
@@ -768,17 +803,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
-                            {pendingTgRequests
-                              .filter((r) => {
-                                const q = searchQuery.trim().toLowerCase();
-                                if (!q) return true;
-                                return (
-                                  r.studentName.toLowerCase().includes(q) ||
-                                  r.gatePassNo.toLowerCase().includes(q) ||
-                                  r.tgName.toLowerCase().includes(q)
-                                );
-                              })
-                              .map((req) => (
+                            {filteredPendingTgRequests.map((req) => (
                                 <tr key={req.id} className="hover:bg-[#f8faff] transition-colors">
                                   <td className="px-5 py-3.5 font-mono font-extrabold text-[#1768eb]">
                                     {req.gatePassNo}
@@ -818,6 +843,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           {/* 2. GATE PASS HISTORY */}
           {hodSection === 'HISTORY' && (
             <HodGatePassHistoryView
+              hodUid={currentUser.uid}
               allRequests={allRequests}
               tgs={tgs}
               onOpenPass={onInspectPass}
@@ -860,6 +886,14 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           )}
         </main>
       </div>
+
+      <CacheDiagnosticsModal
+        isOpen={diagnosticsOpen}
+        onClose={() => setDiagnosticsOpen(false)}
+        onClearLocalCaches={() =>
+          void onRefreshHodData?.(['batches', 'tgs', 'counts', 'staleHods'])
+        }
+      />
     </div>
   );
 };

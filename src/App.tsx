@@ -7,7 +7,7 @@ import {
   isResourceExhaustedActive,
   subscribeResourceExhausted,
 } from './firebase';
-import { formatIST, formatISTWithSeconds } from './utils/date';
+import { formatIST } from './utils/date';
 import {
   getEstimatedServerNow,
   hasSyncedServerClock,
@@ -19,6 +19,7 @@ import { getHodRequestDisplayStatus } from './utils/historyFilters';
 import { formatUserErrorMessage } from './utils/errorMessage';
 import {
   GatePassRequest,
+  HodRefreshTarget,
   UserAccount,
   StudentProfile,
   AcademicBatch,
@@ -29,6 +30,7 @@ import {
 import { authService } from './services/authService';
 import {
   passService,
+  PASS_VALIDITY_MS,
   getNextExpiryTriggerDelayMs,
   getRoleExpiryStaggerMs,
   isPassLogicallyExpired,
@@ -45,6 +47,14 @@ import {
   pendingRequestAlertService,
   PendingRequestAlertSnapshot,
 } from './services/pendingRequestAlertService';
+import {
+  cacheInvalidationService,
+  crossTabSyncService,
+  firestoreCacheService,
+  listenerManager,
+  type SerializableQueryCursor,
+  type StreamSyncMetadata,
+} from './services/cache';
 import { StudentPhoto } from './components/common/StudentPhoto';
 
 import { LoginPage } from './pages/LoginPage';
@@ -82,23 +92,29 @@ export default function App() {
   });
   const [staleHodUsers, setStaleHodUsers] = useState<UserAccount[]>([]);
   const [tgStudents, setTgStudents] = useState<StudentProfile[]>([]);
+  const [tgStudentCount, setTgStudentCount] = useState<number>(0);
   const [studentProfile, setStudentProfile] = useState<StudentProfile | null>(null);
   const [tgProfile, setTgProfile] = useState<TGProfile | null>(null);
   const [extraHistoryRequests, setExtraHistoryRequests] = useState<GatePassRequest[]>([]);
   const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
-  const historyCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const historyCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null>(null);
+  const hodRefreshPendingTargetsRef = useRef<Set<HodRefreshTarget>>(new Set());
+  const hodRefreshDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hodRefreshResolversRef = useRef<Array<() => void>>([]);
+  const hodStaleSweepDoneUidRef = useRef<string | null>(null);
+  const storagePersistRequestedUidRef = useRef<string | null>(null);
 
   const [resourceExhaustedBanner, setResourceExhaustedBanner] = useState(false);
   const [listenerEpoch, setListenerEpoch] = useState(0);
+  const [syncMeta, setSyncMeta] = useState<StreamSyncMetadata>(() =>
+    listenerManager.getAggregateSyncMeta()
+  );
 
   const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
   );
   const [serverNowMs, setServerNowMs] = useState<number>(() => getEstimatedServerNow());
-  const [currentTime, setCurrentTime] = useState<string>(() =>
-    formatISTWithSeconds(getEstimatedServerNow())
-  );
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -241,18 +257,16 @@ export default function App() {
     }
   }, [pendingRecoveryVerify, pendingPasswordRecovery, pendingHodEmailVerify]);
 
-  // ── Continuous Backend Server IST Synchronization & UI Clock Tick ──────────
+  // ── Continuous Backend Server IST Synchronization (zero 1s App re-renders) ──
   useEffect(() => {
-    const refreshEstimatedClock = () => {
-      const estNow = getEstimatedServerNow();
-      setServerNowMs(estNow);
-      setCurrentTime(formatISTWithSeconds(estNow));
+    const refreshServerNow = () => {
+      setServerNowMs(getEstimatedServerNow());
     };
 
-    const unsubClockSync = subscribeServerClockSync(refreshEstimatedClock);
+    const unsubClockSync = subscribeServerClockSync(refreshServerNow);
     let lastResyncAttemptMs = Date.now();
     void syncServerTimeOffset(true);
-    refreshEstimatedClock();
+    refreshServerNow();
 
     const triggerResync = () => {
       expiryBackoffRef.current.clear();
@@ -272,6 +286,7 @@ export default function App() {
       setIsTabVisible(visible);
       pendingRequestAlertService.handleVisibilityChange(visible);
       if (visible) {
+        refreshServerNow();
         triggerResync();
       }
     };
@@ -285,18 +300,15 @@ export default function App() {
     }
 
     let lastWallTickMs = Date.now();
-    const tickTimer = setInterval(() => {
+    const wallJumpCheckTimer = setInterval(() => {
       const wallNow = Date.now();
       const wallJump = Math.abs(wallNow - lastWallTickMs);
       lastWallTickMs = wallNow;
-      if (wallJump > 5000) {
+      if (wallJump > 15_000) {
         lastResyncAttemptMs = wallNow;
         void syncServerTimeOffset(true);
       }
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        refreshEstimatedClock();
-      }
-    }, 1000);
+    }, 10_000);
 
     const periodicResyncTimer = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
@@ -307,7 +319,7 @@ export default function App() {
 
     return () => {
       unsubClockSync();
-      clearInterval(tickTimer);
+      clearInterval(wallJumpCheckTimer);
       clearInterval(periodicResyncTimer);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibility);
@@ -366,28 +378,198 @@ export default function App() {
     };
   }, [resourceExhaustedBanner, authReady, currentUser?.uid, isTabVisible]);
 
-  const refreshHodSummary = useCallback(async () => {
+  const refreshHodSummary = useCallback((targets?: HodRefreshTarget[]): Promise<void> => {
+    const requested: HodRefreshTarget[] =
+      targets === undefined ? ['batches', 'tgs', 'counts', 'staleHods'] : targets;
+    if (requested.length === 0) {
+      return Promise.resolve();
+    }
     if (isResourceExhaustedActive()) {
       setActionError(
         'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
       );
-      return;
+      return Promise.resolve();
     }
-    try {
-      const [fetchedBatches, fetchedTgs, counts, staleHods] = await Promise.all([
-        batchService.fetchBatches(true),
-        authService.fetchTGDirectory(true),
-        authService.fetchHodDashboardCounts(true),
-        authService.fetchStaleHodUsers(true),
-      ]);
-      setBatches(fetchedBatches);
-      setTgs(fetchedTgs);
-      setHodCounts(counts);
-      setStaleHodUsers(staleHods);
-    } catch (err: unknown) {
-      setActionError(formatUserErrorMessage(err, 'Unable to load dashboard summary.'));
-    }
+
+    requested.forEach((t) => hodRefreshPendingTargetsRef.current.add(t));
+
+    return new Promise<void>((resolve) => {
+      hodRefreshResolversRef.current.push(resolve);
+      if (hodRefreshDebounceTimerRef.current !== null) {
+        clearTimeout(hodRefreshDebounceTimerRef.current);
+      }
+
+      hodRefreshDebounceTimerRef.current = setTimeout(() => {
+        hodRefreshDebounceTimerRef.current = null;
+        const pendingTargets = new Set(hodRefreshPendingTargetsRef.current);
+        hodRefreshPendingTargetsRef.current.clear();
+        const resolvers = hodRefreshResolversRef.current.splice(0);
+
+        const flush = async () => {
+          if (isResourceExhaustedActive() || pendingTargets.size === 0) {
+            return;
+          }
+          try {
+            const [fetchedBatches, fetchedTgs, counts, staleHods] = await Promise.all([
+              pendingTargets.has('batches')
+                ? batchService.fetchBatches(true)
+                : Promise.resolve(null),
+              pendingTargets.has('tgs')
+                ? authService.fetchTGDirectory(true)
+                : Promise.resolve(null),
+              pendingTargets.has('counts')
+                ? authService.fetchHodDashboardCounts(true)
+                : Promise.resolve(null),
+              pendingTargets.has('staleHods')
+                ? authService.fetchStaleHodUsers(true)
+                : Promise.resolve(null),
+            ]);
+            if (fetchedBatches !== null) setBatches(fetchedBatches);
+            if (fetchedTgs !== null) setTgs(fetchedTgs);
+            if (counts !== null) setHodCounts(counts);
+            if (staleHods !== null) setStaleHodUsers(staleHods);
+          } catch (err: unknown) {
+            setActionError(formatUserErrorMessage(err, 'Unable to load dashboard summary.'));
+          }
+        };
+
+        void flush().finally(() => {
+          resolvers.forEach((r) => r());
+        });
+      }, 1500);
+    });
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hodRefreshDebounceTimerRef.current !== null) {
+        clearTimeout(hodRefreshDebounceTimerRef.current);
+        hodRefreshDebounceTimerRef.current = null;
+      }
+      const resolvers = hodRefreshResolversRef.current.splice(0);
+      resolvers.forEach((r) => r());
+    };
+  }, []);
+
+  useEffect(() => {
+    return listenerManager.subscribeAggregateSyncMeta(setSyncMeta);
+  }, []);
+
+  useEffect(() => {
+    const unsubTabSync = crossTabSyncService.subscribe((msg) => {
+      if (msg.type === 'SESSION_LOGOUT') {
+        pendingRequestAlertService.cleanup();
+        listenerManager.unsubscribeAll();
+        setPushRegistered(false);
+        setCurrentUser(null);
+      }
+    });
+    const unsubInvalidation = cacheInvalidationService.subscribe((event) => {
+      if (!event.fromSiblingTab || !currentUser || currentUser.role !== 'HOD') return;
+      if (isResourceExhaustedActive()) return;
+
+      const targets = new Set<HodRefreshTarget>();
+      for (const d of event.domains) {
+        if (d === 'all') {
+          targets.add('batches');
+          targets.add('tgs');
+          targets.add('counts');
+          targets.add('staleHods');
+        } else if (d === 'batches') {
+          targets.add('batches');
+          targets.add('counts');
+        } else if (d === 'tgs' || d === 'tgDirectory' || d === 'tgProfiles') {
+          targets.add('tgs');
+          targets.add('counts');
+        } else if (d === 'students' || d === 'studentProfiles' || d === 'hodCounts') {
+          targets.add('counts');
+        }
+      }
+      if (targets.size > 0) {
+        void refreshHodSummary(Array.from(targets));
+      }
+    });
+    return () => {
+      unsubTabSync();
+      unsubInvalidation();
+    };
+  }, [currentUser, refreshHodSummary]);
+
+  // Restore non-sensitive UI tab preferences and cached paginated history per authenticated UID
+  useEffect(() => {
+    if (!authReady || !currentUser || currentUser.role === 'GUARD') return;
+    let cancelled = false;
+    const uid = currentUser.uid;
+    const role = currentUser.role;
+
+    void (async () => {
+      if (!pendingDeepLinkRef.current) {
+        if (role === 'HOD') {
+          const [savedSec, savedHomeTab] = await Promise.all([
+            firestoreCacheService.getUiPref<HodSection>(uid, 'hodSection', 'HOME'),
+            firestoreCacheService.getUiPref<'PENDING_APPROVAL' | 'ALL_REQUESTS'>(
+              uid,
+              'hodHomeTab',
+              'PENDING_APPROVAL'
+            ),
+          ]);
+          if (!cancelled) {
+            setHodSection(savedSec);
+            setHodHomeTab(savedHomeTab);
+          }
+        } else if (role === 'TG') {
+          const savedTgSec = await firestoreCacheService.getUiPref<TgSection>(
+            uid,
+            'tgSection',
+            'PENDING'
+          );
+          if (!cancelled) {
+            setTgSection(savedTgSec);
+          }
+        } else if (role === 'STUDENT') {
+          const savedStuTab = await firestoreCacheService.getUiPref<StudentTab>(
+            uid,
+            'studentTab',
+            'ACTIVE_PASS'
+          );
+          if (!cancelled) {
+            setStudentTab(savedStuTab);
+          }
+        }
+      }
+
+      const cachedHistoryState = await passService.getCachedHistoryState(role, uid);
+      if (!cancelled && cachedHistoryState && cachedHistoryState.requests.length > 0) {
+        setExtraHistoryRequests((prev) =>
+          prev.length > 0 ? prev : cachedHistoryState.requests
+        );
+        if (!historyCursorRef.current && cachedHistoryState.serializedCursor) {
+          historyCursorRef.current = cachedHistoryState.serializedCursor;
+        }
+        setHasMoreHistory(cachedHistoryState.hasMore);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, currentUser?.uid, currentUser?.role]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'HOD') return;
+    void firestoreCacheService.setUiPref(currentUser.uid, 'hodSection', hodSection);
+    void firestoreCacheService.setUiPref(currentUser.uid, 'hodHomeTab', hodHomeTab);
+  }, [currentUser?.uid, currentUser?.role, hodSection, hodHomeTab]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'TG') return;
+    void firestoreCacheService.setUiPref(currentUser.uid, 'tgSection', tgSection);
+  }, [currentUser?.uid, currentUser?.role, tgSection]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'STUDENT') return;
+    void firestoreCacheService.setUiPref(currentUser.uid, 'studentTab', studentTab);
+  }, [currentUser?.uid, currentUser?.role, studentTab]);
 
   // ── Realtime Firestore listeners (attached ONLY when authenticated) ───────
   useEffect(() => {
@@ -398,12 +580,16 @@ export default function App() {
     expiryBackoffRef.current.clear();
 
     if (!authReady || !currentUser) {
+      hodStaleSweepDoneUidRef.current = null;
+      storagePersistRequestedUidRef.current = null;
+      listenerManager.unsubscribeByPrefix('tgStudents:');
       setRequests([]);
       setBatches([]);
       setTgs([]);
       setHodCounts({ totalStudents: 0, totalTGs: 0 });
       setStaleHodUsers([]);
       setTgStudents([]);
+      setTgStudentCount(0);
       setStudentProfile(null);
       setTgProfile(null);
       setNotifications([]);
@@ -415,18 +601,28 @@ export default function App() {
       return;
     }
 
+    if (storagePersistRequestedUidRef.current !== currentUser.uid) {
+      storagePersistRequestedUidRef.current = currentUser.uid;
+      if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+        void navigator.storage.persist().catch(() => {});
+      }
+    }
+
     if (currentUser.role === 'GUARD') {
+      listenerManager.unsubscribeByPrefix('tgStudents:');
       setRequests([]);
       setBatches([]);
       setTgs([]);
       setHodCounts({ totalStudents: 0, totalTGs: 0 });
       setStaleHodUsers([]);
+      setTgStudentCount(0);
       setNotifications([]);
       return;
     }
 
     let cancelled = false;
     const unsubs: Array<() => void> = [];
+    const PENDING_CAP_WARNING = 'Showing the 200 oldest pending requests';
 
     // Only attach operational gate-pass listeners once password change & onboarding complete (HOD is pre-completed)
     const isOperational =
@@ -434,7 +630,28 @@ export default function App() {
       (!currentUser.mustChangePassword && currentUser.profileCompleted);
 
     if (isOperational) {
-      unsubs.push(passService.subscribeRequests(currentUser.uid, currentUser.role, setRequests));
+      unsubs.push(
+        passService.subscribeRequests(
+          currentUser.uid,
+          currentUser.role,
+          setRequests,
+          undefined,
+          currentUser.role === 'HOD'
+            ? {
+                onPendingCapWarning: (warning) => {
+                  if (cancelled) return;
+                  if (warning) {
+                    setActionError(warning);
+                  } else {
+                    setActionError((prev) =>
+                      prev === PENDING_CAP_WARNING ? null : prev
+                    );
+                  }
+                },
+              }
+            : undefined
+        )
+      );
       unsubs.push(notificationService.subscribeMyNotifications(currentUser.uid, setNotifications));
     } else {
       setNotifications([]);
@@ -465,7 +682,28 @@ export default function App() {
     if (currentUser.role === 'TG') {
       unsubs.push(authService.subscribeTGProfile(currentUser.uid, setTgProfile));
       if (isOperational) {
-        unsubs.push(authService.subscribeStudentsForTG(currentUser.uid, setTgStudents));
+        const tgUid = currentUser.uid;
+        // Hydrate cached assigned students immediately (0 reads) for sidebar counts & branch filters;
+        // if warm cache is empty, fetch only the cached aggregate count (1 read) without attaching the list stream.
+        void authService
+          .getWarmStudentsForTG(tgUid)
+          .then((warmStudents) => {
+            if (cancelled) return;
+            if (warmStudents.length > 0) {
+              setTgStudents((prev) => (prev.length > 0 ? prev : warmStudents));
+              setTgStudentCount(warmStudents.length);
+            } else {
+              void authService
+                .fetchTgAssignedStudentCount(tgUid)
+                .then((count) => {
+                  if (!cancelled) {
+                    setTgStudentCount(count);
+                  }
+                })
+                .catch(() => {});
+            }
+          })
+          .catch(() => {});
       }
     }
 
@@ -488,6 +726,14 @@ export default function App() {
             setActionError(formatUserErrorMessage(err, 'Unable to load dashboard summary.'));
           }
         });
+
+      if (hodStaleSweepDoneUidRef.current !== currentUser.uid && !isResourceExhaustedActive()) {
+        hodStaleSweepDoneUidRef.current = currentUser.uid;
+        void passService.reconcileStaleHodActivePasses({
+          hodUid: currentUser.uid,
+          hodName: currentUser.displayName,
+        });
+      }
     }
 
     return () => {
@@ -500,6 +746,38 @@ export default function App() {
     currentUser?.role,
     currentUser?.mustChangePassword,
     currentUser?.profileCompleted,
+    listenerEpoch,
+  ]);
+
+  // Lazy TG Assigned Students listener: only attached when TG views 'STUDENTS' tab, with 2m grace period
+  useEffect(() => {
+    if (
+      !authReady ||
+      !currentUser ||
+      currentUser.role !== 'TG' ||
+      currentUser.mustChangePassword ||
+      !currentUser.profileCompleted ||
+      tgSection !== 'STUDENTS'
+    ) {
+      return;
+    }
+
+    return authService.subscribeStudentsForTG(
+      currentUser.uid,
+      (students) => {
+        setTgStudents(students);
+        setTgStudentCount(students.length);
+      },
+      undefined,
+      { gracePeriodMs: 120_000 }
+    );
+  }, [
+    authReady,
+    currentUser?.uid,
+    currentUser?.role,
+    currentUser?.mustChangePassword,
+    currentUser?.profileCompleted,
+    tgSection,
     listenerEpoch,
   ]);
 
@@ -912,8 +1190,8 @@ export default function App() {
         pageSize: cursor ? 50 : liveCap,
         cursor,
       });
-      if (!cursor && page.hasMore && page.nextCursor) {
-        cursor = page.nextCursor;
+      if (!cursor && page.hasMore && (page.nextCursor || page.serializedCursor)) {
+        cursor = page.nextCursor ?? page.serializedCursor;
         page = await passService.fetchHistoryPage({
           role: currentUser.role,
           uid: currentUser.uid,
@@ -921,22 +1199,50 @@ export default function App() {
           cursor,
         });
       }
-      historyCursorRef.current = page.nextCursor;
+      const nextPersistableCursor = page.serializedCursor ?? null;
+      historyCursorRef.current = page.nextCursor ?? nextPersistableCursor;
       setHasMoreHistory(page.hasMore);
-      if (page.requests.length > 0) {
-        setExtraHistoryRequests((prev) => {
-          const map = new Map<string, GatePassRequest>();
-          for (const r of prev) map.set(r.id, r);
-          for (const r of page.requests) map.set(r.id, r);
-          return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      setExtraHistoryRequests((prev) => {
+        const map = new Map<string, GatePassRequest>();
+        for (const r of prev) map.set(r.id, r);
+        for (const r of page.requests) map.set(r.id, r);
+        const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+        void passService.persistHistoryState(currentUser.role, currentUser.uid, {
+          requests: merged,
+          serializedCursor: nextPersistableCursor,
+          hasMore: page.hasMore,
         });
-      }
+        return merged;
+      });
     } catch (err) {
       setActionError(formatUserErrorMessage(err, 'Unable to load older gate pass history.'));
     } finally {
       setLoadingMoreHistory(false);
     }
   }, [currentUser, loadingMoreHistory, hasMoreHistory]);
+
+  // Wake serverNowMs ONLY at the exact next APPROVED_ACTIVE expiry boundary (instead of every second)
+  useEffect(() => {
+    let nextBoundaryAt: number | null = null;
+    for (const r of mergedRequests) {
+      if (r.status !== 'APPROVED_ACTIVE') continue;
+      const exp =
+        typeof r.expiresAt === 'number' && r.expiresAt > 0
+          ? r.expiresAt
+          : typeof r.passActivatedAt === 'number' && r.passActivatedAt > 0
+          ? r.passActivatedAt + PASS_VALIDITY_MS
+          : 0;
+      if (exp > serverNowMs && (nextBoundaryAt === null || exp < nextBoundaryAt)) {
+        nextBoundaryAt = exp;
+      }
+    }
+    if (nextBoundaryAt === null) return;
+    const delayMs = Math.min(Math.max(nextBoundaryAt - serverNowMs + 50, 50), 3_600_000);
+    const timer = setTimeout(() => {
+      setServerNowMs(getEstimatedServerNow());
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [mergedRequests, serverNowMs]);
 
   // ── Event-driven auto-expiration (server-time synced, role-staggered, visibility-aware) ──
   useEffect(() => {
@@ -1126,6 +1432,58 @@ export default function App() {
     }
   };
 
+  // ── Derived Request Selectors (must run unconditionally before early returns) ──
+  const currentUid = currentUser?.uid || '';
+  const studentRequests = useMemo(
+    () => (currentUid ? mergedRequests.filter((r) => r.studentUid === currentUid) : []),
+    [mergedRequests, currentUid]
+  );
+  const activeStudentPass = useMemo(
+    () =>
+      studentRequests.find(
+        (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r, serverNowMs)
+      ),
+    [studentRequests, serverNowMs]
+  );
+  const latestStudentRequest = studentRequests[0];
+
+  const tgAllRequests = useMemo(
+    () => (currentUid ? mergedRequests.filter((r) => r.tgUid === currentUid) : []),
+    [mergedRequests, currentUid]
+  );
+  const tgPendingRequests = useMemo(
+    () => tgAllRequests.filter((r) => r.status === 'PENDING_TG'),
+    [tgAllRequests]
+  );
+
+  // HOD KPIs (driven by getCountFromServer counts + live active/recent requests)
+  const totalStudents = hodCounts.totalStudents;
+  const totalTGs = hodCounts.totalTGs;
+  const pendingTgRequests = useMemo(
+    () => mergedRequests.filter((r) => r.status === 'PENDING_TG'),
+    [mergedRequests]
+  );
+  const pendingHodRequests = useMemo(
+    () => mergedRequests.filter((r) => r.status === 'PENDING_HOD'),
+    [mergedRequests]
+  );
+  const pendingTgCount = pendingTgRequests.length;
+  const pendingHodCount = pendingHodRequests.length;
+  const approvedTodayCount = useMemo(
+    () =>
+      mergedRequests.filter(
+        (r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED'
+      ).length,
+    [mergedRequests]
+  );
+  const expiredOrPastCount = useMemo(
+    () =>
+      mergedRequests.filter(
+        (r) => r.status === 'EXPIRED' || isPassLogicallyExpired(r, serverNowMs)
+      ).length,
+    [mergedRequests, serverNowMs]
+  );
+
   const renderResourceExhaustedBanner = () =>
     resourceExhaustedBanner ? (
       <div
@@ -1314,29 +1672,6 @@ export default function App() {
     createdAt: currentUser.createdAt,
   };
 
-  const studentRequests = mergedRequests.filter((r) => r.studentUid === currentUser.uid);
-  const activeStudentPass = studentRequests.find(
-    (r) => r.status === 'APPROVED_ACTIVE' && !isPassLogicallyExpired(r, serverNowMs)
-  );
-  const latestStudentRequest = studentRequests[0];
-
-  const tgAllRequests = mergedRequests.filter((r) => r.tgUid === currentUser.uid);
-  const tgPendingRequests = tgAllRequests.filter((r) => r.status === 'PENDING_TG');
-
-  // HOD KPIs (driven by getCountFromServer counts + live active/recent requests)
-  const totalStudents = hodCounts.totalStudents;
-  const totalTGs = hodCounts.totalTGs;
-  const pendingTgRequests = mergedRequests.filter((r) => r.status === 'PENDING_TG');
-  const pendingHodRequests = mergedRequests.filter((r) => r.status === 'PENDING_HOD');
-  const pendingTgCount = pendingTgRequests.length;
-  const pendingHodCount = pendingHodRequests.length;
-  const approvedTodayCount = mergedRequests.filter(
-    (r) => r.status === 'APPROVED_ACTIVE' || r.hodDecision === 'APPROVED'
-  ).length;
-  const expiredOrPastCount = mergedRequests.filter(
-    (r) => r.status === 'EXPIRED' || isPassLogicallyExpired(r, serverNowMs)
-  ).length;
-
   const renderNotificationBanner = () => (
     <NotificationEnableBanner
       permission={pushPermission}
@@ -1398,7 +1733,7 @@ export default function App() {
       {currentUser.role === 'HOD' ? (
         <HodDashboardShell
           currentUser={currentUser}
-          currentTime={currentTime}
+          syncMeta={syncMeta}
           actionError={actionError}
           onDismissActionError={() => setActionError(null)}
           onLogout={handleLogout}
@@ -1426,7 +1761,7 @@ export default function App() {
           hasMoreHistory={hasMoreHistory}
           loadingMoreHistory={loadingMoreHistory}
           onLoadMoreHistory={handleLoadMoreHistory}
-          onRefreshHodData={() => void refreshHodSummary()}
+          onRefreshHodData={(domains) => void refreshHodSummary(domains)}
           notificationBell={renderNotificationBell('light')}
           notificationBanner={renderNotificationBanner()}
           pendingAlertControl={renderPendingAlertControl('HOD')}
@@ -1435,8 +1770,8 @@ export default function App() {
       ) : currentUser.role === 'STUDENT' ? (
         <StudentDashboardShell
           currentUser={currentUser}
-          currentTime={currentTime}
           serverNowMs={serverNowMs}
+          syncMeta={syncMeta}
           actionError={actionError}
           onDismissActionError={() => setActionError(null)}
           onLogout={handleLogout}
@@ -1458,7 +1793,7 @@ export default function App() {
       ) : (
         <TgDashboardShell
           currentUser={currentUser}
-          currentTime={currentTime}
+          syncMeta={syncMeta}
           actionError={actionError}
           onDismissActionError={() => setActionError(null)}
           onLogout={handleLogout}
@@ -1467,6 +1802,7 @@ export default function App() {
           tgPendingRequests={tgPendingRequests}
           tgAllRequests={tgAllRequests}
           tgStudents={tgStudents}
+          tgStudentCount={tgStudentCount}
           busyId={busyId}
           highlightedRequestId={highlightedRequestId}
           onTgApprove={handleTgApprove}
@@ -1490,7 +1826,7 @@ export default function App() {
         isOpen={isCreateBatchOpen}
         onClose={() => setIsCreateBatchOpen(false)}
         batches={batches}
-        onBatchUpdated={() => void refreshHodSummary()}
+        onBatchUpdated={() => void refreshHodSummary(['batches', 'tgs', 'counts'])}
         hodUid={currentUser.uid}
         hodName={currentUser.displayName}
       />

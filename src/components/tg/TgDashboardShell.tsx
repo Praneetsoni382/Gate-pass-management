@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Clock,
   Users,
@@ -33,13 +33,17 @@ import {
   filterTgHistoryRequests,
   getTgRequestDisplayStatus,
 } from '../../utils/historyFilters';
+import { firestoreCacheService, type StreamSyncMetadata } from '../../services/cache';
+import { SyncStatusBadge } from '../common/SyncStatusBadge';
+import { LiveClock } from '../common/LiveClock';
 import { StudentPhoto } from '../common/StudentPhoto';
 
 export type TgSection = 'PENDING' | 'STUDENTS' | 'HISTORY';
 
 interface TgDashboardShellProps {
   currentUser: UserAccount;
-  currentTime: string;
+  currentTime?: string;
+  syncMeta?: StreamSyncMetadata;
   actionError: string | null;
   onDismissActionError: () => void;
   onLogout: () => void;
@@ -48,6 +52,7 @@ interface TgDashboardShellProps {
   tgPendingRequests: GatePassRequest[];
   tgAllRequests: GatePassRequest[];
   tgStudents: StudentProfile[];
+  tgStudentCount?: number;
   busyId: string | null;
   highlightedRequestId: string | null;
   onTgApprove: (req: GatePassRequest) => void;
@@ -76,7 +81,8 @@ const TONE_CLASSES: Record<string, string> = {
 
 export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
   currentUser,
-  currentTime,
+  currentTime: _currentTime,
+  syncMeta,
   actionError,
   onDismissActionError,
   onLogout,
@@ -85,6 +91,7 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
   tgPendingRequests,
   tgAllRequests,
   tgStudents,
+  tgStudentCount = 0,
   busyId,
   highlightedRequestId,
   onTgApprove,
@@ -111,6 +118,26 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
   const [inspectPassTarget, setInspectPassTarget] = useState<GatePassRequest | null>(
     null
   );
+
+  useEffect(() => {
+    let active = true;
+    void firestoreCacheService
+      .getUiPref<TgHistoryFilters>(
+        currentUser.uid,
+        'tgHistoryFilters',
+        DEFAULT_TG_HISTORY_FILTERS
+      )
+      .then((saved) => {
+        if (active && saved) setHistoryFilters({ ...DEFAULT_TG_HISTORY_FILTERS, ...saved });
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser.uid]);
+
+  useEffect(() => {
+    void firestoreCacheService.setUiPref(currentUser.uid, 'tgHistoryFilters', historyFilters);
+  }, [currentUser.uid, historyFilters]);
 
   const handleToggleSidebar = () => {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
@@ -158,6 +185,8 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
     historyFilters.dateFrom !== '' ||
     historyFilters.dateTo !== '' ||
     historyFilters.status !== 'ALL';
+
+  const assignedStudentCount = tgStudents.length > 0 ? tgStudents.length : tgStudentCount;
 
   const sectionSubtitle =
     tgSection === 'PENDING'
@@ -232,7 +261,7 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
             <span>View Students</span>
           </span>
           <span className="text-xs font-extrabold text-blue-100/90 tabular-nums">
-            {tgStudents.length}
+            {assignedStudentCount}
           </span>
         </button>
 
@@ -338,9 +367,10 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <SyncStatusBadge meta={syncMeta} variant="light" />
             <div className="hidden sm:inline-flex items-center gap-2 px-4 py-2 rounded-full border border-slate-300 bg-slate-50/80 text-[13px] sm:text-sm font-bold text-slate-800 tabular-nums">
               <Calendar className="w-4 h-4 text-[#1768eb]" />
-              <span>IST: {currentTime}</span>
+              <LiveClock />
             </div>
 
             {notificationBell}
@@ -399,7 +429,7 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                       Assigned Students
                     </span>
                     <span className="text-3xl font-black text-[#0b235a] tabular-nums mt-1 block">
-                      {tgStudents.length}
+                      {assignedStudentCount}
                     </span>
                   </div>
                   <Users className="w-8 h-8 text-indigo-600" />

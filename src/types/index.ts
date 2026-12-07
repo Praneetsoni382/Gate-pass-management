@@ -302,3 +302,6 @@ export interface ForegroundToastItem {
   receivedAt: number;
 }
 
+export type HodRefreshTarget = 'batches' | 'tgs' | 'counts' | 'staleHods';
+
+

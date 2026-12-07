@@ -1,12 +1,19 @@
 import { doc, getDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../firebase';
+import { getDownloadURL, ref as storageRef, uploadString } from 'firebase/storage';
+import { db, getOptionalFirebaseStorage } from '../firebase';
+import {
+  indexedDbService,
+  quotaDiagnosticsService,
+  requestDeduplicationService,
+} from './cache';
 
 export const PHOTO_VERSIONS_COL = 'studentPhotoVersions';
 export const TARGET_PHOTO_BYTES = 75 * 1024;
 export const MAX_PHOTO_BYTES = 95 * 1024;
 export const MAX_PHOTO_DATA_URL_LENGTH = 135_000;
 export const MAX_PHOTO_DIMENSION = 320;
-export const MAX_PHOTO_CACHE_ENTRIES = 60;
+export const MAX_PHOTO_CACHE_ENTRIES = 120;
+const PHOTO_IDB_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days bounded cache
 
 const QUALITY_STEPS = [0.82, 0.72, 0.62, 0.52, 0.42];
 
@@ -16,6 +23,11 @@ export interface CapturedPhotoAsset {
   imageSizeBytes: number;
   width: number;
   height: number;
+}
+
+interface PersistedPhotoRecord {
+  dataUrl: string;
+  storagePath?: string;
 }
 
 const photoLruCache = new Map<string, string>();
@@ -69,9 +81,30 @@ function setCacheEntry(versionId: string, dataUrl: string): void {
   }
 }
 
+function persistPhotoToIndexedDb(
+  versionId: string,
+  dataUrl: string,
+  storagePath?: string
+): void {
+  if (!versionId || !isLegacyImageDataUrl(dataUrl)) return;
+  const payload: PersistedPhotoRecord = storagePath ? { dataUrl, storagePath } : { dataUrl };
+  void indexedDbService.set(
+    'photos',
+    `photo:${versionId}`,
+    payload,
+    {
+      uidScope: 'shared-photos',
+      ttlMs: PHOTO_IDB_TTL_MS,
+      swrMs: PHOTO_IDB_TTL_MS,
+      bytesEstimate: estimateBase64ByteLength(dataUrl),
+    }
+  );
+}
+
 export function seedPhotoCache(versionId: string, dataUrl: string): void {
   if (!versionId || !isLegacyImageDataUrl(dataUrl)) return;
   setCacheEntry(versionId, dataUrl);
+  persistPhotoToIndexedDb(versionId, dataUrl);
 }
 
 export function getCachedPhotoUrl(versionId: string): string | undefined {
@@ -84,9 +117,12 @@ export function getCachedPhotoUrl(versionId: string): string | undefined {
   return existing;
 }
 
-export function clearPhotoCache(): void {
+export function clearPhotoCache(clearIndexedDb = false): void {
   photoLruCache.clear();
   inFlightPhotoLoads.clear();
+  if (clearIndexedDb) {
+    void indexedDbService.clearStore('photos');
+  }
 }
 
 export function getPhotoCacheSize(): number {
@@ -201,39 +237,117 @@ export function buildPhotoVersionPayload(
   };
 }
 
+/**
+ * Optional Cloud Storage accelerator for environments with Storage enabled.
+ * Gracefully returns null on Spark free-tier projects or blocked networks
+ * so student onboarding never fails.
+ */
+export async function tryUploadPhotoToStorageIfAvailable(
+  studentUid: string,
+  versionId: string,
+  dataUrl: string
+): Promise<string | null> {
+  const storage = getOptionalFirebaseStorage();
+  if (!storage || !studentUid || !versionId || !isLegacyImageDataUrl(dataUrl)) {
+    return null;
+  }
+  const objectPath = `studentPhotos/${studentUid}/${versionId}.jpg`;
+  try {
+    const fileRef = storageRef(storage, objectPath);
+    await uploadString(fileRef, dataUrl, 'data_url', {
+      contentType: 'image/jpeg',
+      cacheControl: 'public,max-age=31536000,immutable',
+    });
+    return objectPath;
+  } catch {
+    return null;
+  }
+}
+
+async function tryFetchStorageUrl(storagePath: string): Promise<string | null> {
+  const storage = getOptionalFirebaseStorage();
+  if (!storage || !storagePath) return null;
+  try {
+    return await getDownloadURL(storageRef(storage, storagePath));
+  } catch {
+    return null;
+  }
+}
+
 export async function getPhotoUrl(params: {
   photoVersionId?: string;
   legacyPhotoUrl?: string;
+  storagePath?: string;
 }): Promise<string | null> {
   const cleanVersionId = (params.photoVersionId || '').trim();
   const cleanLegacy = isLegacyImageDataUrl(params.legacyPhotoUrl)
     ? params.legacyPhotoUrl.trim()
     : '';
+  const cleanStoragePath = (params.storagePath || '').trim();
 
   if (cleanVersionId) {
     const cached = getCachedPhotoUrl(cleanVersionId);
-    if (cached) return cached;
+    if (cached) {
+      quotaDiagnosticsService.recordPhotoHit(`mem:${cleanVersionId}`);
+      return cached;
+    }
 
     const existingFlight = inFlightPhotoLoads.get(cleanVersionId);
     if (existingFlight) {
+      quotaDiagnosticsService.recordDeduplicatedRequest(`photo:${cleanVersionId}`);
       return existingFlight;
     }
 
-    const loadPromise = (async (): Promise<string | null> => {
-      try {
-        const snap = await getDoc(doc(db, PHOTO_VERSIONS_COL, cleanVersionId));
-        if (snap.exists()) {
-          const dataUrl = snap.data()?.photoData;
-          if (isLegacyImageDataUrl(dataUrl)) {
-            setCacheEntry(cleanVersionId, dataUrl);
-            return dataUrl;
+    const loadPromise = requestDeduplicationService.runDeduplicated(
+      `photoLoad:${cleanVersionId}`,
+      async (): Promise<string | null> => {
+        try {
+          // L2: Persistent IndexedDB photo store
+          const idbHit = await indexedDbService.get<PersistedPhotoRecord | string>(
+            'photos',
+            `photo:${cleanVersionId}`
+          );
+          if (idbHit && idbHit.freshness !== 'expired') {
+            const raw = idbHit.value;
+            const resolved =
+              typeof raw === 'string'
+                ? raw
+                : raw && typeof raw.dataUrl === 'string'
+                ? raw.dataUrl
+                : '';
+            if (isLegacyImageDataUrl(resolved)) {
+              setCacheEntry(cleanVersionId, resolved);
+              quotaDiagnosticsService.recordPhotoHit(`idb:${cleanVersionId}`);
+              return resolved;
+            }
           }
+
+          // Optional Storage direct read when path is provided and rules allow
+          if (cleanStoragePath) {
+            const storageDownloadUrl = await tryFetchStorageUrl(cleanStoragePath);
+            if (storageDownloadUrl) {
+              setCacheEntry(cleanVersionId, storageDownloadUrl);
+              return storageDownloadUrl;
+            }
+          }
+
+          // L3: Fetch versioned document from studentPhotoVersions
+          quotaDiagnosticsService.recordPhotoDownload(cleanVersionId);
+          const snap = await getDoc(doc(db, PHOTO_VERSIONS_COL, cleanVersionId));
+          if (snap.exists()) {
+            const dataUrl = snap.data()?.photoData;
+            if (isLegacyImageDataUrl(dataUrl)) {
+              setCacheEntry(cleanVersionId, dataUrl);
+              persistPhotoToIndexedDb(cleanVersionId, dataUrl);
+              return dataUrl;
+            }
+          }
+        } catch {
+          // Fall through to legacy fallback if available
         }
-      } catch {
-        // Fall through to legacy fallback if available
+        return cleanLegacy || null;
       }
-      return cleanLegacy || null;
-    })();
+    );
 
     inFlightPhotoLoads.set(cleanVersionId, loadPromise);
     try {

@@ -1,0 +1,952 @@
+# MASTER IMPLEMENTATION TASK: COMPLETE FIREBASE READ/WRITE OPTIMIZATION, PERSISTENT INDEXEDDB CACHING, MULTI-TAB SYNCHRONIZATION, REAL-TIME DASHBOARD OPTIMIZATION & ZERO-WORKFLOW-REGRESSION
+
+You are acting as a senior Firebase architect, full-stack engineer, performance engineer and application security specialist.
+
+I am providing you with the complete existing source code ZIP of my SISTec Digital Gate Pass Management System.
+
+Your task is to directly inspect, modify, optimize, test and complete the implementation INSIDE THIS EXISTING CODEBASE.
+
+This is NOT a request for suggestions, documentation alone, a new architecture proposal, or isolated code snippets.
+
+You must actually implement the changes across the existing source files.
+
+## 1. EXISTING PROJECT IDENTITY — DO NOT CHANGE
+
+The existing Firebase integration is already configured.
+
+- Firebase Project ID: `ai-studio-project-gatepass`
+- Firestore Database ID: `ai-studio-gatepassmanageme-7a072f0f-ab23-4b32-8495-2f0917393bf8`
+- Firestore region: `asia-south1` (Mumbai)
+- Existing Firebase configuration: `firebase-applet-config.json`
+- Firebase initialization: `src/firebase.ts`
+- Existing backend: Node.js + Express
+- Frontend: React + TypeScript + Vite
+- Existing Firebase SDK: Firebase JS SDK v11
+- Existing authentication: Firebase Authentication
+- Existing security: Firestore Security Rules + Firebase Admin SDK
+- Existing email provider: Brevo, with existing Resend/SMTP fallback support.
+
+IMPORTANT:
+
+1. Do not create another Firebase project.
+2. Do not change the Firebase project ID.
+3. Do not change the Firestore database ID.
+4. Do not initialize a duplicate Firebase application.
+5. Do not replace the existing Firebase authentication implementation.
+6. Do not replace the existing Express backend.
+7. Do not remove any existing collections or alter their document structures without a fully compatible migration.
+8. Do not replace Brevo or remove its integration.
+9. Do not introduce a mock database, dummy data, local-only backend or simulated Firebase implementation.
+10. Work directly with the existing Firebase integration.
+
+First inspect the entire codebase, identify all Firestore reads, writes, transactions, listeners, authentication calls, photo operations and API requests.
+
+Create an internal implementation plan and execute it.
+
+---
+
+# 2. PRIMARY OBJECTIVE
+
+Optimize the application so that:
+
+- Switching between dashboard sections does not unnecessarily trigger fresh Firestore reads.
+- Switching between dashboard tabs does not repeatedly recreate listeners.
+- Reopening previously viewed records uses persistent local cache wherever appropriate.
+- Every dashboard benefits from persistent IndexedDB caching.
+- Multiple browser tabs share a coordinated data layer.
+- Duplicate Firestore requests are eliminated wherever possible.
+- Student photographs do not repeatedly download.
+- Real-time updates remain functional.
+- Firestore reads and writes are reduced to the practical minimum.
+- The application remains reliable with hundreds of students and concurrent users.
+- All existing business workflows remain fully functional.
+
+The optimization must cover ALL user roles:
+
+1. HOD
+2. Teacher Guardian (TG)
+3. Student
+4. Security Guard
+
+Do not optimize only the HOD dashboard.
+
+---
+
+# 3. IMPLEMENT PERSISTENT FIRESTORE INDEXEDDB CACHE
+
+Currently, Firebase Authentication already uses IndexedDB/browser persistence, but Firestore must also be configured for persistent offline caching.
+
+Implement the appropriate Firebase v11 Firestore persistent cache configuration.
+
+Use the compatible SDK APIs:
+
+- `persistentLocalCache`
+- `persistentMultipleTabManager`
+- `initializeFirestore`
+
+Where supported, configure multi-tab persistent cache coordination.
+
+Requirements:
+
+1. Persist eligible Firestore documents across page reloads.
+2. Reuse cached data after returning to previously visited dashboard sections.
+3. Share Firestore persistence between multiple tabs of the same browser profile.
+4. Avoid initializing multiple Firestore instances.
+5. Preserve the existing named Firestore database.
+6. Preserve the existing long-polling compatibility configuration wherever supported.
+7. Implement graceful fallback if persistent cache initialization fails.
+8. Ensure only one Firestore instance is initialized.
+9. Do not silently fall back to an entirely different database.
+10. Log cache initialization and fallback diagnostics in development mode.
+
+Handle existing initialization carefully because Firebase may already have initialized Firestore.
+
+Do not use `getFirestore()` and `initializeFirestore()` in conflicting initialization paths.
+
+Implement proper error handling for unsupported browsers, private browsing restrictions and IndexedDB failures.
+
+IMPORTANT SECURITY REQUIREMENT:
+
+Persistent Firestore caching is not an authorization mechanism.
+
+Never use cached user roles, approvals, QR validity, profile verification or account status as authoritative authorization decisions.
+
+A cached document may be displayed while offline, but sensitive actions must still be confirmed against authoritative server-side data and Firestore Security Rules.
+
+Implement safe user-session isolation and a secure logout/cache policy. Do not clear a shared Firestore cache while another authenticated tab is actively using it.
+
+---
+
+# 4. BUILD A CENTRALIZED APPLICATION DATA CACHE
+
+Create a reusable data management layer instead of implementing separate caching logic inside every component.
+
+Suggested architecture:
+
+`src/services/cache/`
+
+Implement appropriate modules such as:
+
+- firestoreCacheService.ts
+- indexedDbService.ts
+- memoryCacheService.ts
+- requestDeduplicationService.ts
+- listenerManager.ts
+- cacheInvalidationService.ts
+- crossTabSyncService.ts
+
+You may adjust the structure according to the existing codebase.
+
+The centralized cache should support:
+
+A. Memory cache:
+- Fast access to frequently used dashboard data.
+- LRU eviction.
+- Avoid duplicate requests.
+- Maintain normalized records by document ID.
+
+B. IndexedDB:
+- Persistent directory data.
+- Student and TG profile display data.
+- Batch metadata.
+- Guard directory display data.
+- Previously loaded request/history pages.
+- Cached photo blobs and thumbnails.
+- Non-sensitive UI preferences and filters.
+
+C. Request deduplication:
+- If multiple components request the same document or query simultaneously, share the same in-flight promise.
+- Avoid duplicate getDoc/getDocs requests.
+- Prevent unnecessary repeated API calls.
+- Prevent duplicate photo downloads.
+
+D. Cache invalidation:
+- Update or invalidate affected cache entries after successful writes.
+- Synchronize relevant cache updates across tabs.
+- Avoid invalidating unrelated collections.
+- Maintain versioning and timestamps.
+
+E. Cache freshness:
+- Support cached-first rendering.
+- Refresh only when necessary.
+- Use explicit freshness policies for each data category.
+- Never assume cached data is current simply because it exists.
+
+Do not cache every document indefinitely.
+
+Use bounded storage, cleanup policies and IndexedDB schema versioning.
+
+---
+
+# 5. MULTI-TAB SYNCHRONIZATION — CRITICAL
+
+This is one of the most important requirements.
+
+Suppose a user opens the HOD dashboard in one tab, visits Students, then returns to Home, then opens Gate Pass History.
+
+This must not repeatedly fetch the same datasets from Firestore.
+
+Similarly, opening another browser tab should reuse eligible persistent cached data.
+
+Implement:
+
+- Firestore multi-tab persistence.
+- A centralized listener manager.
+- Reference-counted subscriptions where appropriate.
+- BroadcastChannel-based synchronization where useful.
+- Cross-tab cache invalidation.
+- Cross-tab logout/session-change handling.
+- Duplicate in-flight request suppression.
+
+Keep shared subscriptions alive while the authenticated application session is active, even when the user switches dashboard sections.
+
+However:
+
+- Do not keep unnecessary listeners alive indefinitely.
+- Unsubscribe when the user logs out.
+- Unsubscribe when the application session ends.
+- Do not create multiple identical listeners for the same query.
+- Do not attach a listener every time a React component renders.
+- Prevent React Strict Mode from creating duplicate subscriptions.
+- Avoid listener leaks during navigation.
+
+When one tab successfully changes a record, other tabs should update through shared listeners or targeted synchronization without manually re-fetching every collection.
+
+---
+
+# 6. OPTIMIZE ALL FOUR DASHBOARDS
+
+## A. HOD DASHBOARD
+
+Optimize:
+
+- Home dashboard.
+- Pending TG approvals.
+- Pending HOD approvals.
+- All requests.
+- Gate Pass History.
+- Student Management.
+- TG Management.
+- Guard Management.
+- Batch Management.
+- Summary cards and statistics.
+
+Requirements:
+
+1. Keep the existing active gate-pass request listener.
+2. Preserve real-time pending approval updates.
+3. Preserve the existing latest-request functionality.
+4. Avoid duplicating the active-request and recent-request listeners.
+5. Keep shared HOD data available while switching sections.
+6. Cache student, TG, guard and batch directories.
+7. Load large directories only when necessary.
+8. Implement cursor-based pagination.
+9. Never fetch an entire collection simply to display a limited page.
+10. Avoid repeatedly calculating summary information using fresh collection reads.
+11. Reuse already-loaded request data for summary calculations when semantically correct.
+12. Do not introduce additional listeners merely for dashboard cards.
+13. Preserve all approval actions and their existing transaction guarantees.
+
+When the HOD changes from Home to Students and back to Home, previously loaded Home data should immediately render from memory or IndexedDB.
+
+Only genuine changes should cause corresponding data updates.
+
+## B. TG DASHBOARD
+
+Optimize:
+
+- Pending student requests.
+- Assigned students.
+- Student information.
+- Gate Pass History.
+- Request details.
+- Notifications.
+
+Requirements:
+
+1. Preserve the existing TG-scoped request query.
+2. Preserve its existing latest 30 request limit unless testing proves a safe improvement.
+3. Cache assigned student information.
+4. Avoid re-fetching student records on every tab switch.
+5. Cache history pages.
+6. Keep pending approval information synchronized in real time.
+7. Do not read other TGs' student records.
+8. Maintain all existing access restrictions.
+
+## C. STUDENT DASHBOARD
+
+Optimize:
+
+- Home.
+- Create Gate Pass.
+- Request Status.
+- Gate Pass History.
+- Profile display.
+- Student photograph.
+- Notifications.
+
+Requirements:
+
+1. Preserve the existing latest 10 request subscription.
+2. Cache the student's own profile and display data.
+3. Avoid repeated reads when moving between sections.
+4. Cache previously loaded history pages.
+5. Reuse the same student photograph.
+6. Do not repeatedly fetch the same request document when already available.
+7. Keep approval status synchronized.
+8. Maintain existing active-request restrictions.
+
+IMPORTANT:
+
+Gate pass creation must never rely on cached lock information alone.
+
+Always preserve the existing authoritative server/database transaction that prevents duplicate active requests.
+
+## D. SECURITY GUARD DASHBOARD
+
+Optimize:
+
+- QR scanner interface.
+- QR verification.
+- Verified pass details.
+- Student photograph display.
+
+Requirements:
+
+1. Preserve live QR verification.
+2. Preserve the existing GP1 QR format.
+3. Preserve the existing cryptographically random QR nonce.
+4. Preserve server-synchronized expiry validation.
+5. Cache already retrieved photographs.
+6. Avoid unnecessary duplicate verification requests for the same scan attempt.
+7. Preserve the existing session-local duplicate-scan protection.
+8. Do not cache a QR verification result as permanently valid.
+9. Every new scan must perform authoritative validation.
+10. Never allow an offline cached approval to authorize entry.
+
+---
+
+# 7. REAL-TIME FIRESTORE LISTENER OPTIMIZATION
+
+Inspect every `onSnapshot()` implementation across the complete application.
+
+Create a listener inventory.
+
+For every listener, identify:
+
+- Which dashboard needs it.
+- Whether it is essential.
+- Query scope.
+- Maximum result count.
+- Whether it is duplicated.
+- Whether it survives section changes.
+- Whether it is unsubscribed on logout.
+- Whether it can be replaced by a targeted read or existing shared subscription.
+
+Implement centralized subscription management.
+
+Use:
+
+- Shared listeners.
+- Stable query identities.
+- Proper unsubscribe handling.
+- Reference counting where useful.
+- Incremental document changes.
+- Query limits.
+- Role-based query constraints.
+
+Use snapshot metadata such as `fromCache` and `hasPendingWrites` where appropriate.
+
+The UI should:
+
+1. Render cached information immediately when available.
+2. Show a subtle synchronization indicator.
+3. Update when the server confirms changes.
+4. Never show an unconfirmed write as a completed server operation.
+5. Preserve previously loaded data during temporary network failures.
+
+IMPORTANT:
+
+Do not claim that listeners are free.
+
+Initial query results and subsequent document changes can incur billed reads. Optimize the number of documents returned and avoid unnecessary listener recreation.
+
+---
+
+# 8. STUDENT PHOTOGRAPH STORAGE AND CACHING
+
+The existing implementation includes:
+
+- `src/services/photoService.ts`
+- `src/components/common/StudentPhoto.tsx`
+- `src/utils/photoMigration.ts`
+- `scripts/migrate-photos.ts`
+
+Currently, the application has compressed photographs and stores photo data in the `studentPhotoVersions` Firestore collection.
+
+This must be optimized without breaking existing photographs.
+
+TARGET ARCHITECTURE:
+
+- Firestore stores photo metadata and storage references.
+- Firebase Cloud Storage stores actual image files.
+- IndexedDB stores previously downloaded photo blobs.
+- Memory LRU cache stores frequently accessed image URLs or blobs.
+
+Requirements:
+
+1. Preserve backward compatibility with existing Base64 photos.
+2. Implement a safe migration from Base64 records to Storage.
+3. Do not delete existing photographs during migration.
+4. Verify uploaded images before updating their Firestore references.
+5. Use stable photo version IDs.
+6. Prevent duplicate uploads.
+7. Reuse existing compressed image assets where possible.
+8. Generate suitable thumbnails.
+9. Use lazy loading for student images.
+10. Avoid loading photographs for records outside the visible viewport.
+11. Cache photographs across page reloads.
+12. Cache photographs across dashboard sections.
+13. Deduplicate concurrent downloads.
+14. Apply bounded cache storage and eviction.
+15. Preserve image authorization and access restrictions.
+
+Use Cloud Storage only if it is actually enabled and accessible in the existing Firebase project.
+
+The project may require Blaze billing for Storage. Do not pretend Storage uploads work on Spark if the service is blocked.
+
+Implement feature detection and a backward-compatible legacy image fallback.
+
+Do not migrate all images automatically in a single massive operation. Implement resumable, controlled migration with progress tracking, verification and retry support.
+
+---
+
+# 9. FIRESTORE READ OPTIMIZATION
+
+Audit every occurrence of:
+
+- getDoc()
+- getDocs()
+- onSnapshot()
+- collection()
+- query()
+- count()
+- aggregate queries.
+
+Identify repeated and unnecessary reads.
+
+Implement:
+
+1. Shared document caching.
+2. Query result caching.
+3. In-flight request deduplication.
+4. Cursor pagination.
+5. Limited queries.
+6. Targeted document reads.
+7. Cached-first display.
+8. Shared subscriptions.
+9. Avoiding unnecessary reads after successful writes.
+10. Avoiding repeated reads of unchanged profile information.
+
+Avoid reading entire collections for:
+
+- Dashboard counts.
+- Dropdown lists.
+- Student searches.
+- TG selection.
+- Guard management.
+- History filtering.
+
+Where exact aggregate counts are needed, investigate efficient server-maintained summary documents or aggregation queries.
+
+Do not introduce summary documents without ensuring that every relevant write updates them consistently.
+
+Never trade data correctness for lower read counts.
+
+---
+
+# 10. FIRESTORE WRITE OPTIMIZATION
+
+Audit every:
+
+- setDoc()
+- updateDoc()
+- addDoc()
+- deleteDoc()
+- writeBatch()
+- runTransaction()
+
+Requirements:
+
+1. Eliminate duplicate writes.
+2. Avoid writing unchanged values.
+3. Do not write the same timestamp unnecessarily.
+4. Avoid unnecessary notification document updates.
+5. Batch logically related writes where safe.
+6. Preserve atomic multi-document operations.
+7. Prevent duplicate gate pass creation.
+8. Prevent duplicate approval transitions.
+9. Preserve audit and security requirements.
+10. Avoid background writes on every component render.
+11. Do not write UI-only state to Firestore.
+12. Use local state or IndexedDB for appropriate non-authoritative preferences.
+
+Never remove important writes just to reduce quota.
+
+A successful approval must remain atomically committed according to the existing workflow.
+
+Do not blindly batch independent transactions or change concurrency guarantees.
+
+---
+
+# 11. NOTIFICATION OPTIMIZATION
+
+Inspect:
+
+- `src/services/notificationService.ts`
+- `src/services/pushService.ts`
+- `src/components/notifications/NotificationBellInbox.tsx`
+- `src/components/notifications/PendingSoundAlertControl.tsx`
+- `src/components/notifications/ForegroundToastContainer.tsx`
+
+Requirements:
+
+1. Preserve FCM functionality.
+2. Preserve existing notification delivery.
+3. Preserve notification read/unread states.
+4. Avoid duplicate notification creation.
+5. Avoid repeated notification listener initialization.
+6. Cache already loaded notifications.
+7. Preserve the existing notification limit.
+8. Avoid repeatedly writing read status when already read.
+9. Use server-side event-driven notification delivery wherever already supported.
+10. Do not replace real-time critical notifications with slow polling.
+
+Notifications must remain functional across every role.
+
+---
+
+# 12. AUTHENTICATION, PROFILE REGISTRATION AND EMAIL DELIVERY — ABSOLUTELY NO REGRESSION
+
+This section is mandatory.
+
+The optimization must preserve the entire existing authentication and onboarding system.
+
+Inspect:
+
+- `src/services/authService.ts`
+- `src/components/auth/MandatoryPasswordChangeScreen.tsx`
+- `src/components/auth/ProfileSetupModal.tsx`
+- `src/components/auth/TGOnboardingModal.tsx`
+- `src/components/auth/ResetPasswordScreen.tsx`
+- `server/recoveryService.ts`
+- `server.ts`
+
+Preserve every existing workflow:
+
+A. HOD login.
+
+B. Student login using the institutional account.
+
+C. TG login using the institutional account.
+
+D. Mandatory initial password change.
+
+E. Student profile registration.
+
+F. TG profile registration.
+
+G. Personal recovery email verification.
+
+H. Existing Brevo verification email dispatch.
+
+I. Existing Brevo verification token validation.
+
+J. Existing Resend/SMTP fallback.
+
+K. Forgot-password request.
+
+L. Recovery email delivery.
+
+M. Password reset link verification.
+
+N. Password reset confirmation.
+
+O. Firebase Auth session persistence.
+
+P. Secondary isolated authentication instances for provisioning and recovery verification.
+
+Q. Account provisioning and roster import.
+
+R. Existing backend rate limiting and recovery challenges.
+
+Do not replace the Brevo implementation.
+
+Do not change API routes, email templates, token formats, verification URLs or backend environment variable names unless absolutely necessary and fully backward compatible.
+
+Do not expose Brevo API keys or Firebase Admin credentials in frontend code.
+
+Do not cache passwords, verification tokens, password reset codes, authentication credentials or recovery secrets in IndexedDB.
+
+Do not weaken one-time profile finalization or recovery email verification.
+
+---
+
+# 13. GATE PASS CREATION AND APPROVAL — ABSOLUTELY NO REGRESSION
+
+Preserve the complete existing workflow:
+
+Student → TG Approval → HOD Approval → Active Gate Pass → Expiration.
+
+Preserve:
+
+- Student request creation.
+- Student active-request lock.
+- TG approval.
+- TG rejection.
+- HOD final approval.
+- HOD rejection.
+- Atomic status transitions.
+- QR nonce creation.
+- GP1 QR payload.
+- QR verification.
+- 30-minute active pass expiration.
+- Server-synchronized IST time.
+- Expiry reconciliation.
+- Guard verification.
+- Request history.
+- Notifications.
+- Audit/security behavior already present.
+
+Never use IndexedDB as the source of truth for gate pass approvals.
+
+Never allow cached pending or approved states to override Firestore rules.
+
+Do not remove runTransaction() or replace it with an unsafe client-side check.
+
+Preserve existing concurrency protection and one-active-request-per-student behavior.
+
+---
+
+# 14. OFFLINE SUPPORT AND SAFE WRITE QUEUING
+
+Implement offline support carefully.
+
+Allowed:
+
+- Cache previously loaded non-sensitive display data.
+- Save non-authoritative UI preferences.
+- Preserve onboarding drafts where currently supported.
+- Preserve interrupted bulk provisioning buffers.
+- Display previously loaded data with a clear offline indicator.
+
+For sensitive actions such as:
+
+- Gate pass creation.
+- TG approval.
+- HOD approval.
+- TG/HOD rejection.
+- Password changes.
+- Profile finalization.
+- Guard verification.
+
+Require authoritative confirmation.
+
+Do not silently queue security-sensitive writes and later execute them without the user knowing.
+
+If Firestore has a pending write, show a pending synchronization state.
+
+Never display an approval as successful before server acknowledgement.
+
+Preserve existing recovery and quota-exhaustion behavior.
+
+---
+
+# 15. LOCAL STORAGE AND INDEXEDDB DATA MANAGEMENT
+
+Use IndexedDB for appropriate persistent data.
+
+Do not use localStorage as the primary database.
+
+Separate cache categories:
+
+1. Public/non-sensitive application configuration.
+2. Authenticated user's profile display data.
+3. Role-specific dashboard data.
+4. Student and TG directory display data.
+5. Request/history pages.
+6. Photograph blobs.
+7. UI preferences.
+8. Interrupted provisioning drafts.
+
+Implement:
+
+- Cache versioning.
+- Migration between IndexedDB schema versions.
+- TTL and stale-while-revalidate policies.
+- LRU cleanup.
+- Storage quota awareness.
+- Cache corruption recovery.
+- Logout/session-change handling.
+- Cross-tab coordination.
+- Cache invalidation after successful server writes.
+
+Never store institutional passwords, recovery credentials, email verification tokens or secret QR nonces in persistent caches.
+
+Never treat a cache entry as proof of permission.
+
+---
+
+# 16. PERFORMANCE AND REACT OPTIMIZATION
+
+Audit the complete React component hierarchy.
+
+Optimize:
+
+- Unnecessary re-renders.
+- Duplicate useEffect subscriptions.
+- Unstable query dependencies.
+- Unnecessary state updates.
+- Expensive filtering and sorting.
+- Repeated photo decoding.
+- Large table rendering.
+- Repeated API calls.
+- Dashboard section mounting/unmounting.
+
+Use appropriate:
+
+- useMemo
+- useCallback
+- React.memo
+- virtualization
+- lazy loading
+- stable callbacks
+- shared data providers
+
+Do not apply memoization indiscriminately.
+
+Preserve the existing professional UI, responsive layout and user experience.
+
+Do not redesign the application.
+
+---
+
+# 17. SECURITY RULES AND DATA INTEGRITY
+
+Inspect:
+
+- `firestore.rules`
+- `storage.rules`
+- `firestore.indexes.json`
+- Firebase backend services.
+- API authentication and authorization.
+
+Preserve all existing zero-trust security controls.
+
+Do not make collections publicly readable to reduce read costs.
+
+Do not weaken role-based access.
+
+Do not allow a student to access another student's data.
+
+Do not allow a TG to access another TG's assigned student data.
+
+Do not allow a guard to modify gate pass requests.
+
+Do not allow users to modify immutable finalized profiles.
+
+Do not expose recovery challenges or rate-limit counters.
+
+If any data structure changes are required, provide backward-compatible migration scripts and updated security rules.
+
+---
+
+# 18. FIRESTORE QUOTA MONITORING AND DIAGNOSTICS
+
+Implement a lightweight development/administrative diagnostics system.
+
+Track where possible:
+
+- Number of client read requests initiated.
+- Number of listener subscriptions.
+- Duplicate request attempts prevented.
+- Cache hits.
+- Cache misses.
+- Photo cache hits.
+- Photo downloads.
+- Writes initiated.
+- Failed operations.
+- Listener reconnections.
+
+Distinguish client request counts from actual billable Firestore document reads.
+
+Do not claim that the browser can precisely measure all server-billed reads.
+
+Add development-only diagnostic logs and an optional HOD diagnostics view if it can be implemented without creating extra Firestore reads.
+
+Do not create a Firestore document for every read/write merely to monitor usage.
+
+Never introduce monitoring that itself consumes excessive quota.
+
+---
+
+# 19. AUTOMATED TESTING — MANDATORY
+
+Do not finish after editing files.
+
+Run and preserve the existing tests.
+
+Add tests for:
+
+A. Persistent IndexedDB cache initialization.
+
+B. Multiple-tab persistence compatibility.
+
+C. Cache hit and cache miss behavior.
+
+D. Duplicate request deduplication.
+
+E. Cache invalidation after successful writes.
+
+F. Listener reuse.
+
+G. Listener cleanup on logout.
+
+H. Cross-tab synchronization.
+
+I. Student request creation.
+
+J. Duplicate active request prevention.
+
+K. TG approval and rejection.
+
+L. HOD approval and rejection.
+
+M. QR validation and expiry.
+
+N. Profile registration.
+
+O. Mandatory password change.
+
+P. Brevo email verification workflow.
+
+Q. Password reset.
+
+R. Photo migration backward compatibility.
+
+S. Offline and quota-exhaustion behavior.
+
+T. Security Rules.
+
+Use Firebase Emulator Suite where appropriate.
+
+Run:
+
+- `npm run build`
+- `npm run lint`
+- `npm test`
+
+Resolve TypeScript errors, lint failures and broken tests.
+
+Do not remove existing tests just to obtain a passing result.
+
+---
+
+# 20. LOAD TESTING AND QUOTA ESTIMATION
+
+Use the existing load-testing infrastructure where applicable:
+
+`tests/load/k6-gatepass-suite.js`
+
+Test simulated user loads of:
+
+- 50 students.
+- 100 students.
+- 150 students.
+- 300 students.
+- 500 students.
+
+Test:
+
+- Concurrent logins.
+- Dashboard navigation.
+- Tab switching.
+- Student request creation.
+- TG approvals.
+- HOD approvals.
+- History viewing.
+- Student photo loading.
+- Guard QR verification.
+
+Measure:
+
+- Firestore query volume.
+- Listener subscription count.
+- Duplicate requests.
+- Writes per workflow.
+- Cache hit ratio.
+- API latency.
+- Error rates.
+
+Use emulator or controlled test environments. Do not generate uncontrolled writes against my production Firebase project.
+
+Provide an estimated daily read/write budget for 500 students and clearly state the assumptions.
+
+---
+
+# 21. STRICT IMPLEMENTATION RULES
+
+1. Modify the existing project directly.
+2. Do not generate an unrelated replacement application.
+3. Do not remove existing functional features.
+4. Do not break existing API contracts.
+5. Do not change authentication identity rules.
+6. Do not replace Brevo.
+7. Do not weaken security rules.
+8. Do not remove Firestore transactions protecting critical workflows.
+9. Do not use localStorage as the authoritative database.
+10. Do not introduce fake success messages.
+11. Do not silently ignore failed writes.
+12. Do not create unnecessary Firestore listeners.
+13. Do not fetch entire collections when only a limited page is needed.
+14. Do not duplicate Firebase initialization.
+15. Do not hardcode credentials.
+16. Do not make production Firebase writes during testing.
+17. Do not change the existing visual design unnecessarily.
+18. Do not stop after producing an implementation plan.
+19. Do not merely describe changes; implement them.
+20. Do not declare success without running the available verification commands.
+
+If a requested feature requires Blaze billing or a Firebase Console configuration change, implement the compatible code path, document the prerequisite and retain a safe fallback.
+
+---
+
+# 22. FINAL DELIVERABLES
+
+After completing the implementation, provide:
+
+1. Complete modified project source.
+2. Downloadable ZIP containing the complete updated codebase.
+3. List of every major file modified.
+4. List of newly created services/modules.
+5. Firestore cache architecture explanation.
+6. IndexedDB cache architecture explanation.
+7. Multi-tab synchronization explanation.
+8. HOD, TG, Student and Guard dashboard optimization summary.
+9. Photo storage migration instructions.
+10. Any required Firebase Console configuration.
+11. Any required environment variables.
+12. Build and test results.
+13. Known limitations.
+14. Before/after estimated Firestore read/write usage.
+15. Exact deployment instructions.
+
+Include a feature-by-feature regression checklist confirming that existing workflows remain intact.
+
+FINAL PRIORITY:
+
+The application must remain the same SISTec Digital Gate Pass Management System with the same Firebase project, same database, same authentication, same Brevo email workflows, same registration and password recovery, same student/TG/HOD approval system, same QR verification and same role-based security.
+
+Your task is to make the existing application significantly more efficient, persistent, cache-aware, multi-tab optimized and scalable while preserving 100% of its existing business functionality.
+
+Implement the complete solution now.

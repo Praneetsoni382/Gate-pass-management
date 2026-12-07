@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -21,6 +21,9 @@ import { GatePassRequest, StudentProfile, UserAccount } from '../../types';
 import { formatIST } from '../../utils/date';
 import { getEstimatedServerNow } from '../../utils/serverTime';
 import { isPassLogicallyExpired } from '../../services/passService';
+import { firestoreCacheService, type StreamSyncMetadata } from '../../services/cache';
+import { SyncStatusBadge } from '../common/SyncStatusBadge';
+import { LiveClock } from '../common/LiveClock';
 import { DigitalGatePassView } from '../pass/DigitalGatePassView';
 import { StudentPhoto } from '../common/StudentPhoto';
 
@@ -29,8 +32,9 @@ type RequestFilter = 'ALL' | 'PENDING' | 'APPROVED' | 'PAST';
 
 interface StudentDashboardShellProps {
   currentUser: UserAccount;
-  currentTime: string;
+  currentTime?: string;
   serverNowMs?: number;
+  syncMeta?: StreamSyncMetadata;
   actionError: string | null;
   onDismissActionError: () => void;
   onLogout: () => void;
@@ -52,8 +56,9 @@ interface StudentDashboardShellProps {
 
 export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
   currentUser,
-  currentTime,
+  currentTime: _currentTime,
   serverNowMs,
+  syncMeta,
   actionError,
   onDismissActionError,
   onLogout,
@@ -77,6 +82,26 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
     studentRequests[0]?.id || null
   );
   const effectiveNowMs = serverNowMs ?? getEstimatedServerNow();
+
+  useEffect(() => {
+    let active = true;
+    void firestoreCacheService
+      .getUiPref<RequestFilter>(currentUser.uid, 'studentRequestFilter', 'ALL')
+      .then((saved) => {
+        if (active && saved) setRequestFilter(saved);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser.uid]);
+
+  useEffect(() => {
+    void firestoreCacheService.setUiPref(
+      currentUser.uid,
+      'studentRequestFilter',
+      requestFilter
+    );
+  }, [currentUser.uid, requestFilter]);
 
   const hasPendingRequest = Boolean(
     latestStudentRequest &&
@@ -195,9 +220,10 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
             </div>
 
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              <SyncStatusBadge meta={syncMeta} variant="dark" />
               <div className="hidden md:inline-flex items-center gap-1.5 text-xs font-bold text-blue-100 bg-white/10 border border-white/15 px-3 py-1.5 rounded-full tabular-nums">
                 <Clock className="w-3.5 h-3.5 text-[#facc15]" />
-                <span>IST: {currentTime}</span>
+                <LiveClock />
               </div>
 
               <div className="hidden sm:inline-flex items-center gap-2 bg-white/10 border border-white/15 px-3 py-1.5 rounded-full text-xs font-bold text-white">

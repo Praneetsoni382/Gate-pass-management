@@ -25,6 +25,14 @@
       ]
     },
     {
+      "collectionGroup": "gatePassRequests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status", "mode": "ASCENDING" },
+        { "fieldPath": "passActivatedAt", "mode": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "studentProfiles",
       "queryScope": "COLLECTION",
       "fields": [

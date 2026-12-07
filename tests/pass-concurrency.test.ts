@@ -44,10 +44,13 @@ describe('Concurrency, ID Uniqueness, Bounded Queries & Transaction Contracts', 
       'utf8'
     );
 
-    // HOD active queue must not silently truncate pending/active passes; recent/TG/student listeners tightened
-    expect(passServiceText).toContain("where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE'])");
+    // HOD active queue splits into bounded pending (200), recent active window (100), and recent history (25)
+    expect(passServiceText).toContain("where('status', 'in', ['PENDING_TG', 'PENDING_HOD'])");
+    expect(passServiceText).toContain("where('status', '==', 'APPROVED_ACTIVE')");
+    expect(passServiceText).toContain("where('passActivatedAt', '>=', activeWindowStart)");
+    expect(passServiceText).toContain('limit(200)');
+    expect(passServiceText).toContain('limit(100)');
     expect(passServiceText).not.toContain('limit(250)');
-    expect(passServiceText).not.toContain('limit(100)');
     expect(passServiceText).toContain('limit(25)');
     expect(passServiceText).toContain('limit(30)');
     expect(passServiceText).toContain('limit(10)');

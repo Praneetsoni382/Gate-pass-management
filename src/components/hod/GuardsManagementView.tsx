@@ -16,16 +16,22 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { changePasswordSchema, createGuardSchema, UserAccount } from '../../types';
+import {
+  changePasswordSchema,
+  createGuardSchema,
+  HodRefreshTarget,
+  UserAccount,
+} from '../../types';
 import { authService, FIXED_HOD_EMAIL } from '../../services/authService';
 import { generateTemporaryPassword } from '../../utils/idGenerator';
 import { formatIST } from '../../utils/date';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
 import { isResourceExhaustedActive, isResourceExhaustedError } from '../../firebase';
+import { cacheInvalidationService, type SerializableQueryCursor } from '../../services/cache';
 
 interface GuardsManagementViewProps {
   hodEmail: string;
-  onDataMutated?: () => void | Promise<void>;
+  onDataMutated?: (domains?: HodRefreshTarget[]) => void | Promise<void>;
 }
 
 export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
@@ -44,7 +50,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshCooldown, setRefreshCooldown] = useState(false);
   const refreshTimerRef = useRef<number | null>(null);
-  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -78,7 +84,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
     try {
       const res = await authService.fetchGuardsPageForHOD({ pageSize: 50, forceRefresh });
       setLoadedGuards(res.guards);
-      cursorRef.current = res.cursor;
+      cursorRef.current = res.cursor ?? res.serializedCursor ?? null;
       setHasMoreGuards(res.hasMore);
     } catch (err: unknown) {
       setLoadError(
@@ -93,6 +99,15 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
 
   useEffect(() => {
     void loadGuards(false);
+  }, [loadGuards]);
+
+  useEffect(() => {
+    return cacheInvalidationService.subscribe((event) => {
+      if (!event.fromSiblingTab) return;
+      if (event.domains.some((d) => d === 'guards' || d === 'all')) {
+        void loadGuards(true);
+      }
+    });
   }, [loadGuards]);
 
   useEffect(() => {
@@ -123,7 +138,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
   };
 
   const handleLoadMoreGuards = async () => {
-    if (loadingMoreGuards || !hasMoreGuards || !cursorRef.current) return;
+    if (loadingMoreGuards || !hasMoreGuards) return;
     if (isResourceExhaustedActive()) {
       setLoadError(
         'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
@@ -133,12 +148,22 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
     setLoadingMoreGuards(true);
     setLoadError(null);
     try {
+      let cursor = cursorRef.current;
+      if (!cursor) {
+        const firstPage = await authService.fetchGuardsPageForHOD({ pageSize: 50, forceRefresh: true });
+        setLoadedGuards(firstPage.guards);
+        cursor = firstPage.cursor ?? firstPage.serializedCursor ?? null;
+        cursorRef.current = cursor;
+        setHasMoreGuards(firstPage.hasMore);
+        if (!cursor || !firstPage.hasMore) return;
+      }
+
       const res = await authService.fetchGuardsPageForHOD({
-        cursor: cursorRef.current,
+        cursor,
         pageSize: 50,
       });
       setLoadedGuards(res.guards);
-      cursorRef.current = res.cursor;
+      cursorRef.current = res.cursor ?? res.serializedCursor ?? null;
       setHasMoreGuards(res.hasMore);
     } catch (err: unknown) {
       setLoadError(
@@ -220,7 +245,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
       setEmail('');
       setPassword('');
       setShowPassword(false);
-      await Promise.all([loadGuards(true), onDataMutated?.()]);
+      await Promise.all([loadGuards(true), onDataMutated?.([])]);
     } catch (err: unknown) {
       setFormError(formatUserErrorMessage(err, 'Failed to create guard account.'));
     } finally {
@@ -254,7 +279,7 @@ export const GuardsManagementView: React.FC<GuardsManagementViewProps> = ({
       setActionSuccess(
         `${guard.displayName} (${guard.loginId}) is now ${nextStatus === 'ACTIVE' ? 'Active' : 'Disabled'}.`
       );
-      await Promise.all([loadGuards(true), onDataMutated?.()]);
+      await Promise.all([loadGuards(true), onDataMutated?.([])]);
     } catch (err: unknown) {
       setActionError(formatUserErrorMessage(err, 'Failed to update guard account status.'));
     } finally {

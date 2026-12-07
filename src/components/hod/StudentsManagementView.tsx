@@ -15,6 +15,7 @@ import {
   AcademicBatch,
   AccountInvite,
   GatePassRequest,
+  HodRefreshTarget,
   StudentProfile,
   TGProfile,
   UserAccount,
@@ -29,6 +30,11 @@ import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
 import { isResourceExhaustedActive, isResourceExhaustedError } from '../../firebase';
+import {
+  cacheInvalidationService,
+  firestoreCacheService,
+  type SerializableQueryCursor,
+} from '../../services/cache';
 import { StudentPhoto } from '../common/StudentPhoto';
 
 interface StudentsManagementViewProps {
@@ -37,7 +43,7 @@ interface StudentsManagementViewProps {
   allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
-  onDataMutated?: () => void | Promise<void>;
+  onDataMutated?: (domains?: HodRefreshTarget[]) => void | Promise<void>;
 }
 
 export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
@@ -66,7 +72,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   const [refreshCooldown, setRefreshCooldown] = useState(false);
   const refreshTimerRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
-  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null>(null);
 
   const [batchCounts, setBatchCounts] = useState<Map<string, number>>(new Map());
 
@@ -146,7 +152,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         setLoadedInvites(res.invites);
         setLoadedProfiles(res.profiles);
         setProfilesWarning(Boolean(res.profilesUnavailable));
-        cursorRef.current = res.cursor;
+        cursorRef.current = res.cursor ?? res.serializedCursor ?? null;
         setHasMoreStudents(res.hasMore);
       } catch (err: unknown) {
         if (seq !== loadSeqRef.current) return;
@@ -165,12 +171,44 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   );
 
   useEffect(() => {
+    if (!hodUid) return;
+    let active = true;
+    void firestoreCacheService
+      .getUiPref<string>(hodUid, 'studentsSelectedBatch', 'ALL')
+      .then((savedBatch) => {
+        if (active && savedBatch) setSelectedBatchId(savedBatch);
+      });
+    return () => {
+      active = false;
+    };
+  }, [hodUid]);
+
+  useEffect(() => {
+    if (!hodUid) return;
+    void firestoreCacheService.setUiPref(hodUid, 'studentsSelectedBatch', selectedBatchId);
+  }, [hodUid, selectedBatchId]);
+
+  useEffect(() => {
     void loadStudents(false);
   }, [loadStudents]);
 
   useEffect(() => {
     void loadBatchCounts(false);
   }, [loadBatchCounts]);
+
+  useEffect(() => {
+    return cacheInvalidationService.subscribe((event) => {
+      if (!event.fromSiblingTab) return;
+      if (
+        event.domains.some(
+          (d) => d === 'students' || d === 'batches' || d === 'studentProfiles' || d === 'all'
+        )
+      ) {
+        void loadStudents(true);
+        void loadBatchCounts(true);
+      }
+    });
+  }, [loadStudents, loadBatchCounts]);
 
   useEffect(() => {
     return () => {
@@ -181,7 +219,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
   }, []);
 
   const handleLoadMoreStudents = async () => {
-    if (loadingMoreStudents || !hasMoreStudents || !cursorRef.current) return;
+    if (loadingMoreStudents || !hasMoreStudents) return;
     if (isResourceExhaustedActive()) {
       setLoadError(
         'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
@@ -192,9 +230,27 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
     setLoadingMoreStudents(true);
     setLoadError(null);
     try {
+      let cursor = cursorRef.current;
+      if (!cursor) {
+        const firstPage = await authService.fetchStudentsPageForHOD({
+          batchId: effectiveBatchId,
+          pageSize: 50,
+          forceRefresh: true,
+        });
+        if (seq !== loadSeqRef.current) return;
+        setLoadedUsers(firstPage.users);
+        setLoadedInvites(firstPage.invites);
+        setLoadedProfiles(firstPage.profiles);
+        setProfilesWarning(Boolean(firstPage.profilesUnavailable));
+        cursor = firstPage.cursor ?? firstPage.serializedCursor ?? null;
+        cursorRef.current = cursor;
+        setHasMoreStudents(firstPage.hasMore);
+        if (!cursor || !firstPage.hasMore) return;
+      }
+
       const res = await authService.fetchStudentsPageForHOD({
         batchId: effectiveBatchId,
-        cursor: cursorRef.current,
+        cursor,
         pageSize: 50,
       });
       if (seq !== loadSeqRef.current) return;
@@ -202,7 +258,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       setLoadedInvites(res.invites);
       setLoadedProfiles(res.profiles);
       setProfilesWarning(Boolean(res.profilesUnavailable));
-      cursorRef.current = res.cursor;
+      cursorRef.current = res.cursor ?? res.serializedCursor ?? null;
       setHasMoreStudents(res.hasMore);
     } catch (err: unknown) {
       if (seq === loadSeqRef.current) {
@@ -235,7 +291,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       setRefreshCooldown(false);
       refreshTimerRef.current = null;
     }, 60_000);
-    await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
+    await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.(['counts'])]);
   };
 
   // Server-backed search: the table only holds one page (50) at a time, so typing 3+ characters
@@ -462,7 +518,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       if (activeVaultStudent?.uid === purgeConfirmTarget.uid) {
         setActiveVaultStudent(null);
       }
-      await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
+      await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.(['counts'])]);
     } catch (err: unknown) {
       setPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently purge student account.')
@@ -497,7 +553,11 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
       setActiveVaultStudent(null);
       setPurgeConfirmTarget(null);
       setSelectedBatchId('ALL');
-      await Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
+      await Promise.all([
+        loadStudents(true),
+        loadBatchCounts(true),
+        onDataMutated?.(['batches', 'tgs', 'counts']),
+      ]);
     } catch (err: unknown) {
       setBatchPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently purge academic batch.')
@@ -1310,7 +1370,7 @@ export const StudentsManagementView: React.FC<StudentsManagementViewProps> = ({
         lockedRole="STUDENT"
         initialBatchId={effectiveBatchId === 'ALL' ? (batches[0]?.id || '') : effectiveBatchId}
         onImportComplete={() => {
-          void Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.()]);
+          void Promise.all([loadStudents(true), loadBatchCounts(true), onDataMutated?.(['counts'])]);
         }}
       />
     </div>

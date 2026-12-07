@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   Filter,
@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { GatePassRequest, TGProfile } from '../../types';
 import { formatIST } from '../../utils/date';
+import { firestoreCacheService } from '../../services/cache';
 import {
   HodHistoryFilters,
   HodHistoryStatusFilter,
@@ -17,6 +18,7 @@ import {
 } from '../../utils/historyFilters';
 
 interface HodGatePassHistoryViewProps {
+  hodUid?: string;
   allRequests: GatePassRequest[];
   tgs: TGProfile[];
   onOpenPass: (req: GatePassRequest) => void;
@@ -43,6 +45,7 @@ const TONE_CLASSES: Record<string, string> = {
 };
 
 export const HodGatePassHistoryView: React.FC<HodGatePassHistoryViewProps> = ({
+  hodUid = '',
   allRequests,
   tgs,
   onOpenPass,
@@ -52,6 +55,24 @@ export const HodGatePassHistoryView: React.FC<HodGatePassHistoryViewProps> = ({
 }) => {
   const [filters, setFilters] = useState<HodHistoryFilters>(DEFAULT_FILTERS);
   const [pageSize, setPageSize] = useState(25);
+
+  useEffect(() => {
+    if (!hodUid) return;
+    let active = true;
+    void firestoreCacheService
+      .getUiPref<HodHistoryFilters>(hodUid, 'hodHistoryFilters', DEFAULT_FILTERS)
+      .then((saved) => {
+        if (active && saved) setFilters({ ...DEFAULT_FILTERS, ...saved });
+      });
+    return () => {
+      active = false;
+    };
+  }, [hodUid]);
+
+  useEffect(() => {
+    if (!hodUid) return;
+    void firestoreCacheService.setUiPref(hodUid, 'hodHistoryFilters', filters);
+  }, [hodUid, filters]);
 
   const branchOptions = useMemo(() => {
     const set = new Set<string>();

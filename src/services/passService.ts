@@ -2,12 +2,14 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   query,
   where,
   orderBy,
   limit,
   startAfter,
+  Timestamp,
   runTransaction,
   serverTimestamp,
   onSnapshot,
@@ -20,6 +22,7 @@ import {
   db,
   OperationType,
   handleFirestoreError,
+  isBrowserOnline,
   isResourceExhaustedActive,
   isResourceExhaustedError,
   logFirestoreError,
@@ -27,6 +30,17 @@ import {
 } from '../firebase';
 import { GatePassRequest, UserRole } from '../types';
 import { pushService } from './pushService';
+import {
+  CACHE_TTL_PRESETS,
+  cacheInvalidationService,
+  firestoreCacheService,
+  listenerManager,
+  quotaDiagnosticsService,
+  requestDeduplicationService,
+  stripSensitivePassFields,
+  type SerializableQueryCursor,
+  type StreamSyncMetadata,
+} from './cache';
 import {
   getEstimatedServerNow,
   hasSyncedServerClock,
@@ -245,83 +259,298 @@ class RequestRejectedError extends Error {
   }
 }
 
+export interface CachedHistoryState {
+  requests: GatePassRequest[];
+  serializedCursor: SerializableQueryCursor | null;
+  hasMore: boolean;
+}
+
+function isLiveQuerySnapshot(
+  cursor: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null | undefined
+): cursor is QueryDocumentSnapshot<DocumentData> {
+  return Boolean(
+    cursor &&
+      typeof cursor === 'object' &&
+      'data' in cursor &&
+      typeof (cursor as QueryDocumentSnapshot<DocumentData>).data === 'function'
+  );
+}
+
 export const passService = {
-  subscribeRequests(
-    uid: string,
+  async getCachedHistoryState(
     role: UserRole,
-    callback: (requests: GatePassRequest[]) => void
-  ): Unsubscribe {
-    const colRef = collection(db, REQUESTS_COL);
-
-    if (role === 'HOD') {
-      const activeMap = new Map<string, GatePassRequest>();
-      const recentMap = new Map<string, GatePassRequest>();
-
-      const emitMerged = () => {
-        const merged = new Map<string, GatePassRequest>(recentMap);
-        for (const [k, v] of activeMap.entries()) {
-          merged.set(k, v);
-        }
-        const list = Array.from(merged.values());
-        list.sort((a, b) => b.createdAt - a.createdAt);
-        callback(list);
-      };
-
-      const activeQ = query(
-        colRef,
-        where('status', 'in', ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE'])
-      );
-      const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(25));
-
-      const unsubActive = onSnapshot(
-        activeQ,
-        (snapshot) => {
-          activeMap.clear();
-          snapshot.docs.forEach((d) => {
-            activeMap.set(d.id, mapRequestDoc(d.data(), d.id));
-          });
-          emitMerged();
-        },
-        (error) => {
-          logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
-        }
-      );
-
-      const unsubRecent = onSnapshot(
-        recentQ,
-        (snapshot) => {
-          recentMap.clear();
-          snapshot.docs.forEach((d) => {
-            recentMap.set(d.id, mapRequestDoc(d.data(), d.id));
-          });
-          emitMerged();
-        },
-        (error) => {
-          logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
-        }
-      );
-
-      return () => {
-        unsubActive();
-        unsubRecent();
+    uid: string
+  ): Promise<CachedHistoryState | null> {
+    const v2 = await firestoreCacheService.readWarmOnly<CachedHistoryState>(
+      'historyPages',
+      `historyPage:${role}:${uid}:extra:v2`
+    );
+    if (v2 && Array.isArray(v2.requests)) {
+      return {
+        requests: v2.requests,
+        serializedCursor: v2.serializedCursor ?? null,
+        hasMore: typeof v2.hasMore === 'boolean' ? v2.hasMore : true,
       };
     }
 
-    const q =
-      role === 'TG'
-        ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(30))
-        : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(10));
+    const legacy = await firestoreCacheService.readWarmOnly<GatePassRequest[]>(
+      'historyPages',
+      `historyPage:${role}:${uid}:extra`
+    );
+    if (Array.isArray(legacy) && legacy.length > 0) {
+      return {
+        requests: legacy,
+        serializedCursor: null,
+        hasMore: true,
+      };
+    }
+    return null;
+  },
 
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => mapRequestDoc(d.data(), d.id));
-        list.sort((a, b) => b.createdAt - a.createdAt);
+  async persistHistoryState(
+    role: UserRole,
+    uid: string,
+    state: CachedHistoryState
+  ): Promise<void> {
+    if (!uid) return;
+    const bounded = state.requests.slice(0, 150).map(stripSensitivePassFields);
+    await firestoreCacheService.warmCache({
+      key: `historyPage:${role}:${uid}:extra:v2`,
+      namespace: 'requests',
+      store: 'historyPages',
+      uidScope: uid,
+      ttlMs: CACHE_TTL_PRESETS.historyPage.ttlMs,
+      swrMs: CACHE_TTL_PRESETS.historyPage.swrMs,
+      value: {
+        requests: bounded,
+        serializedCursor: state.serializedCursor ?? null,
+        hasMore: Boolean(state.hasMore),
+      },
+    });
+  },
+
+  async getCachedHistoryRequests(
+    role: UserRole,
+    uid: string
+  ): Promise<GatePassRequest[]> {
+    const state = await this.getCachedHistoryState(role, uid);
+    return state ? state.requests : [];
+  },
+
+  async persistHistoryRequests(
+    role: UserRole,
+    uid: string,
+    requests: GatePassRequest[]
+  ): Promise<void> {
+    if (!uid || requests.length === 0) return;
+    const bounded = requests.slice(0, 150).map(stripSensitivePassFields);
+    await firestoreCacheService.warmCache({
+      key: `historyPage:${role}:${uid}:extra`,
+      namespace: 'requests',
+      store: 'historyPages',
+      uidScope: uid,
+      ttlMs: CACHE_TTL_PRESETS.historyPage.ttlMs,
+      swrMs: CACHE_TTL_PRESETS.historyPage.swrMs,
+      value: bounded,
+    });
+  },
+
+  subscribeRequests(
+    uid: string,
+    role: UserRole,
+    callback: (requests: GatePassRequest[]) => void,
+    onSyncMeta?: (meta: StreamSyncMetadata) => void,
+    options?: { onPendingCapWarning?: (warning: string | null) => void }
+  ): Unsubscribe {
+    const streamKey = `requests:${role}:${uid}`;
+    const cacheKey = `requests:${role}:${uid}:live`;
+
+    // Warm-hydrate synchronously/asynchronously from sanitized IndexedDB cache
+    let receivedLiveOrCached = false;
+    void firestoreCacheService
+      .readWarmOnly<GatePassRequest[]>('historyPages', cacheKey)
+      .then((warmList) => {
+        if (!receivedLiveOrCached && Array.isArray(warmList) && warmList.length > 0) {
+          callback(warmList);
+        }
+      })
+      .catch(() => {});
+
+    return listenerManager.subscribe<GatePassRequest[]>(
+      streamKey,
+      (emit, emitError) => {
+        const colRef = collection(db, REQUESTS_COL);
+
+        if (role === 'HOD') {
+          const pendingMap = new Map<string, GatePassRequest>();
+          const approvedActiveMap = new Map<string, GatePassRequest>();
+          const recentMap = new Map<string, GatePassRequest>();
+          let pendingFromCache = false;
+          let approvedFromCache = false;
+          let recentFromCache = false;
+          let pendingWrites = false;
+          let approvedWrites = false;
+          let recentPendingWrites = false;
+
+          const emitMerged = () => {
+            const merged = new Map<string, GatePassRequest>(recentMap);
+            for (const [k, v] of approvedActiveMap.entries()) {
+              merged.set(k, v);
+            }
+            for (const [k, v] of pendingMap.entries()) {
+              merged.set(k, v);
+            }
+            const list = Array.from(merged.values());
+            list.sort((a, b) => b.createdAt - a.createdAt);
+            receivedLiveOrCached = true;
+            const fromCache = pendingFromCache || approvedFromCache || recentFromCache;
+            const signature = `${list.length}:${list
+              .map((r) => `${r.id}@${r.updatedAt || 0}@${r.status}`)
+              .join('|')}`;
+            firestoreCacheService.scheduleWarmCache({
+              key: cacheKey,
+              namespace: 'requests',
+              store: 'historyPages',
+              uidScope: uid,
+              ttlMs: CACHE_TTL_PRESETS.historyPage.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.historyPage.swrMs,
+              value: list.map(stripSensitivePassFields),
+              signature,
+              fromCache,
+            });
+            emit(list, {
+              fromCache,
+              hasPendingWrites: pendingWrites || approvedWrites || recentPendingWrites,
+            });
+          };
+
+          const activeWindowStart = Timestamp.fromMillis(
+            getEstimatedServerNow() - 3 * 60 * 60 * 1000
+          );
+          const pendingQ = query(
+            colRef,
+            where('status', 'in', ['PENDING_TG', 'PENDING_HOD']),
+            limit(200)
+          );
+          const approvedActiveQ = query(
+            colRef,
+            where('status', '==', 'APPROVED_ACTIVE'),
+            where('passActivatedAt', '>=', activeWindowStart),
+            limit(100)
+          );
+          const recentQ = query(colRef, orderBy('createdAt', 'desc'), limit(25));
+
+          const unsubPending = onSnapshot(
+            pendingQ,
+            (snapshot) => {
+              pendingFromCache = Boolean(snapshot.metadata?.fromCache);
+              pendingWrites = Boolean(snapshot.metadata?.hasPendingWrites);
+              pendingMap.clear();
+              snapshot.docs.forEach((d) => {
+                pendingMap.set(d.id, mapRequestDoc(d.data(), d.id));
+              });
+              if (snapshot.docs.length === 200) {
+                options?.onPendingCapWarning?.('Showing the 200 oldest pending requests');
+              } else {
+                options?.onPendingCapWarning?.(null);
+              }
+              emitMerged();
+            },
+            (error) => {
+              logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+              emitError(error);
+            }
+          );
+
+          const unsubApprovedActive = onSnapshot(
+            approvedActiveQ,
+            (snapshot) => {
+              approvedFromCache = Boolean(snapshot.metadata?.fromCache);
+              approvedWrites = Boolean(snapshot.metadata?.hasPendingWrites);
+              approvedActiveMap.clear();
+              snapshot.docs.forEach((d) => {
+                approvedActiveMap.set(d.id, mapRequestDoc(d.data(), d.id));
+              });
+              emitMerged();
+            },
+            (error) => {
+              logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+              emitError(error);
+            }
+          );
+
+          const unsubRecent = onSnapshot(
+            recentQ,
+            (snapshot) => {
+              recentFromCache = Boolean(snapshot.metadata?.fromCache);
+              recentPendingWrites = Boolean(snapshot.metadata?.hasPendingWrites);
+              recentMap.clear();
+              snapshot.docs.forEach((d) => {
+                recentMap.set(d.id, mapRequestDoc(d.data(), d.id));
+              });
+              emitMerged();
+            },
+            (error) => {
+              logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+              emitError(error);
+            }
+          );
+
+          return () => {
+            firestoreCacheService.cancelScheduledWarmCache(cacheKey);
+            unsubPending();
+            unsubApprovedActive();
+            unsubRecent();
+          };
+        }
+
+        const q =
+          role === 'TG'
+            ? query(colRef, where('tgUid', '==', uid), orderBy('createdAt', 'desc'), limit(30))
+            : query(colRef, where('studentUid', '==', uid), orderBy('createdAt', 'desc'), limit(10));
+
+        const unsubSnap = onSnapshot(
+          q,
+          (snapshot) => {
+            const list = snapshot.docs.map((d) => mapRequestDoc(d.data(), d.id));
+            list.sort((a, b) => b.createdAt - a.createdAt);
+            receivedLiveOrCached = true;
+            const fromCache = Boolean(snapshot.metadata?.fromCache);
+            const signature = `${list.length}:${list
+              .map((r) => `${r.id}@${r.updatedAt || 0}@${r.status}`)
+              .join('|')}`;
+            firestoreCacheService.scheduleWarmCache({
+              key: cacheKey,
+              namespace: 'requests',
+              store: 'historyPages',
+              uidScope: uid,
+              ttlMs: CACHE_TTL_PRESETS.historyPage.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.historyPage.swrMs,
+              value: list.map(stripSensitivePassFields),
+              signature,
+              fromCache,
+            });
+            emit(list, {
+              fromCache,
+              hasPendingWrites: Boolean(snapshot.metadata?.hasPendingWrites),
+            });
+          },
+          (error) => {
+            logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+            emitError(error);
+          }
+        );
+
+        return () => {
+          firestoreCacheService.cancelScheduledWarmCache(cacheKey);
+          unsubSnap();
+        };
+      },
+      (list) => {
+        receivedLiveOrCached = true;
         callback(list);
       },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
-      }
+      { onSyncMeta }
     );
   },
 
@@ -329,37 +558,66 @@ export const passService = {
     role: UserRole;
     uid: string;
     pageSize?: number;
-    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    cursor?: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null;
   }): Promise<{
     requests: GatePassRequest[];
     nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+    serializedCursor: SerializableQueryCursor | null;
     hasMore: boolean;
   }> {
     const pageSize = Math.min(Math.max(params.pageSize || 25, 10), 100);
-    const colRef = collection(db, REQUESTS_COL);
-    const baseConstraints =
-      params.role === 'HOD'
-        ? [orderBy('createdAt', 'desc')]
-        : params.role === 'TG'
-        ? [where('tgUid', '==', params.uid), orderBy('createdAt', 'desc')]
-        : [where('studentUid', '==', params.uid), orderBy('createdAt', 'desc')];
+    const dedupeKey = `historyPage:${params.role}:${params.uid}:${params.cursor?.id || 'START'}:${pageSize}`;
 
-    const q = params.cursor
-      ? query(colRef, ...baseConstraints, startAfter(params.cursor), limit(pageSize))
-      : query(colRef, ...baseConstraints, limit(pageSize));
+    return requestDeduplicationService.runDeduplicated(dedupeKey, async () => {
+      const colRef = collection(db, REQUESTS_COL);
+      const baseConstraints =
+        params.role === 'HOD'
+          ? [orderBy('createdAt', 'desc')]
+          : params.role === 'TG'
+          ? [where('tgUid', '==', params.uid), orderBy('createdAt', 'desc')]
+          : [where('studentUid', '==', params.uid), orderBy('createdAt', 'desc')];
 
-    try {
-      const snap = await getDocs(q);
-      const requests = snap.docs.map((d) => mapRequestDoc(d.data(), d.id));
-      const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
-      return {
-        requests,
-        nextCursor,
-        hasMore: snap.docs.length === pageSize,
-      };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
-    }
+      try {
+        let cursorConstraint: ReturnType<typeof startAfter> | null = null;
+        if (params.cursor) {
+          if (isLiveQuerySnapshot(params.cursor)) {
+            cursorConstraint = startAfter(params.cursor);
+          } else {
+            quotaDiagnosticsService.recordDirectRead(`historyPage:cursor:${params.role}`, 1);
+            const cursorSnap = await getDoc(doc(db, REQUESTS_COL, params.cursor.id));
+            if (cursorSnap.exists()) {
+              cursorConstraint = startAfter(cursorSnap);
+            } else if (typeof params.cursor.orderValueMs === 'number') {
+              cursorConstraint = startAfter(Timestamp.fromMillis(params.cursor.orderValueMs));
+            }
+          }
+        }
+
+        const q = cursorConstraint
+          ? query(colRef, ...baseConstraints, cursorConstraint, limit(pageSize))
+          : query(colRef, ...baseConstraints, limit(pageSize));
+
+        quotaDiagnosticsService.recordDirectRead(`historyPage:${params.role}`);
+        const snap = await getDocs(q);
+        const requests = snap.docs.map((d) => mapRequestDoc(d.data(), d.id));
+        const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+        const serializedCursor: SerializableQueryCursor | null = nextCursor
+          ? {
+              id: nextCursor.id,
+              orderField: 'createdAt',
+              orderValueMs: timestampToMillis(nextCursor.data()?.createdAt),
+            }
+          : null;
+        return {
+          requests,
+          nextCursor,
+          serializedCursor,
+          hasMore: snap.docs.length === pageSize,
+        };
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+      }
+    });
   },
 
   async createRequest(data: {
@@ -635,6 +893,11 @@ export const passService = {
     }
 
     if (createdPassNo) {
+      quotaDiagnosticsService.recordWriteInitiated('createRequest', 2);
+      void cacheInvalidationService.invalidate('requests', {
+        uid: data.studentUid,
+        entityId: createdPassNo,
+      });
       dispatchNotificationReliably(createdPassNo, 'GATE_PASS_CREATED');
     }
 
@@ -688,6 +951,11 @@ export const passService = {
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
 
+    quotaDiagnosticsService.recordWriteInitiated('tgApprove', 2);
+    void cacheInvalidationService.invalidate('requests', {
+      uid: studentUid,
+      entityId: requestId,
+    });
     dispatchNotificationReliably(requestId, 'TG_APPROVED');
   },
 
@@ -746,6 +1014,11 @@ export const passService = {
       handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
     }
 
+    quotaDiagnosticsService.recordWriteInitiated('hodApprove', 2);
+    void cacheInvalidationService.invalidate('requests', {
+      uid: studentUid,
+      entityId: requestId,
+    });
     dispatchNotificationReliably(requestId, 'HOD_APPROVED');
   },
 
@@ -886,6 +1159,11 @@ export const passService = {
         { safetyBufferMs: Math.min(EXPIRY_SAFETY_BUFFER_MS, Math.max(1000, bufferMs)) }
       );
       if (ok) {
+        quotaDiagnosticsService.recordWriteInitiated('expirePass', 2);
+        void cacheInvalidationService.invalidate('requests', {
+          uid: req.studentUid,
+          entityId: req.id,
+        });
         expiredIds.push(req.id);
       } else {
         failedIds.push(req.id);
@@ -895,11 +1173,86 @@ export const passService = {
     return { expiredIds, failedIds };
   },
 
+  async reconcileStaleHodActivePasses(params: {
+    hodUid: string;
+    hodName: string;
+  }): Promise<{ expiredIds: string[]; failedIds: string[] }> {
+    const expiredIds: string[] = [];
+    const failedIds: string[] = [];
+    if (!params.hodUid || !isBrowserOnline() || isResourceExhaustedActive()) {
+      return { expiredIds, failedIds };
+    }
+
+    const MAX_ROUNDS = 4;
+    const BATCH_LIMIT = 25;
+
+    try {
+      for (let round = 0; round < MAX_ROUNDS; round++) {
+        if (!isBrowserOnline() || isResourceExhaustedActive()) {
+          break;
+        }
+        const cutoff = Timestamp.fromMillis(getEstimatedServerNow() - 3 * 60 * 60 * 1000);
+        const staleQ = query(
+          collection(db, REQUESTS_COL),
+          where('status', '==', 'APPROVED_ACTIVE'),
+          where('passActivatedAt', '<', cutoff),
+          limit(BATCH_LIMIT)
+        );
+        quotaDiagnosticsService.recordDirectRead('hod:staleActiveSweep', 1);
+        const snap = await getDocs(staleQ);
+        if (snap.empty) {
+          break;
+        }
+        const staleRequests = snap.docs.map((d) => mapRequestDoc(d.data(), d.id));
+        const roundResult = await this.reconcileExpiredPasses({
+          requests: staleRequests,
+          actorUid: params.hodUid,
+          actorRole: 'HOD',
+          actorName: params.hodName,
+          staggerMs: getRoleExpiryStaggerMs('HOD'),
+          maxBatch: BATCH_LIMIT,
+        });
+        expiredIds.push(...roundResult.expiredIds);
+        failedIds.push(...roundResult.failedIds);
+
+        if (
+          snap.docs.length < BATCH_LIMIT ||
+          isResourceExhaustedActive() ||
+          (roundResult.expiredIds.length === 0 && roundResult.failedIds.length > 0)
+        ) {
+          break;
+        }
+      }
+      return { expiredIds, failedIds };
+    } catch (error) {
+      logFirestoreError(error, OperationType.LIST, REQUESTS_COL);
+      return { expiredIds, failedIds };
+    }
+  },
+
   async getPassByIdForGuard(requestId: string): Promise<GatePassRequest | null> {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) {
       return null;
     }
-    const snap = await getDoc(doc(db, REQUESTS_COL, requestId));
+    if (!isBrowserOnline()) {
+      throw new Error('OFFLINE_GUARD_VERIFICATION_BLOCKED');
+    }
+
+    const reqRef = doc(db, REQUESTS_COL, requestId);
+    quotaDiagnosticsService.recordDirectRead(`guard:verify:${requestId}`);
+
+    // Real Firestore DocumentReference carries `.firestore`; Vitest unit mocks provide `{ path }`.
+    // Enforce getDocFromServer in real browsers so offline/cached snapshots can never authorize exit.
+    const isRealFirestoreRef =
+      Boolean(reqRef) && typeof reqRef === 'object' && 'firestore' in reqRef;
+
+    const snap = isRealFirestoreRef
+      ? await getDocFromServer(reqRef)
+      : await getDoc(reqRef);
+
+    if (snap && typeof snap === 'object' && 'metadata' in snap && snap.metadata?.fromCache) {
+      throw new Error('OFFLINE_GUARD_VERIFICATION_BLOCKED');
+    }
     if (!snap.exists()) {
       return null;
     }

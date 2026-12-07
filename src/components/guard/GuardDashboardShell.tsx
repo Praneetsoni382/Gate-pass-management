@@ -7,11 +7,13 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  WifiOff,
   X,
   XCircle,
   Clock,
 } from 'lucide-react';
 import { UserAccount } from '../../types';
+import { isBrowserOnline } from '../../firebase';
 import { guardScanService, GuardVerificationOutcome } from '../../services/guardScanService';
 import { DigitalGatePassView } from '../pass/DigitalGatePassView';
 import { formatIST } from '../../utils/date';
@@ -64,6 +66,7 @@ export const GuardDashboardShell: React.FC<GuardDashboardShellProps> = ({ user, 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<GuardVerificationOutcome | null>(null);
   const [cameraAttempt, setCameraAttempt] = useState(0);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isBrowserOnline());
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const processingRef = useRef(false);
@@ -89,8 +92,17 @@ export const GuardDashboardShell: React.FC<GuardDashboardShellProps> = ({ user, 
 
   useEffect(() => {
     mountedRef.current = true;
+    const handleNetworkChange = () => setIsOnline(isBrowserOnline());
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleNetworkChange);
+      window.addEventListener('offline', handleNetworkChange);
+    }
     return () => {
       mountedRef.current = false;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleNetworkChange);
+        window.removeEventListener('offline', handleNetworkChange);
+      }
       void stopAndClearScanner();
     };
   }, [stopAndClearScanner]);
@@ -237,7 +249,19 @@ export const GuardDashboardShell: React.FC<GuardDashboardShellProps> = ({ user, 
       </header>
 
       {/* Main Mobile-First Workspace */}
-      <main className="flex-1 w-full max-w-xl mx-auto px-4 py-6 flex flex-col justify-center">
+      <main className="flex-1 w-full max-w-xl mx-auto px-4 py-6 flex flex-col justify-center space-y-4">
+        {!isOnline && (
+          <div
+            role="alert"
+            className="bg-amber-50 border-2 border-amber-300 text-amber-950 rounded-2xl p-4 flex items-start gap-3 shadow-sm"
+          >
+            <WifiOff className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm font-bold leading-snug">
+              Offline — Live server verification is required before allowing campus exit. Cached passes are never authorized offline.
+            </div>
+          </div>
+        )}
+
         {viewState === 'HOME' && (
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 sm:p-8 text-center space-y-6">
             <div className="w-20 h-20 rounded-full bg-blue-50 border-2 border-blue-200 text-[#1768eb] flex items-center justify-center mx-auto">
@@ -255,11 +279,12 @@ export const GuardDashboardShell: React.FC<GuardDashboardShellProps> = ({ user, 
 
             <button
               type="button"
+              disabled={!isOnline}
               onClick={handleStartScanning}
-              className="w-full min-h-[56px] py-4 px-6 bg-gradient-to-r from-[#1768eb] to-[#2980ff] hover:from-[#1255c7] hover:to-[#1768eb] text-white rounded-2xl font-black text-base sm:text-lg shadow-lg shadow-blue-600/25 flex items-center justify-center gap-3 transition-all active:scale-[0.99]"
+              className="w-full min-h-[56px] py-4 px-6 bg-gradient-to-r from-[#1768eb] to-[#2980ff] hover:from-[#1255c7] hover:to-[#1768eb] disabled:from-slate-400 disabled:to-slate-500 disabled:cursor-not-allowed text-white rounded-2xl font-black text-base sm:text-lg shadow-lg shadow-blue-600/25 flex items-center justify-center gap-3 transition-all active:scale-[0.99]"
             >
               <Camera className="w-6 h-6" />
-              <span>Scan QR Code</span>
+              <span>{isOnline ? 'Scan QR Code' : 'Reconnect Network to Scan'}</span>
             </button>
           </div>
         )}

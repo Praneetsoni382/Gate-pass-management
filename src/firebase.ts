@@ -10,28 +10,218 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  persistentSingleTabManager,
+  memoryLocalCache,
+  Firestore,
   Timestamp,
 } from 'firebase/firestore';
 import { getFunctions } from 'firebase/functions';
+import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 import firebaseConfig from '../firebase-applet-config.json';
+
+export type FirestorePersistenceMode =
+  | 'multi-tab-indexeddb'
+  | 'single-tab-indexeddb'
+  | 'memory-cache'
+  | 'default-fallback';
+
+export interface FirestorePersistenceInfo {
+  mode: FirestorePersistenceMode;
+  databaseId: string;
+  persistent: boolean;
+  multiTab: boolean;
+  fallbackReason?: string;
+  initializedAt: number;
+}
 
 // Initialize primary Firebase App from provisioned firebase-applet-config.json
 export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Firestore targeting the provisioned named database with automatic
-// long-polling fallback for environments/iframes where WebChannel streaming fails.
-export const db = (() => {
-  try {
-    return initializeFirestore(
-      app,
-      { experimentalAutoDetectLongPolling: true },
-      firebaseConfig.firestoreDatabaseId
-    );
-  } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+let firestorePersistenceInfo: FirestorePersistenceInfo = {
+  mode: 'memory-cache',
+  databaseId: firebaseConfig.firestoreDatabaseId,
+  persistent: false,
+  multiTab: false,
+  initializedAt: Date.now(),
+};
+
+function canUseIndexedDbPersistence(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof indexedDB !== 'undefined' &&
+    typeof navigator !== 'undefined'
+  );
+}
+
+/**
+ * Initialize a single Firestore instance for the entire app lifecycle targeting the
+ * provisioned named database, preferring multi-tab IndexedDB persistence with graceful
+ * single-tab -> memory -> default fallbacks so private mode / Safari / quota failures
+ * never break application startup.
+ */
+function initializeFirestoreWithPersistence(): Firestore {
+  const databaseId = firebaseConfig.firestoreDatabaseId;
+  const now = Date.now();
+
+  if (canUseIndexedDbPersistence()) {
+    try {
+      const instance = initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+          experimentalAutoDetectLongPolling: true,
+        },
+        databaseId
+      );
+      firestorePersistenceInfo = {
+        mode: 'multi-tab-indexeddb',
+        databaseId,
+        persistent: true,
+        multiTab: true,
+        initializedAt: now,
+      };
+      if (import.meta.env?.DEV) {
+        console.info('[Firebase] Persistent multi-tab IndexedDB cache active.', { databaseId });
+      }
+      return instance;
+    } catch (multiTabErr) {
+      const multiReason =
+        multiTabErr instanceof Error ? multiTabErr.message : String(multiTabErr || '');
+      try {
+        const instance = initializeFirestore(
+          app,
+          {
+            localCache: persistentLocalCache({
+              tabManager: persistentSingleTabManager({}),
+            }),
+            experimentalAutoDetectLongPolling: true,
+          },
+          databaseId
+        );
+        firestorePersistenceInfo = {
+          mode: 'single-tab-indexeddb',
+          databaseId,
+          persistent: true,
+          multiTab: false,
+          fallbackReason: multiReason,
+          initializedAt: now,
+        };
+        if (import.meta.env?.DEV) {
+          console.warn(
+            '[Firebase] Multi-tab persistence unavailable; fell back to single-tab IndexedDB.',
+            multiReason
+          );
+        }
+        return instance;
+      } catch (singleTabErr) {
+        const singleReason =
+          singleTabErr instanceof Error ? singleTabErr.message : String(singleTabErr || '');
+        try {
+          const instance = initializeFirestore(
+            app,
+            {
+              localCache: memoryLocalCache(),
+              experimentalAutoDetectLongPolling: true,
+            },
+            databaseId
+          );
+          firestorePersistenceInfo = {
+            mode: 'memory-cache',
+            databaseId,
+            persistent: false,
+            multiTab: false,
+            fallbackReason: singleReason || multiReason,
+            initializedAt: now,
+          };
+          if (import.meta.env?.DEV) {
+            console.warn(
+              '[Firebase] IndexedDB persistence unavailable; using in-memory cache.',
+              singleReason || multiReason
+            );
+          }
+          return instance;
+        } catch (memoryErr) {
+          const fallbackInstance = getFirestore(app, databaseId);
+          firestorePersistenceInfo = {
+            mode: 'default-fallback',
+            databaseId,
+            persistent: false,
+            multiTab: false,
+            fallbackReason:
+              memoryErr instanceof Error ? memoryErr.message : singleReason || multiReason,
+            initializedAt: now,
+          };
+          return fallbackInstance;
+        }
+      }
+    }
   }
-})();
+
+  try {
+    const instance = initializeFirestore(
+      app,
+      {
+        localCache: memoryLocalCache(),
+        experimentalAutoDetectLongPolling: true,
+      },
+      databaseId
+    );
+    firestorePersistenceInfo = {
+      mode: 'memory-cache',
+      databaseId,
+      persistent: false,
+      multiTab: false,
+      fallbackReason: 'IndexedDB not present in current runtime',
+      initializedAt: now,
+    };
+    return instance;
+  } catch {
+    const fallbackInstance = getFirestore(app, databaseId);
+    firestorePersistenceInfo = {
+      mode: 'default-fallback',
+      databaseId,
+      persistent: false,
+      multiTab: false,
+      fallbackReason: 'Reused existing default Firestore instance',
+      initializedAt: now,
+    };
+    return fallbackInstance;
+  }
+}
+
+export const db: Firestore = initializeFirestoreWithPersistence();
+
+export function getFirestorePersistenceInfo(): FirestorePersistenceInfo {
+  return { ...firestorePersistenceInfo };
+}
+
+export function isBrowserOnline(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine !== false;
+}
+
+let cachedStorageInstance: FirebaseStorage | null | undefined;
+
+export function getOptionalFirebaseStorage(): FirebaseStorage | null {
+  if (cachedStorageInstance !== undefined) {
+    return cachedStorageInstance;
+  }
+  if (!firebaseConfig.storageBucket) {
+    cachedStorageInstance = null;
+    return null;
+  }
+  try {
+    cachedStorageInstance = getStorage(app);
+  } catch {
+    cachedStorageInstance = null;
+  }
+  return cachedStorageInstance;
+}
 
 // Initialize Auth with explicit device-local persistence (IndexedDB -> browser persistence fallback)
 // so returning users on this device enter directly into their own active session

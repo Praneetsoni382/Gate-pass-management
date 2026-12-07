@@ -76,6 +76,7 @@ import {
   estimateBase64ByteLength,
   isValidJpegDataUrl,
   seedPhotoCache,
+  tryUploadPhotoToStorageIfAvailable,
 } from './photoService';
 import {
   generateStudentLoginId,
@@ -85,6 +86,16 @@ import {
 import { ImportedStudentRow, ImportedTGRow } from './excelService';
 import { normalizeBatchMatch } from '../utils/vaultHelpers';
 import { formatUserErrorMessage } from '../utils/errorMessage';
+import {
+  CACHE_TTL_PRESETS,
+  cacheInvalidationService,
+  firestoreCacheService,
+  listenerManager,
+  quotaDiagnosticsService,
+  requestDeduplicationService,
+  type SerializableQueryCursor,
+  type StreamSyncMetadata,
+} from './cache';
 
 export const FIXED_HOD_EMAIL = 'praneetsoni20480@gmail.com';
 
@@ -232,6 +243,7 @@ export interface HodStudentsPageResult {
   invites: AccountInvite[];
   profiles: StudentProfile[];
   cursor: QueryDocumentSnapshot<DocumentData> | null;
+  serializedCursor?: SerializableQueryCursor | null;
   hasMore: boolean;
   /** True when student profile documents could not be read (e.g. rules not deployed). */
   profilesUnavailable?: boolean;
@@ -241,13 +253,73 @@ export interface HodTgsPageResult {
   users: UserAccount[];
   profiles: TGProfile[];
   cursor: QueryDocumentSnapshot<DocumentData> | null;
+  serializedCursor?: SerializableQueryCursor | null;
   hasMore: boolean;
 }
 
 export interface HodGuardsPageResult {
   guards: UserAccount[];
   cursor: QueryDocumentSnapshot<DocumentData> | null;
+  serializedCursor?: SerializableQueryCursor | null;
   hasMore: boolean;
+}
+
+interface StudentRosterProjection {
+  id: string;
+  role: 'STUDENT';
+  displayName: string;
+  loginId: string;
+  branch?: string;
+  batchId?: string;
+  batchName?: string;
+  claimedByUid?: string;
+}
+
+function isLiveQuerySnapshot(
+  cursor: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null | undefined
+): cursor is QueryDocumentSnapshot<DocumentData> {
+  return Boolean(
+    cursor &&
+      typeof cursor === 'object' &&
+      'data' in cursor &&
+      typeof (cursor as QueryDocumentSnapshot<DocumentData>).data === 'function'
+  );
+}
+
+function toIdCursor(
+  snap: QueryDocumentSnapshot<DocumentData> | null | undefined
+): SerializableQueryCursor | null {
+  return snap ? { id: snap.id } : null;
+}
+
+function toStudentRosterProjection(inv: AccountInvite): StudentRosterProjection {
+  return {
+    id: inv.id,
+    role: 'STUDENT',
+    displayName: inv.displayName || '',
+    loginId: inv.loginId || '',
+    branch: inv.branch,
+    batchId: inv.batchId,
+    batchName: inv.batchName,
+    claimedByUid: inv.claimedByUid,
+  };
+}
+
+function rosterProjectionToInvite(p: StudentRosterProjection): AccountInvite {
+  return {
+    id: p.id,
+    role: 'STUDENT',
+    loginId: p.loginId || '',
+    displayName: p.displayName || '',
+    branch: p.branch,
+    batchId: p.batchId,
+    batchName: p.batchName,
+    status: p.claimedByUid ? 'CLAIMED' : 'PENDING',
+    claimedByUid: p.claimedByUid,
+    createdBy: '',
+    createdAt: 0,
+    updatedAt: 0,
+  };
 }
 
 const PROVISIONED_LOOKUP_TTL_MS = 10 * 60 * 1000;
@@ -265,7 +337,6 @@ let cachedStaleHodUsers: UserAccount[] | null = null;
 let cachedBatchCounts: Map<string, number> | null = null;
 let cachedBatchCountsKey = '';
 let cachedAllStudentsPage: HodStudentsPageResult | null = null;
-let cachedAllStudentInvites: AccountInvite[] | null = null;
 const cachedBatchStudentsMap = new Map<string, HodStudentsPageResult>();
 const cachedStudentSearchResults = new Map<string, HodStudentsPageResult>();
 let cachedTgsPage: HodTgsPageResult | null = null;
@@ -278,7 +349,6 @@ let inFlightHodCountsPromise: Promise<CachedHodCounts> | null = null;
 let inFlightStaleHodUsersPromise: Promise<UserAccount[]> | null = null;
 const inFlightBatchCountsMap = new Map<string, Promise<Map<string, number>>>();
 const inFlightStudentsPageMap = new Map<string, Promise<HodStudentsPageResult>>();
-let inFlightAllStudentInvitesPromise: Promise<AccountInvite[]> | null = null;
 const inFlightStudentSearchMap = new Map<string, Promise<HodStudentsPageResult>>();
 const inFlightTgsPageMap = new Map<string, Promise<HodTgsPageResult>>();
 const inFlightGuardsPageMap = new Map<string, Promise<HodGuardsPageResult>>();
@@ -292,7 +362,7 @@ function cloneProvisionedLookup(lookup: ProvisionedLookupResult): ProvisionedLoo
   };
 }
 
-export function clearHodSessionCaches(): void {
+export function clearHodSessionCaches(broadcast = true): void {
   cacheEpoch += 1;
   cachedTgDirectory = null;
   cachedHodCounts = null;
@@ -300,7 +370,6 @@ export function clearHodSessionCaches(): void {
   cachedBatchCounts = null;
   cachedBatchCountsKey = '';
   cachedAllStudentsPage = null;
-  cachedAllStudentInvites = null;
   cachedBatchStudentsMap.clear();
   cachedStudentSearchResults.clear();
   cachedTgsPage = null;
@@ -313,13 +382,25 @@ export function clearHodSessionCaches(): void {
   inFlightStaleHodUsersPromise = null;
   inFlightBatchCountsMap.clear();
   inFlightStudentsPageMap.clear();
-  inFlightAllStudentInvitesPromise = null;
   inFlightStudentSearchMap.clear();
   inFlightTgsPageMap.clear();
   inFlightGuardsPageMap.clear();
   inFlightProvisionedLookupPromise = null;
 
   batchService.clearBatchCache();
+  void cacheInvalidationService.invalidate(
+    [
+      'batches',
+      'tgDirectory',
+      'students',
+      'tgs',
+      'guards',
+      'hodCounts',
+      'studentProfiles',
+      'tgProfiles',
+    ],
+    { broadcast }
+  );
 }
 
 function mapInviteDoc(d: Record<string, unknown>, id: string): AccountInvite {
@@ -972,9 +1053,12 @@ export const authService = {
   },
 
   async logout(): Promise<void> {
+    const uid = auth.currentUser?.uid;
+    listenerManager.unsubscribeAll();
     clearPhotoCache();
     clearGuardScanSessionCache();
-    clearHodSessionCaches();
+    clearHodSessionCaches(false);
+    await cacheInvalidationService.clearUserSession(uid, { broadcast: true }).catch(() => {});
     await pushService.unregisterCurrentDeviceOnLogout().catch(() => {});
     await signOut(auth).catch(() => {});
   },
@@ -1040,54 +1124,142 @@ export const authService = {
 
   subscribeStudentProfile(
     uid: string,
-    callback: (profile: StudentProfile | null) => void
+    callback: (profile: StudentProfile | null) => void,
+    onSyncMeta?: (meta: StreamSyncMetadata) => void
   ): Unsubscribe {
-    return onSnapshot(
-      doc(db, STUDENT_PROFILES_COL, uid),
-      (snap) => {
-        if (!snap.exists()) {
-          callback(null);
-          return;
-        }
-        callback(mapStudentProfileDoc(snap.data(), snap.id));
+    const streamKey = `studentProfile:${uid}`;
+    let active = true;
+    let receivedLive = false;
+
+    const unsub = listenerManager.subscribe<StudentProfile | null>(
+      streamKey,
+      (emit, emitError) =>
+        onSnapshot(
+          doc(db, STUDENT_PROFILES_COL, uid),
+          (snap) => {
+            if (!snap.exists()) {
+              emit(null, {
+                fromCache: snap.metadata.fromCache,
+                hasPendingWrites: snap.metadata.hasPendingWrites,
+              });
+              return;
+            }
+            const mapped = mapStudentProfileDoc(snap.data(), snap.id);
+            void firestoreCacheService.warmCache({
+              key: streamKey,
+              namespace: 'studentProfiles',
+              store: 'profiles',
+              uidScope: uid,
+              ttlMs: CACHE_TTL_PRESETS.profile.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.profile.swrMs,
+              value: mapped,
+            });
+            emit(mapped, {
+              fromCache: snap.metadata.fromCache,
+              hasPendingWrites: snap.metadata.hasPendingWrites,
+            });
+          },
+          (error) => {
+            logFirestoreError(error, OperationType.GET, `${STUDENT_PROFILES_COL}/${uid}`);
+            emitError(error);
+          }
+        ),
+      (profile, meta) => {
+        receivedLive = true;
+        callback(profile);
+        onSyncMeta?.(meta);
       },
-      (error) => {
-        logFirestoreError(error, OperationType.GET, `${STUDENT_PROFILES_COL}/${uid}`);
-      }
+      { onSyncMeta }
     );
+
+    void firestoreCacheService
+      .readWarmOnly<StudentProfile>('profiles', streamKey)
+      .then((warmProfile) => {
+        if (!active || receivedLive || !warmProfile) return;
+        callback(warmProfile);
+      });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   },
 
   subscribeTGProfile(
     uid: string,
-    callback: (profile: TGProfile | null) => void
+    callback: (profile: TGProfile | null) => void,
+    onSyncMeta?: (meta: StreamSyncMetadata) => void
   ): Unsubscribe {
-    return onSnapshot(
-      doc(db, TG_PROFILES_COL, uid),
-      (snap) => {
-        if (!snap.exists()) {
-          callback(null);
-          return;
-        }
-        const d = snap.data();
-        callback({
-          uid: d.uid,
-          loginId: d.loginId,
-          fullName: d.fullName,
-          contactNumber: d.contactNumber || '',
-          assignedBatchIds: d.assignedBatchIds || [],
-          recoveryEmail: d.recoveryEmail || '',
-          recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
-          profileCompletedAt: d.profileCompletedAt
-            ? timestampToMillis(d.profileCompletedAt)
-            : undefined,
-          createdAt: timestampToMillis(d.createdAt),
-          updatedAt: timestampToMillis(d.updatedAt),
-        });
+    const streamKey = `tgProfile:${uid}`;
+    let active = true;
+    let receivedLive = false;
+
+    const unsub = listenerManager.subscribe<TGProfile | null>(
+      streamKey,
+      (emit, emitError) =>
+        onSnapshot(
+          doc(db, TG_PROFILES_COL, uid),
+          (snap) => {
+            if (!snap.exists()) {
+              emit(null, {
+                fromCache: snap.metadata.fromCache,
+                hasPendingWrites: snap.metadata.hasPendingWrites,
+              });
+              return;
+            }
+            const d = snap.data();
+            const mapped: TGProfile = {
+              uid: d.uid,
+              loginId: d.loginId,
+              fullName: d.fullName,
+              contactNumber: d.contactNumber || '',
+              assignedBatchIds: d.assignedBatchIds || [],
+              recoveryEmail: d.recoveryEmail || '',
+              recoveryEmailVerified: Boolean(d.recoveryEmailVerified),
+              profileCompletedAt: d.profileCompletedAt
+                ? timestampToMillis(d.profileCompletedAt)
+                : undefined,
+              createdAt: timestampToMillis(d.createdAt),
+              updatedAt: timestampToMillis(d.updatedAt),
+            };
+            void firestoreCacheService.warmCache({
+              key: streamKey,
+              namespace: 'tgProfiles',
+              store: 'profiles',
+              uidScope: uid,
+              ttlMs: CACHE_TTL_PRESETS.profile.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.profile.swrMs,
+              value: mapped,
+            });
+            emit(mapped, {
+              fromCache: snap.metadata.fromCache,
+              hasPendingWrites: snap.metadata.hasPendingWrites,
+            });
+          },
+          (error) => {
+            logFirestoreError(error, OperationType.GET, `${TG_PROFILES_COL}/${uid}`);
+            emitError(error);
+          }
+        ),
+      (profile, meta) => {
+        receivedLive = true;
+        callback(profile);
+        onSyncMeta?.(meta);
       },
-      (error) => {
-        logFirestoreError(error, OperationType.GET, `${TG_PROFILES_COL}/${uid}`);
-      }
+      { onSyncMeta }
     );
+
+    void firestoreCacheService
+      .readWarmOnly<TGProfile>('profiles', streamKey)
+      .then((warmProfile) => {
+        if (!active || receivedLive || !warmProfile) return;
+        callback(warmProfile);
+      });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   },
 
   async sendRecoveryEmailVerificationLink(
@@ -1401,7 +1573,18 @@ export const authService = {
 
     try {
       await batch.commit();
+      quotaDiagnosticsService.recordWriteInitiated(`finalizeStudentProfile:${profile.uid}`, 3);
       seedPhotoCache(versionId, resolvedAsset.dataUrl);
+      void tryUploadPhotoToStorageIfAvailable(profile.uid, versionId, resolvedAsset.dataUrl).then(
+        (uploadedPath) => {
+          if (uploadedPath) {
+            void updateDoc(profileRef, { photoPath: uploadedPath }).catch(() => {});
+          }
+        }
+      );
+      await cacheInvalidationService.invalidate(['studentProfiles', 'students', 'hodCounts'], {
+        uid: profile.uid,
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${STUDENT_PROFILES_COL}/${profile.uid}`);
     }
@@ -1441,12 +1624,16 @@ export const authService = {
 
     try {
       await batch.commit();
+      quotaDiagnosticsService.recordWriteInitiated(`finalizeTgProfile:${params.uid}`, 3);
+      await cacheInvalidationService.invalidate(['tgProfiles', 'tgs', 'tgDirectory', 'hodCounts'], {
+        uid: params.uid,
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `${TG_PROFILES_COL}/${params.uid}`);
     }
   },
 
-  async getRecoveryBackendStatus(): Promise<{
+  async getRecoveryBackendStatus(forceRefresh = false): Promise<{
     ok: boolean;
     adminSdkConfigured: boolean;
     emailProviderConfigured: boolean;
@@ -1454,16 +1641,27 @@ export const authService = {
     firebaseLinkResetAvailable: boolean;
     missingConfig: string[];
   }> {
-    const resp = await fetch('/api/recovery/status');
-    const data = await resp.json().catch(() => ({}));
-    return {
-      ok: Boolean(data.ok),
-      adminSdkConfigured: Boolean(data.adminSdkConfigured),
-      emailProviderConfigured: Boolean(data.emailProviderConfigured),
-      emailProvider: typeof data.emailProvider === 'string' ? data.emailProvider : null,
-      firebaseLinkResetAvailable: Boolean(data.firebaseLinkResetAvailable),
-      missingConfig: Array.isArray(data.missingConfig) ? data.missingConfig : [],
-    };
+    return firestoreCacheService.readThrough({
+      key: 'recoveryBackendStatus:default',
+      namespace: 'recoveryStatus',
+      store: 'directories',
+      ttlMs: CACHE_TTL_PRESETS.recoveryStatus.ttlMs,
+      swrMs: CACHE_TTL_PRESETS.recoveryStatus.swrMs,
+      forceRefresh,
+      estimatedReadDocs: 0,
+      fetcher: async () => {
+        const resp = await fetch('/api/recovery/status');
+        const data = await resp.json().catch(() => ({}));
+        return {
+          ok: Boolean(data.ok),
+          adminSdkConfigured: Boolean(data.adminSdkConfigured),
+          emailProviderConfigured: Boolean(data.emailProviderConfigured),
+          emailProvider: typeof data.emailProvider === 'string' ? data.emailProvider : null,
+          firebaseLinkResetAvailable: Boolean(data.firebaseLinkResetAvailable),
+          missingConfig: Array.isArray(data.missingConfig) ? data.missingConfig : [],
+        };
+      },
+    });
   },
 
   extractPasswordResetOobCode(rawUrl: string): string | null {
@@ -1682,42 +1880,57 @@ export const authService = {
 
   async fetchTGDirectory(forceRefresh = false): Promise<TGProfile[]> {
     if (!forceRefresh && cachedTgDirectory !== null) {
+      quotaDiagnosticsService.recordMemoryHit('tgDirectory:active');
       return cachedTgDirectory;
     }
     if (!forceRefresh && inFlightTgDirectoryPromise) {
+      quotaDiagnosticsService.recordDeduplicatedRequest('tgDirectory:active');
       return inFlightTgDirectoryPromise;
     }
 
     const startEpoch = cacheEpoch;
-    let promise!: Promise<TGProfile[]>;
-    promise = (async () => {
-      try {
-        const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(500));
-        const snapshot = await getDocs(q);
-        const list: TGProfile[] = snapshot.docs.map((d) => {
-          const data = d.data() as TGDirectoryEntry & { createdAt: unknown };
-          return {
-            uid: data.uid || d.id,
-            loginId: '',
-            fullName: data.fullName,
-            contactNumber: '',
-            assignedBatchIds: data.assignedBatchIds || [],
-            createdAt: timestampToMillis(data.createdAt),
-          };
-        });
-        list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+    const promise = firestoreCacheService
+      .readThrough<TGProfile[]>({
+        key: 'tgDirectory:active',
+        namespace: 'tgDirectory',
+        store: 'directories',
+        ttlMs: CACHE_TTL_PRESETS.tgDirectory.ttlMs,
+        swrMs: CACHE_TTL_PRESETS.tgDirectory.swrMs,
+        forceRefresh,
+        estimatedReadDocs: 1,
+        fetcher: async () => {
+          try {
+            const q = query(collection(db, TG_DIR_COL), where('active', '==', true), limit(500));
+            const snapshot = await getDocs(q);
+            const list: TGProfile[] = snapshot.docs.map((d) => {
+              const data = d.data() as TGDirectoryEntry & { createdAt: unknown };
+              return {
+                uid: data.uid || d.id,
+                loginId: '',
+                fullName: data.fullName,
+                contactNumber: '',
+                assignedBatchIds: data.assignedBatchIds || [],
+                createdAt: timestampToMillis(data.createdAt),
+              };
+            });
+            list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+            return list;
+          } catch (error) {
+            handleFirestoreError(error, OperationType.LIST, TG_DIR_COL);
+          }
+        },
+      })
+      .then((list) => {
         if (cacheEpoch === startEpoch) {
           cachedTgDirectory = list;
         }
         return list;
-      } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, TG_DIR_COL);
-      } finally {
+      })
+      .finally(() => {
         if (inFlightTgDirectoryPromise === promise) {
           inFlightTgDirectoryPromise = null;
         }
-      }
-    })();
+      });
 
     if (!forceRefresh) {
       inFlightTgDirectoryPromise = promise;
@@ -1729,17 +1942,27 @@ export const authService = {
     const cleanUid = tgUid.trim();
     if (!cleanUid) return null;
     try {
-      const snap = await getDoc(doc(db, TG_DIR_COL, cleanUid));
-      if (!snap.exists()) return null;
-      const data = snap.data() as TGDirectoryEntry & { createdAt: unknown };
-      return {
-        uid: data.uid || snap.id,
-        loginId: '',
-        fullName: data.fullName,
-        contactNumber: '',
-        assignedBatchIds: data.assignedBatchIds || [],
-        createdAt: timestampToMillis(data.createdAt),
-      };
+      return await firestoreCacheService.readThrough<TGProfile | null>({
+        key: `tgDirectory:entry:${cleanUid}`,
+        namespace: 'tgDirectory',
+        store: 'directories',
+        ttlMs: CACHE_TTL_PRESETS.tgDirectory.ttlMs,
+        swrMs: CACHE_TTL_PRESETS.tgDirectory.swrMs,
+        estimatedReadDocs: 1,
+        fetcher: async () => {
+          const snap = await getDoc(doc(db, TG_DIR_COL, cleanUid));
+          if (!snap.exists()) return null;
+          const data = snap.data() as TGDirectoryEntry & { createdAt: unknown };
+          return {
+            uid: data.uid || snap.id,
+            loginId: '',
+            fullName: data.fullName,
+            contactNumber: '',
+            assignedBatchIds: data.assignedBatchIds || [],
+            createdAt: timestampToMillis(data.createdAt),
+          };
+        },
+      });
     } catch (error) {
       logFirestoreError(error, OperationType.GET, `${TG_DIR_COL}/${cleanUid}`);
       return null;
@@ -1748,36 +1971,50 @@ export const authService = {
 
   async fetchHodDashboardCounts(forceRefresh = false): Promise<CachedHodCounts> {
     if (!forceRefresh && cachedHodCounts !== null) {
+      quotaDiagnosticsService.recordMemoryHit('hodCounts:summary');
       return cachedHodCounts;
     }
     if (!forceRefresh && inFlightHodCountsPromise) {
+      quotaDiagnosticsService.recordDeduplicatedRequest('hodCounts:summary');
       return inFlightHodCountsPromise;
     }
 
     const startEpoch = cacheEpoch;
-    let promise!: Promise<CachedHodCounts>;
-    promise = (async () => {
-      try {
-        const [studentsCountSnap, tgsCountSnap] = await Promise.all([
-          getCountFromServer(query(collection(db, USERS_COL), where('role', '==', 'STUDENT'))),
-          getCountFromServer(query(collection(db, TG_DIR_COL), where('active', '==', true))),
-        ]);
-        const counts: CachedHodCounts = {
-          totalStudents: studentsCountSnap.data().count,
-          totalTGs: tgsCountSnap.data().count,
-        };
+    const promise = firestoreCacheService
+      .readThrough<CachedHodCounts>({
+        key: 'hodCounts:summary',
+        namespace: 'hodCounts',
+        store: 'directories',
+        ttlMs: CACHE_TTL_PRESETS.hodCounts.ttlMs,
+        swrMs: CACHE_TTL_PRESETS.hodCounts.swrMs,
+        forceRefresh,
+        estimatedReadDocs: 2,
+        fetcher: async () => {
+          try {
+            const [studentsCountSnap, tgsCountSnap] = await Promise.all([
+              getCountFromServer(query(collection(db, USERS_COL), where('role', '==', 'STUDENT'))),
+              getCountFromServer(query(collection(db, TG_DIR_COL), where('active', '==', true))),
+            ]);
+            return {
+              totalStudents: studentsCountSnap.data().count,
+              totalTGs: tgsCountSnap.data().count,
+            };
+          } catch (error) {
+            handleFirestoreError(error, OperationType.LIST, USERS_COL);
+          }
+        },
+      })
+      .then((counts) => {
         if (cacheEpoch === startEpoch) {
           cachedHodCounts = counts;
         }
         return counts;
-      } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, USERS_COL);
-      } finally {
+      })
+      .finally(() => {
         if (inFlightHodCountsPromise === promise) {
           inFlightHodCountsPromise = null;
         }
-      }
-    })();
+      });
 
     if (!forceRefresh) {
       inFlightHodCountsPromise = promise;
@@ -1787,35 +2024,49 @@ export const authService = {
 
   async fetchStaleHodUsers(forceRefresh = false): Promise<UserAccount[]> {
     if (!forceRefresh && cachedStaleHodUsers !== null) {
+      quotaDiagnosticsService.recordMemoryHit('staleHodUsers:list');
       return cachedStaleHodUsers;
     }
     if (!forceRefresh && inFlightStaleHodUsersPromise) {
+      quotaDiagnosticsService.recordDeduplicatedRequest('staleHodUsers:list');
       return inFlightStaleHodUsersPromise;
     }
 
     const startEpoch = cacheEpoch;
-    let promise!: Promise<UserAccount[]>;
-    promise = (async () => {
-      try {
-        const snap = await getDocs(
-          query(collection(db, USERS_COL), where('role', '==', 'HOD'), limit(10))
-        );
-        const list = snap.docs
-          .map((d) => mapUserDoc(d.data(), d.id))
-          .filter((u) => u.loginId.toLowerCase() !== FIXED_HOD_EMAIL);
+    const promise = firestoreCacheService
+      .readThrough<UserAccount[]>({
+        key: 'staleHodUsers:list',
+        namespace: 'hodCounts',
+        store: 'directories',
+        ttlMs: CACHE_TTL_PRESETS.hodCounts.ttlMs,
+        swrMs: CACHE_TTL_PRESETS.hodCounts.swrMs,
+        forceRefresh,
+        estimatedReadDocs: 1,
+        fetcher: async () => {
+          try {
+            const snap = await getDocs(
+              query(collection(db, USERS_COL), where('role', '==', 'HOD'), limit(10))
+            );
+            return snap.docs
+              .map((d) => mapUserDoc(d.data(), d.id))
+              .filter((u) => u.loginId.toLowerCase() !== FIXED_HOD_EMAIL);
+          } catch (error) {
+            logFirestoreError(error, OperationType.LIST, USERS_COL);
+            return [];
+          }
+        },
+      })
+      .then((list) => {
         if (cacheEpoch === startEpoch) {
           cachedStaleHodUsers = list;
         }
         return list;
-      } catch (error) {
-        logFirestoreError(error, OperationType.LIST, USERS_COL);
-        return [];
-      } finally {
+      })
+      .finally(() => {
         if (inFlightStaleHodUsersPromise === promise) {
           inFlightStaleHodUsersPromise = null;
         }
-      }
-    })();
+      });
 
     if (!forceRefresh) {
       inFlightStaleHodUsersPromise = promise;
@@ -1832,42 +2083,58 @@ export const authService = {
       .sort()
       .join(',');
     if (!forceRefresh && cachedBatchCounts !== null && cachedBatchCountsKey === batchKey) {
+      quotaDiagnosticsService.recordMemoryHit(`batchCounts:${batchKey}`);
       return new Map(cachedBatchCounts);
     }
 
     const inFlightKey = `${batchKey}:${forceRefresh ? 'R' : 'C'}`;
     const existing = inFlightBatchCountsMap.get(inFlightKey);
     if (existing) {
+      quotaDiagnosticsService.recordDeduplicatedRequest(`batchCounts:${batchKey}`);
       const resolved = await existing;
       return new Map(resolved);
     }
 
     const startEpoch = cacheEpoch;
-    let promise!: Promise<Map<string, number>>;
-    promise = (async () => {
-      try {
-        const counts = new Map<string, number>();
-        await Promise.all(
-          batches.map(async (b) => {
-            const snap = await getCountFromServer(
-              query(collection(db, INVITES_COL), where('batchId', '==', b.id))
+    const promise = firestoreCacheService
+      .readThrough<[string, number][]>({
+        key: `batchCounts:${batchKey}`,
+        namespace: 'hodCounts',
+        store: 'directories',
+        ttlMs: CACHE_TTL_PRESETS.hodCounts.ttlMs,
+        swrMs: CACHE_TTL_PRESETS.hodCounts.swrMs,
+        forceRefresh,
+        estimatedReadDocs: Math.max(1, batches.length),
+        fetcher: async () => {
+          try {
+            const entries: [string, number][] = [];
+            await Promise.all(
+              batches.map(async (b) => {
+                const snap = await getCountFromServer(
+                  query(collection(db, INVITES_COL), where('batchId', '==', b.id))
+                );
+                entries.push([b.id, snap.data().count]);
+              })
             );
-            counts.set(b.id, snap.data().count);
-          })
-        );
+            return entries;
+          } catch (error) {
+            handleFirestoreError(error, OperationType.LIST, INVITES_COL);
+          }
+        },
+      })
+      .then((entries) => {
+        const counts = new Map<string, number>(entries);
         if (cacheEpoch === startEpoch) {
           cachedBatchCounts = counts;
           cachedBatchCountsKey = batchKey;
         }
         return counts;
-      } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, INVITES_COL);
-      } finally {
+      })
+      .finally(() => {
         if (inFlightBatchCountsMap.get(inFlightKey) === promise) {
           inFlightBatchCountsMap.delete(inFlightKey);
         }
-      }
-    })();
+      });
 
     inFlightBatchCountsMap.set(inFlightKey, promise);
     const result = await promise;
@@ -1896,16 +2163,29 @@ export const authService = {
 
   async fetchStudentsPageForHOD(params: {
     batchId: string;
-    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    cursor?: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null;
     pageSize?: number;
     forceRefresh?: boolean;
   }): Promise<HodStudentsPageResult> {
     const pageSize = Math.min(Math.max(params.pageSize || 50, 10), 100);
     const batchId = params.batchId || 'ALL';
+    const hasCursor = Boolean(params.cursor);
 
     if (batchId !== 'ALL') {
-      if (!params.cursor && !params.forceRefresh && cachedBatchStudentsMap.has(batchId)) {
+      if (!hasCursor && !params.forceRefresh && cachedBatchStudentsMap.has(batchId)) {
+        quotaDiagnosticsService.recordMemoryHit(`students:batch:${batchId}:p1`);
         return cachedBatchStudentsMap.get(batchId)!;
+      }
+
+      if (!hasCursor && !params.forceRefresh) {
+        const warmPage = await firestoreCacheService.readWarmOnly<HodStudentsPageResult>(
+          'profiles',
+          `students:batch:${batchId}:p1:${pageSize}:v2`
+        );
+        if (warmPage) {
+          cachedBatchStudentsMap.set(batchId, warmPage);
+          return warmPage;
+        }
       }
 
       const inFlightKey = `${batchId}:${params.cursor?.id || 'START'}:${pageSize}:${
@@ -1913,6 +2193,7 @@ export const authService = {
       }`;
       const existing = inFlightStudentsPageMap.get(inFlightKey);
       if (existing) {
+        quotaDiagnosticsService.recordDeduplicatedRequest(`students:batch:${batchId}`);
         return existing;
       }
 
@@ -1920,15 +2201,27 @@ export const authService = {
       let promise!: Promise<HodStudentsPageResult>;
       promise = (async () => {
         try {
+          quotaDiagnosticsService.recordCacheMissAndRead(`students:batch:${batchId}`, pageSize);
           let profilesUnavailable = false;
-          const q = params.cursor
+          const cursorArg = params.cursor
+            ? isLiveQuerySnapshot(params.cursor)
+              ? params.cursor
+              : params.cursor.id
+            : null;
+          const q = cursorArg !== null
             ? query(
                 collection(db, INVITES_COL),
                 where('batchId', '==', batchId),
-                startAfter(params.cursor),
+                orderBy(documentId()),
+                startAfter(cursorArg),
                 limit(pageSize)
               )
-            : query(collection(db, INVITES_COL), where('batchId', '==', batchId), limit(pageSize));
+            : query(
+                collection(db, INVITES_COL),
+                where('batchId', '==', batchId),
+                orderBy(documentId()),
+                limit(pageSize)
+              );
 
           const invitesSnap = await getDocs(q);
           const pageInvites = invitesSnap.docs
@@ -1953,20 +2246,35 @@ export const authService = {
           const pageProfiles = profileDocs.map((d) => mapStudentProfileDoc(d.data(), d.id));
           const nextCursor =
             invitesSnap.docs.length > 0 ? invitesSnap.docs[invitesSnap.docs.length - 1] : null;
+          const nextSerializedCursor = toIdCursor(nextCursor);
           const hasMore = invitesSnap.docs.length === pageSize;
 
           const prevCached = cachedBatchStudentsMap.get(batchId);
-          if (!params.cursor || params.forceRefresh || !prevCached) {
+          if (!hasCursor || params.forceRefresh || !prevCached) {
             const freshResult: HodStudentsPageResult = {
               users: pageUsers,
               invites: pageInvites,
               profiles: pageProfiles,
               cursor: nextCursor,
+              serializedCursor: nextSerializedCursor,
               hasMore,
               profilesUnavailable,
             };
             if (!profilesUnavailable && cacheEpoch === startEpoch) {
               cachedBatchStudentsMap.set(batchId, freshResult);
+              void firestoreCacheService.warmCache({
+                key: `students:batch:${batchId}:p1:${pageSize}:v2`,
+                namespace: 'students',
+                store: 'profiles',
+                ttlMs: CACHE_TTL_PRESETS.directoryPage.ttlMs,
+                swrMs: CACHE_TTL_PRESETS.directoryPage.swrMs,
+                value: freshResult,
+                sanitizeForPersistence: (v) => ({
+                  ...v,
+                  cursor: null,
+                  serializedCursor: v.serializedCursor ?? toIdCursor(v.cursor),
+                }),
+              });
             }
             return freshResult;
           }
@@ -1988,6 +2296,7 @@ export const authService = {
             invites: Array.from(mergedInviteMap.values()),
             profiles: Array.from(mergedProfileMap.values()),
             cursor: nextCursor,
+            serializedCursor: nextSerializedCursor,
             hasMore,
             profilesUnavailable: Boolean(prevCached.profilesUnavailable || profilesUnavailable),
           };
@@ -2008,8 +2317,20 @@ export const authService = {
       return promise;
     }
 
-    if (!params.cursor && !params.forceRefresh && cachedAllStudentsPage !== null) {
+    if (!hasCursor && !params.forceRefresh && cachedAllStudentsPage !== null) {
+      quotaDiagnosticsService.recordMemoryHit('students:ALL:p1');
       return cachedAllStudentsPage;
+    }
+
+    if (!hasCursor && !params.forceRefresh) {
+      const warmAll = await firestoreCacheService.readWarmOnly<HodStudentsPageResult>(
+        'profiles',
+        `students:ALL:p1:${pageSize}:v2`
+      );
+      if (warmAll) {
+        cachedAllStudentsPage = warmAll;
+        return warmAll;
+      }
     }
 
     const inFlightKey = `ALL:${params.cursor?.id || 'START'}:${pageSize}:${
@@ -2017,6 +2338,7 @@ export const authService = {
     }`;
     const existing = inFlightStudentsPageMap.get(inFlightKey);
     if (existing) {
+      quotaDiagnosticsService.recordDeduplicatedRequest('students:ALL');
       return existing;
     }
 
@@ -2024,14 +2346,26 @@ export const authService = {
     let promise!: Promise<HodStudentsPageResult>;
     promise = (async () => {
       try {
-        const q = params.cursor
+        quotaDiagnosticsService.recordCacheMissAndRead('students:ALL', pageSize);
+        const cursorArg = params.cursor
+          ? isLiveQuerySnapshot(params.cursor)
+            ? params.cursor
+            : params.cursor.id
+          : null;
+        const q = cursorArg !== null
           ? query(
               collection(db, USERS_COL),
               where('role', '==', 'STUDENT'),
-              startAfter(params.cursor),
+              orderBy(documentId()),
+              startAfter(cursorArg),
               limit(pageSize)
             )
-          : query(collection(db, USERS_COL), where('role', '==', 'STUDENT'), limit(pageSize));
+          : query(
+              collection(db, USERS_COL),
+              where('role', '==', 'STUDENT'),
+              orderBy(documentId()),
+              limit(pageSize)
+            );
 
         const usersSnap = await getDocs(q);
         const pageUsers = usersSnap.docs.map((d) => mapUserDoc(d.data(), d.id));
@@ -2059,19 +2393,34 @@ export const authService = {
         const pageInvites = Array.from(inviteMap.values());
         const nextCursor =
           usersSnap.docs.length > 0 ? usersSnap.docs[usersSnap.docs.length - 1] : null;
+        const nextSerializedCursor = toIdCursor(nextCursor);
         const hasMore = usersSnap.docs.length === pageSize;
 
-        if (!params.cursor || params.forceRefresh || !cachedAllStudentsPage) {
+        if (!hasCursor || params.forceRefresh || !cachedAllStudentsPage) {
           const freshResult: HodStudentsPageResult = {
             users: pageUsers,
             invites: pageInvites,
             profiles: pageProfiles,
             cursor: nextCursor,
+            serializedCursor: nextSerializedCursor,
             hasMore,
             profilesUnavailable,
           };
           if (!profilesUnavailable && cacheEpoch === startEpoch) {
             cachedAllStudentsPage = freshResult;
+            void firestoreCacheService.warmCache({
+              key: `students:ALL:p1:${pageSize}:v2`,
+              namespace: 'students',
+              store: 'profiles',
+              ttlMs: CACHE_TTL_PRESETS.directoryPage.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.directoryPage.swrMs,
+              value: freshResult,
+              sanitizeForPersistence: (v) => ({
+                ...v,
+                cursor: null,
+                serializedCursor: v.serializedCursor ?? toIdCursor(v.cursor),
+              }),
+            });
           }
           return freshResult;
         }
@@ -2093,6 +2442,7 @@ export const authService = {
           invites: Array.from(mergedInviteMap.values()),
           profiles: Array.from(mergedProfileMap.values()),
           cursor: nextCursor,
+          serializedCursor: nextSerializedCursor,
           hasMore,
           profilesUnavailable: Boolean(
             cachedAllStudentsPage.profilesUnavailable || profilesUnavailable
@@ -2116,8 +2466,8 @@ export const authService = {
   },
 
   /**
-   * Full-roster search for the HOD Students view. The roster (<= ~800 invite docs) is read once and
-   * cached for the session, matched in memory (name / login ID / branch / batch, "contains"),
+   * Full-roster search for the HOD Students view. The minimal roster projection is persisted in
+   * IndexedDB (30m fresh / 12h SWR), matched in memory (name / login ID / branch / batch, "contains"),
    * then only the matching students' user + profile docs are fetched (max `maxResults`, default 20).
    */
   async searchStudentsForHOD(params: {
@@ -2133,6 +2483,7 @@ export const authService = {
       invites: [],
       profiles: [],
       cursor: null,
+      serializedCursor: null,
       hasMore: false,
     };
     if (q.length < 3) return empty;
@@ -2140,12 +2491,14 @@ export const authService = {
     const wantedBatch = params.batchId && params.batchId !== 'ALL' ? params.batchId : '';
     const cacheKey = `${wantedBatch || 'ALL'}:${q}:${maxResults}`;
     if (!params.forceRefresh && cachedStudentSearchResults.has(cacheKey)) {
+      quotaDiagnosticsService.recordMemoryHit(`students:search:${cacheKey}`);
       return cachedStudentSearchResults.get(cacheKey)!;
     }
 
     const inFlightKey = `${cacheKey}:${params.forceRefresh ? 'R' : 'C'}`;
     const existing = inFlightStudentSearchMap.get(inFlightKey);
     if (existing) {
+      quotaDiagnosticsService.recordDeduplicatedRequest(`students:search:${cacheKey}`);
       return existing;
     }
 
@@ -2153,34 +2506,29 @@ export const authService = {
     let promise!: Promise<HodStudentsPageResult>;
     promise = (async () => {
       try {
-        let allInvites: AccountInvite[];
-        if (!params.forceRefresh && cachedAllStudentInvites !== null) {
-          allInvites = cachedAllStudentInvites;
-        } else if (!params.forceRefresh && inFlightAllStudentInvitesPromise) {
-          allInvites = await inFlightAllStudentInvitesPromise;
-        } else {
-          let inviteFetchPromise!: Promise<AccountInvite[]>;
-          inviteFetchPromise = (async () => {
+        const rosterProjections = await firestoreCacheService.readThrough<StudentRosterProjection[]>({
+          key: 'students:roster:invites:v1',
+          namespace: 'students',
+          store: 'directories',
+          ttlMs: 30 * 60 * 1000,
+          swrMs: 12 * 60 * 60 * 1000,
+          forceRefresh: Boolean(params.forceRefresh),
+          resolveEstimatedReadDocs: (list) => Math.max(1, list.length),
+          fetcher: async () => {
             const snap = await getDocs(
               query(collection(db, INVITES_COL), where('role', '==', 'STUDENT'))
             );
-            const list = snap.docs.map((d) => mapInviteDoc(d.data(), d.id));
+            return snap.docs.map((d) =>
+              toStudentRosterProjection(mapInviteDoc(d.data(), d.id))
+            );
+          },
+          onBackgroundRefresh: () => {
             if (cacheEpoch === startEpoch) {
-              cachedAllStudentInvites = list;
+              cachedStudentSearchResults.clear();
             }
-            return list;
-          })();
-          if (!params.forceRefresh) {
-            inFlightAllStudentInvitesPromise = inviteFetchPromise;
-          }
-          try {
-            allInvites = await inviteFetchPromise;
-          } finally {
-            if (inFlightAllStudentInvitesPromise === inviteFetchPromise) {
-              inFlightAllStudentInvitesPromise = null;
-            }
-          }
-        }
+          },
+        });
+        const allInvites: AccountInvite[] = rosterProjections.map(rosterProjectionToInvite);
 
         const matches = allInvites
           .filter((inv) => {
@@ -2208,6 +2556,7 @@ export const authService = {
           invites: matches,
           profiles: profileDocs.map((d) => mapStudentProfileDoc(d.data(), d.id)),
           cursor: null,
+          serializedCursor: null,
           hasMore: false,
         };
         if (cacheEpoch === startEpoch) {
@@ -2228,13 +2577,26 @@ export const authService = {
   },
 
   async fetchTGsPageForHOD(params?: {
-    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    cursor?: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null;
     pageSize?: number;
     forceRefresh?: boolean;
   }): Promise<HodTgsPageResult> {
     const pageSize = Math.min(Math.max(params?.pageSize || 50, 10), 100);
-    if (!params?.cursor && !params?.forceRefresh && cachedTgsPage !== null) {
+    const hasCursor = Boolean(params?.cursor);
+    if (!hasCursor && !params?.forceRefresh && cachedTgsPage !== null) {
+      quotaDiagnosticsService.recordMemoryHit('tgs:p1');
       return cachedTgsPage;
+    }
+
+    if (!hasCursor && !params?.forceRefresh) {
+      const warmPage = await firestoreCacheService.readWarmOnly<HodTgsPageResult>(
+        'profiles',
+        `tgs:p1:${pageSize}:v2`
+      );
+      if (warmPage) {
+        cachedTgsPage = warmPage;
+        return warmPage;
+      }
     }
 
     const inFlightKey = `${params?.cursor?.id || 'START'}:${pageSize}:${
@@ -2242,6 +2604,7 @@ export const authService = {
     }`;
     const existing = inFlightTgsPageMap.get(inFlightKey);
     if (existing) {
+      quotaDiagnosticsService.recordDeduplicatedRequest('tgs:page');
       return existing;
     }
 
@@ -2249,14 +2612,26 @@ export const authService = {
     let promise!: Promise<HodTgsPageResult>;
     promise = (async () => {
       try {
-        const q = params?.cursor
+        quotaDiagnosticsService.recordCacheMissAndRead('tgs:page', pageSize);
+        const cursorArg = params?.cursor
+          ? isLiveQuerySnapshot(params.cursor)
+            ? params.cursor
+            : params.cursor.id
+          : null;
+        const q = cursorArg !== null
           ? query(
               collection(db, USERS_COL),
               where('role', '==', 'TG'),
-              startAfter(params.cursor),
+              orderBy(documentId()),
+              startAfter(cursorArg),
               limit(pageSize)
             )
-          : query(collection(db, USERS_COL), where('role', '==', 'TG'), limit(pageSize));
+          : query(
+              collection(db, USERS_COL),
+              where('role', '==', 'TG'),
+              orderBy(documentId()),
+              limit(pageSize)
+            );
 
         const usersSnap = await getDocs(q);
         const pageUsers = usersSnap.docs.map((d) => mapUserDoc(d.data(), d.id));
@@ -2267,17 +2642,32 @@ export const authService = {
         const pageProfiles = profileDocs.map((d) => mapTgProfileDoc(d.data(), d.id));
         const nextCursor =
           usersSnap.docs.length > 0 ? usersSnap.docs[usersSnap.docs.length - 1] : null;
+        const nextSerializedCursor = toIdCursor(nextCursor);
         const hasMore = usersSnap.docs.length === pageSize;
 
-        if (!params?.cursor || params?.forceRefresh || !cachedTgsPage) {
+        if (!hasCursor || params?.forceRefresh || !cachedTgsPage) {
           const freshResult: HodTgsPageResult = {
             users: pageUsers,
             profiles: pageProfiles,
             cursor: nextCursor,
+            serializedCursor: nextSerializedCursor,
             hasMore,
           };
           if (cacheEpoch === startEpoch) {
             cachedTgsPage = freshResult;
+            void firestoreCacheService.warmCache({
+              key: `tgs:p1:${pageSize}:v2`,
+              namespace: 'tgs',
+              store: 'profiles',
+              ttlMs: CACHE_TTL_PRESETS.directoryPage.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.directoryPage.swrMs,
+              value: freshResult,
+              sanitizeForPersistence: (v) => ({
+                ...v,
+                cursor: null,
+                serializedCursor: v.serializedCursor ?? toIdCursor(v.cursor),
+              }),
+            });
           }
           return freshResult;
         }
@@ -2294,6 +2684,7 @@ export const authService = {
           users: Array.from(mergedUsers.values()),
           profiles: Array.from(mergedProfiles.values()),
           cursor: nextCursor,
+          serializedCursor: nextSerializedCursor,
           hasMore,
         };
         if (cacheEpoch === startEpoch) {
@@ -2314,13 +2705,26 @@ export const authService = {
   },
 
   async fetchGuardsPageForHOD(params?: {
-    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    cursor?: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null;
     pageSize?: number;
     forceRefresh?: boolean;
   }): Promise<HodGuardsPageResult> {
     const pageSize = Math.min(Math.max(params?.pageSize || 50, 10), 100);
-    if (!params?.cursor && !params?.forceRefresh && cachedGuardsPage !== null) {
+    const hasCursor = Boolean(params?.cursor);
+    if (!hasCursor && !params?.forceRefresh && cachedGuardsPage !== null) {
+      quotaDiagnosticsService.recordMemoryHit('guards:p1');
       return cachedGuardsPage;
+    }
+
+    if (!hasCursor && !params?.forceRefresh) {
+      const warmPage = await firestoreCacheService.readWarmOnly<HodGuardsPageResult>(
+        'profiles',
+        `guards:p1:${pageSize}:v2`
+      );
+      if (warmPage) {
+        cachedGuardsPage = warmPage;
+        return warmPage;
+      }
     }
 
     const inFlightKey = `${params?.cursor?.id || 'START'}:${pageSize}:${
@@ -2328,6 +2732,7 @@ export const authService = {
     }`;
     const existing = inFlightGuardsPageMap.get(inFlightKey);
     if (existing) {
+      quotaDiagnosticsService.recordDeduplicatedRequest('guards:page');
       return existing;
     }
 
@@ -2335,28 +2740,55 @@ export const authService = {
     let promise!: Promise<HodGuardsPageResult>;
     promise = (async () => {
       try {
-        const q = params?.cursor
+        quotaDiagnosticsService.recordCacheMissAndRead('guards:page', pageSize);
+        const cursorArg = params?.cursor
+          ? isLiveQuerySnapshot(params.cursor)
+            ? params.cursor
+            : params.cursor.id
+          : null;
+        const q = cursorArg !== null
           ? query(
               collection(db, USERS_COL),
               where('role', '==', 'GUARD'),
-              startAfter(params.cursor),
+              orderBy(documentId()),
+              startAfter(cursorArg),
               limit(pageSize)
             )
-          : query(collection(db, USERS_COL), where('role', '==', 'GUARD'), limit(pageSize));
+          : query(
+              collection(db, USERS_COL),
+              where('role', '==', 'GUARD'),
+              orderBy(documentId()),
+              limit(pageSize)
+            );
 
         const snap = await getDocs(q);
         const pageGuards = snap.docs.map((d) => mapUserDoc(d.data(), d.id));
         const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+        const nextSerializedCursor = toIdCursor(nextCursor);
         const hasMore = snap.docs.length === pageSize;
 
-        if (!params?.cursor || params?.forceRefresh || !cachedGuardsPage) {
+        if (!hasCursor || params?.forceRefresh || !cachedGuardsPage) {
           const freshResult: HodGuardsPageResult = {
             guards: pageGuards,
             cursor: nextCursor,
+            serializedCursor: nextSerializedCursor,
             hasMore,
           };
           if (cacheEpoch === startEpoch) {
             cachedGuardsPage = freshResult;
+            void firestoreCacheService.warmCache({
+              key: `guards:p1:${pageSize}:v2`,
+              namespace: 'guards',
+              store: 'profiles',
+              ttlMs: CACHE_TTL_PRESETS.directoryPage.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.directoryPage.swrMs,
+              value: freshResult,
+              sanitizeForPersistence: (v) => ({
+                ...v,
+                cursor: null,
+                serializedCursor: v.serializedCursor ?? toIdCursor(v.cursor),
+              }),
+            });
           }
           return freshResult;
         }
@@ -2368,6 +2800,7 @@ export const authService = {
         const mergedResult: HodGuardsPageResult = {
           guards: Array.from(merged.values()),
           cursor: nextCursor,
+          serializedCursor: nextSerializedCursor,
           hasMore,
         };
         if (cacheEpoch === startEpoch) {
@@ -2388,54 +2821,150 @@ export const authService = {
   },
 
   async getMyStudentInvite(loginId: string): Promise<{ branch?: string; batchId?: string } | null> {
+    const cleanLogin = loginId.trim().toLowerCase();
     try {
-      const q = query(
-        collection(db, INVITES_COL),
-        where('loginId', '==', loginId.trim().toLowerCase()),
-        limit(1)
+      return await requestDeduplicationService.runDeduplicated(
+        `studentInvite:${cleanLogin}`,
+        async () => {
+          const q = query(
+            collection(db, INVITES_COL),
+            where('loginId', '==', cleanLogin),
+            limit(1)
+          );
+          const snap = await getDocs(q);
+          if (snap.empty) return null;
+          const d = snap.docs[0].data();
+          return {
+            branch: typeof d.branch === 'string' ? d.branch : undefined,
+            batchId: typeof d.batchId === 'string' ? d.batchId : undefined,
+          };
+        }
       );
-      const snap = await getDocs(q);
-      if (snap.empty) return null;
-      const d = snap.docs[0].data();
-      return {
-        branch: typeof d.branch === 'string' ? d.branch : undefined,
-        batchId: typeof d.batchId === 'string' ? d.batchId : undefined,
-      };
     } catch {
       return null;
     }
   },
 
+  async getWarmStudentsForTG(tgUid: string): Promise<StudentProfile[]> {
+    if (!tgUid) return [];
+    const warmList = await firestoreCacheService.readWarmOnly<StudentProfile[]>(
+      'profiles',
+      `studentProfiles:tg:${tgUid}`
+    );
+    return Array.isArray(warmList) ? warmList : [];
+  },
+
+  async fetchTgAssignedStudentCount(tgUid: string, forceRefresh = false): Promise<number> {
+    const cleanUid = tgUid.trim();
+    if (!cleanUid) return 0;
+
+    return firestoreCacheService.readThrough<number>({
+      key: `tgStudentCount:${cleanUid}`,
+      namespace: 'studentProfiles',
+      store: 'directories',
+      uidScope: cleanUid,
+      ttlMs: 10 * 60 * 1000,
+      swrMs: 12 * 60 * 60 * 1000,
+      forceRefresh,
+      estimatedReadDocs: 1,
+      fetcher: async () => {
+        try {
+          const snap = await getCountFromServer(
+            query(collection(db, STUDENT_PROFILES_COL), where('assignedTgUid', '==', cleanUid))
+          );
+          return snap.data().count;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
+        }
+      },
+    });
+  },
+
   subscribeStudentsForTG(
     tgUid: string,
-    callback: (students: StudentProfile[]) => void
+    callback: (students: StudentProfile[]) => void,
+    onSyncMeta?: (meta: StreamSyncMetadata) => void,
+    options?: { gracePeriodMs?: number }
   ): Unsubscribe {
-    const q = query(
-      collection(db, STUDENT_PROFILES_COL),
-      where('assignedTgUid', '==', tgUid),
-      limit(500)
-    );
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list: StudentProfile[] = snapshot.docs.map((docSnap) =>
-          mapStudentProfileDoc(docSnap.data(), docSnap.id)
+    const streamKey = `tgStudents:${tgUid}`;
+    const cacheKey = `studentProfiles:tg:${tgUid}`;
+    let active = true;
+    let receivedLive = false;
+
+    const unsub = listenerManager.subscribe<StudentProfile[]>(
+      streamKey,
+      (emit, emitError) => {
+        const q = query(
+          collection(db, STUDENT_PROFILES_COL),
+          where('assignedTgUid', '==', tgUid),
+          limit(500)
         );
-        callback(list);
+        const unsubSnap = onSnapshot(
+          q,
+          (snapshot) => {
+            const list: StudentProfile[] = snapshot.docs.map((docSnap) =>
+              mapStudentProfileDoc(docSnap.data(), docSnap.id)
+            );
+            const fromCache = Boolean(snapshot.metadata.fromCache);
+            const signature = `${list.length}:${list
+              .map((s) => `${s.uid}@${s.updatedAt || 0}@${s.photoVersionId || ''}`)
+              .join('|')}`;
+            firestoreCacheService.scheduleWarmCache({
+              key: cacheKey,
+              namespace: 'studentProfiles',
+              store: 'profiles',
+              uidScope: tgUid,
+              ttlMs: CACHE_TTL_PRESETS.profile.ttlMs,
+              swrMs: CACHE_TTL_PRESETS.profile.swrMs,
+              value: list,
+              signature,
+              fromCache,
+            });
+            emit(list, {
+              fromCache,
+              hasPendingWrites: Boolean(snapshot.metadata.hasPendingWrites),
+            });
+          },
+          (error) => {
+            logFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
+            emitError(error);
+          }
+        );
+
+        return () => {
+          firestoreCacheService.cancelScheduledWarmCache(cacheKey);
+          unsubSnap();
+        };
       },
-      (error) => {
-        logFirestoreError(error, OperationType.LIST, STUDENT_PROFILES_COL);
-      }
+      (students, meta) => {
+        receivedLive = true;
+        callback(students);
+        onSyncMeta?.(meta);
+      },
+      { onSyncMeta, gracePeriodMs: options?.gracePeriodMs }
     );
+
+    void firestoreCacheService
+      .readWarmOnly<StudentProfile[]>('profiles', cacheKey)
+      .then((warmList) => {
+        if (!active || receivedLive || !warmList) return;
+        callback(warmList);
+      });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   },
 
   async fetchStudentProfilesPage(params: {
     pageSize?: number;
-    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    cursor?: QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null;
     assignedTgUid?: string;
   }): Promise<{
     profiles: StudentProfile[];
     nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+    serializedCursor: SerializableQueryCursor | null;
     hasMore: boolean;
   }> {
     const pageSize = Math.min(Math.max(params.pageSize || 50, 10), 200);
@@ -2444,17 +2973,42 @@ export const authService = {
       ? [where('assignedTgUid', '==', params.assignedTgUid), orderBy('fullName', 'asc')]
       : [orderBy('fullName', 'asc')];
 
-    const q = params.cursor
-      ? query(colRef, ...constraints, startAfter(params.cursor), limit(pageSize))
+    let cursorConstraint: ReturnType<typeof startAfter> | null = null;
+    if (params.cursor) {
+      if (isLiveQuerySnapshot(params.cursor)) {
+        cursorConstraint = startAfter(params.cursor);
+      } else {
+        const cursorSnap = await getDoc(doc(db, STUDENT_PROFILES_COL, params.cursor.id));
+        if (cursorSnap.exists()) {
+          cursorConstraint = startAfter(cursorSnap);
+        } else if (typeof params.cursor.orderValueStr === 'string') {
+          cursorConstraint = startAfter(params.cursor.orderValueStr);
+        }
+      }
+    }
+
+    const q = cursorConstraint
+      ? query(colRef, ...constraints, cursorConstraint, limit(pageSize))
       : query(colRef, ...constraints, limit(pageSize));
 
     try {
       const snap = await getDocs(q);
       const profiles = snap.docs.map((docSnap) => mapStudentProfileDoc(docSnap.data(), docSnap.id));
       const nextCursor = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      const serializedCursor: SerializableQueryCursor | null = nextCursor
+        ? {
+            id: nextCursor.id,
+            orderField: 'fullName',
+            orderValueStr:
+              typeof nextCursor.data()?.fullName === 'string'
+                ? nextCursor.data().fullName
+                : undefined,
+          }
+        : null;
       return {
         profiles,
         nextCursor,
+        serializedCursor,
         hasMore: snap.docs.length === pageSize,
       };
     } catch (error) {

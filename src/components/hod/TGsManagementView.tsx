@@ -11,13 +11,20 @@ import {
   UserPlus,
   RefreshCw,
 } from 'lucide-react';
-import { AcademicBatch, GatePassRequest, TGProfile, UserAccount } from '../../types';
+import {
+  AcademicBatch,
+  GatePassRequest,
+  HodRefreshTarget,
+  TGProfile,
+  UserAccount,
+} from '../../types';
 import { buildTGVaultRecords, TGVaultRecord } from '../../utils/vaultHelpers';
 import { authService } from '../../services/authService';
 import { formatIST } from '../../utils/date';
 import { ExcelImportModal } from './ExcelImportModal';
 import { formatUserErrorMessage } from '../../utils/errorMessage';
 import { isResourceExhaustedActive, isResourceExhaustedError } from '../../firebase';
+import { cacheInvalidationService, type SerializableQueryCursor } from '../../services/cache';
 
 const BULK_TG_CONFIRM_PHRASE = 'DELETE ALL TGS';
 
@@ -27,7 +34,7 @@ interface TGsManagementViewProps {
   allRequests?: GatePassRequest[];
   hodUid: string;
   hodName: string;
-  onDataMutated?: () => void | Promise<void>;
+  onDataMutated?: (domains?: HodRefreshTarget[]) => void | Promise<void>;
 }
 
 export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
@@ -50,7 +57,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshCooldown, setRefreshCooldown] = useState(false);
   const refreshTimerRef = useRef<number | null>(null);
-  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | SerializableQueryCursor | null>(null);
 
   // Permanent TG purge confirmation state
   const [purgeConfirmTarget, setPurgeConfirmTarget] = useState<TGVaultRecord | null>(null);
@@ -77,7 +84,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       const res = await authService.fetchTGsPageForHOD({ pageSize: 50, forceRefresh });
       setLoadedUsers(res.users);
       setLoadedProfiles(res.profiles);
-      cursorRef.current = res.cursor;
+      cursorRef.current = res.cursor ?? res.serializedCursor ?? null;
       setHasMoreTgs(res.hasMore);
     } catch (err: unknown) {
       setLoadError(
@@ -94,8 +101,21 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
     void loadTgs(false);
   }, [loadTgs]);
 
+  useEffect(() => {
+    return cacheInvalidationService.subscribe((event) => {
+      if (!event.fromSiblingTab) return;
+      if (
+        event.domains.some(
+          (d) => d === 'tgs' || d === 'tgDirectory' || d === 'tgProfiles' || d === 'all'
+        )
+      ) {
+        void loadTgs(true);
+      }
+    });
+  }, [loadTgs]);
+
   const handleLoadMoreTgs = async () => {
-    if (loadingMoreTgs || !hasMoreTgs || !cursorRef.current) return;
+    if (loadingMoreTgs || !hasMoreTgs) return;
     if (isResourceExhaustedActive()) {
       setLoadError(
         'Daily database limit reached. Core gate pass approvals continue; admin views resume automatically after the daily reset.'
@@ -105,13 +125,24 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
     setLoadingMoreTgs(true);
     setLoadError(null);
     try {
+      let cursor = cursorRef.current;
+      if (!cursor) {
+        const firstPage = await authService.fetchTGsPageForHOD({ pageSize: 50, forceRefresh: true });
+        setLoadedUsers(firstPage.users);
+        setLoadedProfiles(firstPage.profiles);
+        cursor = firstPage.cursor ?? firstPage.serializedCursor ?? null;
+        cursorRef.current = cursor;
+        setHasMoreTgs(firstPage.hasMore);
+        if (!cursor || !firstPage.hasMore) return;
+      }
+
       const res = await authService.fetchTGsPageForHOD({
-        cursor: cursorRef.current,
+        cursor,
         pageSize: 50,
       });
       setLoadedUsers(res.users);
       setLoadedProfiles(res.profiles);
-      cursorRef.current = res.cursor;
+      cursorRef.current = res.cursor ?? res.serializedCursor ?? null;
       setHasMoreTgs(res.hasMore);
     } catch (err: unknown) {
       setLoadError(
@@ -148,7 +179,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       setRefreshCooldown(false);
       refreshTimerRef.current = null;
     }, 60_000);
-    await Promise.all([loadTgs(true), onDataMutated?.()]);
+    await Promise.all([loadTgs(true), onDataMutated?.(['tgs', 'counts'])]);
   };
 
   const tgRecords = useMemo(
@@ -194,7 +225,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       if (activeVaultTG?.uid === purgeConfirmTarget.uid) {
         setActiveVaultTG(null);
       }
-      await Promise.all([loadTgs(true), onDataMutated?.()]);
+      await Promise.all([loadTgs(true), onDataMutated?.(['tgs', 'counts'])]);
     } catch (err: unknown) {
       setPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently purge TG account.')
@@ -229,7 +260,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
       setBulkPurgeConfirmText('');
       setActiveVaultTG(null);
       setPurgeConfirmTarget(null);
-      await Promise.all([loadTgs(true), onDataMutated?.()]);
+      await Promise.all([loadTgs(true), onDataMutated?.(['tgs', 'counts'])]);
     } catch (err: unknown) {
       setBulkPurgeError(
         formatUserErrorMessage(err, 'Failed to permanently delete all Teacher Guardian accounts.')
@@ -819,7 +850,7 @@ export const TGsManagementView: React.FC<TGsManagementViewProps> = ({
         hodName={hodName}
         lockedRole="TG"
         onImportComplete={() => {
-          void Promise.all([loadTgs(true), onDataMutated?.()]);
+          void Promise.all([loadTgs(true), onDataMutated?.(['tgs', 'counts'])]);
         }}
       />
     </div>

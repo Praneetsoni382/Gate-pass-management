@@ -39,7 +39,8 @@ describe('Photo Optimization, LRU Cache, Deduplication & Resumable Migration', (
     mockGetDoc.mockReset();
   });
 
-  it('bounds the in-memory photo cache at 60 entries and evicts the least recently used entry', () => {
+  it('bounds the in-memory photo cache at 120 entries and evicts the least recently used entry', () => {
+    expect(MAX_PHOTO_CACHE_ENTRIES).toBe(120);
     for (let i = 0; i < MAX_PHOTO_CACHE_ENTRIES; i++) {
       seedPhotoCache(`pv_stu_${i}`, SAMPLE_JPEG);
     }
@@ -48,12 +49,13 @@ describe('Photo Optimization, LRU Cache, Deduplication & Resumable Migration', (
     // Access entry 0 so entry 1 becomes least-recently-used
     expect(getCachedPhotoUrl('pv_stu_0')).toBe(SAMPLE_JPEG);
 
-    // Inserting entry 60 should evict pv_stu_1 while keeping pv_stu_0
-    seedPhotoCache('pv_stu_60', SAMPLE_JPEG);
+    // Inserting one entry past capacity should evict pv_stu_1 while keeping pv_stu_0
+    const overflowKey = `pv_stu_${MAX_PHOTO_CACHE_ENTRIES}`;
+    seedPhotoCache(overflowKey, SAMPLE_JPEG);
     expect(getPhotoCacheSize()).toBe(MAX_PHOTO_CACHE_ENTRIES);
     expect(getCachedPhotoUrl('pv_stu_0')).toBe(SAMPLE_JPEG);
     expect(getCachedPhotoUrl('pv_stu_1')).toBeUndefined();
-    expect(getCachedPhotoUrl('pv_stu_60')).toBe(SAMPLE_JPEG);
+    expect(getCachedPhotoUrl(overflowKey)).toBe(SAMPLE_JPEG);
   });
 
   it('deduplicates concurrent Firestore photo reads for the same photoVersionId and caches result', async () => {
