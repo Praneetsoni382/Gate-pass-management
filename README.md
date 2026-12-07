@@ -33,9 +33,9 @@ Designed to replace manual paper gate passes with a transparent, digital approva
 ## 🛠️ Technology Stack
 
 - **Frontend:** React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons, Zod, ExcelJS.
-- **Backend:** Firebase Cloud Functions (Node.js/TypeScript) with Firebase Admin SDK.
+- **Backend:** Node.js Express server (`server.ts`) with Firebase Admin SDK and Vercel/Node API routes.
 - **Database:** Cloud Firestore.
-- **Storage:** Firebase Cloud Storage (private bucket).
+- **Storage:** Firebase Cloud Storage.
 - **Authentication:** Firebase Authentication with Custom Claims (`HOD`, `TG`, `STUDENT`).
 - **Testing & Emulation:** Firebase Emulator Suite, Vitest.
 
@@ -44,7 +44,7 @@ Designed to replace manual paper gate passes with a transparent, digital approva
 ## 📁 Repository Structure
 
 ```
-Gate_pass/
+Gate-pass-management/
 ├── .firebaserc                     # Active Firebase project configuration
 ├── firebase.json                   # Hosting, Firestore, Storage & Emulator config
 ├── firestore.rules                 # Strict least-privilege Firestore security rules
@@ -62,33 +62,40 @@ Gate_pass/
 │   ├── App.tsx                     # Foundational shell & visual pass view
 │   ├── main.tsx
 │   └── index.css                   # Tailwind styles + A4 print CSS
-├── functions/                      # Trusted Cloud Functions source
-│   ├── package.json
-│   ├── tsconfig.json
-│   └── src/index.ts
+├── server.ts                       # Express & Vite development server
+├── api/                            # Serverless / backend API routes
 └── Digital_Gate_Pass_Project_Blueprint/ # Master reference specifications
 ```
 
 ---
 
-## 💻 Local Development Setup
+## 💻 Local Development & Deployment
 
-1. **Install dependencies:**
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/Praneetsoni382/Gate-pass-management.git
+   cd Gate-pass-management
+   ```
+
+2. **Install dependencies:**
    ```bash
    npm install
    ```
 
-2. **Configure environment:**
-   Copy `.env.example` to `.env` and verify your Firebase project credentials.
-   - Set `VITE_FIREBASE_RECAPTCHA_SITE_KEY` to your Google reCAPTCHA v3 site key if enabling Firebase App Check enforcement in production (`src/firebase.ts` activates `ReCaptchaV3Provider` automatically when this key is present).
+3. **Configure environment:**
+   Copy `.env.example` to `.env` and fill in your Firebase and mailer/push credentials.
+   ```bash
+   cp .env.example .env
+   ```
 
-3. **Start development server:**
+4. **Start development server:**
    ```bash
    npm run dev
    ```
 
-4. **Run Firebase Emulators (Optional):**
+5. **Build for production:**
    ```bash
-   firebase emulators:start
+   npm run build
    ```
+
 
