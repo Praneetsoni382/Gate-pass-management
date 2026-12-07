@@ -135,8 +135,15 @@ export function getAdminServices(): AdminResolution {
   const credsPath = (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
 
   const hasSplitCredentials = Boolean(splitClientEmail && splitPrivateKeyRaw);
+  const hasRuntimeAdc = Boolean(
+    process.env.K_SERVICE ||
+      process.env.GOOGLE_RUNTIME ||
+      process.env.CNB_STACK_ID ||
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      process.env.GCLOUD_PROJECT
+  );
 
-  if (!serviceAccountRaw && !hasSplitCredentials && !credsPath) {
+  if (!serviceAccountRaw && !hasSplitCredentials && !credsPath && !hasRuntimeAdc) {
     return {
       ok: false,
       code: 'MISSING_ADMIN_CREDENTIALS',
@@ -181,7 +188,7 @@ export function getAdminServices(): AdminResolution {
           },
           'gatepass-backend'
         );
-      } else {
+      } else if (credsPath) {
         const resolvedPath = path.resolve(process.cwd(), credsPath);
         if (fs.existsSync(resolvedPath)) {
           const parsedFile = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
@@ -204,6 +211,14 @@ export function getAdminServices(): AdminResolution {
             'gatepass-backend'
           );
         }
+      } else {
+        cachedAdminApp = initializeApp(
+          {
+            credential: applicationDefault(),
+            projectId: appletConfig.projectId,
+          },
+          'gatepass-backend'
+        );
       }
     }
 
@@ -260,7 +275,8 @@ export type SharedRateLimitScope =
   | 'PUSH_DISPATCH'
   | 'HOD_EMAIL_CHANGE'
   | 'HOD_FORGOT_PASSWORD'
-  | 'GUARD_PASSWORD_RESET';
+  | 'GUARD_PASSWORD_RESET'
+  | 'TG_REJECT';
 
 export interface AuthoritativeHodRecord {
   uid: string;

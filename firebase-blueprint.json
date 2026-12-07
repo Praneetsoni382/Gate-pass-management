@@ -687,6 +687,9 @@
           "minLength": 32,
           "maxLength": 32,
           "pattern": "^[a-f0-9]{32}$"
+        },
+        "hodOverride": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -734,7 +737,8 @@
             "PUSH_DISPATCH",
             "HOD_EMAIL_CHANGE",
             "HOD_FORGOT_PASSWORD",
-            "GUARD_PASSWORD_RESET"
+            "GUARD_PASSWORD_RESET",
+            "TG_REJECT"
           ]
         },
         "count": {

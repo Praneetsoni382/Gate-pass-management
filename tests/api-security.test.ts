@@ -78,6 +78,7 @@ describe('API Security Regression Suite (Express App Boundaries)', () => {
       { method: 'POST', path: '/api/recovery/purge-auth-user', body: { targetUid: 'stu_1', expectedRole: 'STUDENT' } },
       { method: 'POST', path: '/api/recovery/purge-batch-auth-users', body: { batchId: 'batch_2025_29', studentUids: ['stu_1'] } },
       { method: 'POST', path: '/api/recovery/provision-roster-chunk', body: { role: 'TG', rows: [] } },
+      { method: 'POST', path: '/api/requests/tg-reject', body: { requestId: 'GP2026-AAAA1111' } },
     ];
 
     for (const ep of protectedEndpoints) {
@@ -287,6 +288,56 @@ describe('API Security Regression Suite (Express App Boundaries)', () => {
         callerStatus: 'ACTIVE',
         isAuthoritativeHod: false,
         reqData: { ...reqPendingTg, status: 'APPROVED_ACTIVE', tgDecision: 'APPROVED', hodDecision: 'APPROVED' },
+      }).allowed
+    ).toBe(false);
+
+    // Authoritative HOD CAN dispatch HOD_APPROVED when hodOverride === true (without tgDecision)
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'HOD_APPROVED',
+        callerUid: 'real_hod',
+        callerRole: 'HOD',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: true,
+        reqData: {
+          ...reqPendingTg,
+          status: 'APPROVED_ACTIVE',
+          hodDecision: 'APPROVED',
+          hodOverride: true,
+        },
+      }).allowed
+    ).toBe(true);
+
+    // Non-override APPROVED_ACTIVE without tgDecision === 'APPROVED' is rejected
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'HOD_APPROVED',
+        callerUid: 'real_hod',
+        callerRole: 'HOD',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: true,
+        reqData: {
+          ...reqPendingTg,
+          status: 'APPROVED_ACTIVE',
+          hodDecision: 'APPROVED',
+        },
+      }).allowed
+    ).toBe(false);
+
+    // Override does NOT unlock TG_APPROVED
+    expect(
+      validateDispatchRequestEligibility({
+        eventType: 'TG_APPROVED',
+        callerUid: 'tg_assigned',
+        callerRole: 'TG',
+        callerStatus: 'ACTIVE',
+        isAuthoritativeHod: false,
+        reqData: {
+          ...reqPendingTg,
+          status: 'APPROVED_ACTIVE',
+          hodDecision: 'APPROVED',
+          hodOverride: true,
+        },
       }).allowed
     ).toBe(false);
 

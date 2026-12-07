@@ -426,7 +426,8 @@ service cloud.firestore {
         && isOptionalTimestamp(data, 'hodDecidedAt')
         && isOptionalString(data, 'hodRejectionReason', 0, 250)
         && isOptionalTimestamp(data, 'passActivatedAt')
-        && (!('qrNonce' in data) || (data.qrNonce is string && data.qrNonce.matches('^[a-f0-9]{32}$')));
+        && (!('qrNonce' in data) || (data.qrNonce is string && data.qrNonce.matches('^[a-f0-9]{32}$')))
+        && isOptionalBool(data, 'hodOverride');
     }
 
     function isValidAppNotification(data) {
@@ -947,6 +948,16 @@ service cloud.firestore {
             existing().studentUid,
             existing().tgUid
           )
+        ) ||
+        (
+          // Assigned TG may atomically clear lock when purging an unresolved PENDING_TG request
+          isCompletedTG()
+          && existing().tgUid == request.auth.uid
+          && existing().status == 'PENDING_TG'
+          && exists(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId))
+          && get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.status == 'PENDING_TG'
+          && get(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId)).data.tgUid == request.auth.uid
+          && !existsAfter(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId))
         )
       );
     }
@@ -1061,6 +1072,37 @@ service cloud.firestore {
               )
             )
           ) ||
+          // Action: HOD Override Activate (TG absent: PENDING_TG -> APPROVED_ACTIVE)
+          (
+            isHOD()
+            && existing().status == 'PENDING_TG'
+            && incoming().status == 'APPROVED_ACTIVE'
+            && incoming().hodUid == request.auth.uid
+            && incoming().hodDecision == 'APPROVED'
+            && incoming().hodDecidedAt == request.time
+            && incoming().passActivatedAt == request.time
+            && incoming().hodOverride == true
+            && !('qrNonce' in existing())
+            && ('qrNonce' in incoming())
+            && incoming().qrNonce is string
+            && incoming().qrNonce.matches('^[a-f0-9]{32}$')
+            && !('tgDecision' in existing())
+            && !('tgDecision' in incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'hodUid', 'hodName', 'hodDecision',
+              'hodDecidedAt', 'passActivatedAt', 'qrNonce', 'hodOverride', 'updatedAt'
+            ])
+            && (
+              !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+              get(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data.activeRequestId != requestId ||
+              lockAfterMatches(
+                getAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data,
+                'APPROVED_ACTIVE',
+                requestId,
+                existing().tgUid
+              )
+            )
+          ) ||
           // Action: Expire Pass (Server-enforced 30m check: request.time >= passActivatedAt + 30m)
           (
             existing().status == 'APPROVED_ACTIVE'
@@ -1081,7 +1123,19 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isHOD() && isValidId(requestId);
+      allow delete: if isValidId(requestId) && (
+        isHOD() ||
+        (
+          isCompletedTG()
+          && existing().tgUid == request.auth.uid
+          && existing().status == 'PENDING_TG'
+          && (
+            !exists(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)) ||
+            get(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid)).data.activeRequestId != requestId ||
+            !existsAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid))
+          )
+        )
+      );
     }
 
     match /recoveryRateLimits/{limitId} {

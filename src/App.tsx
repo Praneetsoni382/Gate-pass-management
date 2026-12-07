@@ -1001,11 +1001,35 @@ export default function App() {
 
   const mergedRequests = useMemo(() => {
     if (extraHistoryRequests.length === 0) return requests;
+    const liveIds = new Set(requests.map((r) => r.id));
+    const liveCap =
+      currentUser?.role === 'STUDENT' ? 10 : currentUser?.role === 'TG' ? 30 : 25;
+    const isLiveServerSnapshot =
+      syncMeta?.lastSyncedAt !== null && !syncMeta?.fromCache && !syncMeta?.isOffline;
+    const minLiveCreatedAt =
+      requests.length > 0 ? requests[requests.length - 1].createdAt : 0;
+
     const map = new Map<string, GatePassRequest>();
-    for (const r of extraHistoryRequests) map.set(r.id, r);
+    for (const r of extraHistoryRequests) {
+      const coveredByLiveWindow =
+        isLiveServerSnapshot &&
+        (currentUser?.role === 'STUDENT' || currentUser?.role === 'TG') &&
+        (requests.length < liveCap || r.createdAt >= minLiveCreatedAt);
+      if (coveredByLiveWindow && !liveIds.has(r.id)) {
+        continue;
+      }
+      map.set(r.id, r);
+    }
     for (const r of requests) map.set(r.id, r);
     return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-  }, [requests, extraHistoryRequests]);
+  }, [
+    requests,
+    extraHistoryRequests,
+    currentUser?.role,
+    syncMeta?.lastSyncedAt,
+    syncMeta?.fromCache,
+    syncMeta?.isOffline,
+  ]);
 
   // ── Continuous Audible Pending Alert Engine (Reuses existing Firestore snapshots) ──
   useEffect(() => {
@@ -1432,6 +1456,42 @@ export default function App() {
     }
   };
 
+  const handleHodOverrideActivate = async (req: GatePassRequest) => {
+    if (!currentUser) return;
+    setActionError(null);
+    setBusyId(req.id);
+    try {
+      await passService.hodOverrideActivate(
+        req.id,
+        req.studentUid,
+        currentUser.uid,
+        currentUser.displayName
+      );
+    } catch (err: unknown) {
+      setActionError(formatUserErrorMessage(err, 'Failed to activate gate pass via override.'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTgReject = async (req: GatePassRequest) => {
+    if (!currentUser) return;
+    setActionError(null);
+    setBusyId(req.id);
+    try {
+      await passService.tgReject(req.id, req.studentUid);
+      setExtraHistoryRequests((prev) =>
+        prev.some((item) => item.id === req.id)
+          ? prev.filter((item) => item.id !== req.id)
+          : prev
+      );
+    } catch (err: unknown) {
+      setActionError(formatUserErrorMessage(err, 'Failed to reject gate pass request.'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   // ── Derived Request Selectors (must run unconditionally before early returns) ──
   const currentUid = currentUser?.uid || '';
   const studentRequests = useMemo(
@@ -1756,6 +1816,7 @@ export default function App() {
           allRequests={mergedRequests}
           busyId={busyId}
           onInspectPass={setInspectPassTarget}
+          onHodOverrideActivate={handleHodOverrideActivate}
           batches={batches}
           tgs={tgs}
           hasMoreHistory={hasMoreHistory}
@@ -1806,6 +1867,7 @@ export default function App() {
           busyId={busyId}
           highlightedRequestId={highlightedRequestId}
           onTgApprove={handleTgApprove}
+          onTgReject={handleTgReject}
           hasMoreHistory={hasMoreHistory}
           loadingMoreHistory={loadingMoreHistory}
           onLoadMoreHistory={handleLoadMoreHistory}
@@ -1930,9 +1992,16 @@ export default function App() {
                   <span className="text-[11px] font-extrabold uppercase text-slate-400">
                     Current Status
                   </span>
-                  <span className="font-extrabold text-[#0b235a]">
-                    {getHodRequestDisplayStatus(inspectPassTarget, serverNowMs).label}
-                  </span>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <span className="font-extrabold text-[#0b235a]">
+                      {getHodRequestDisplayStatus(inspectPassTarget, serverNowMs).label}
+                    </span>
+                    {inspectPassTarget.hodOverride === true && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-extrabold">
+                        HOD override (TG absent)
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div>
                   <span className="text-[10px] font-bold uppercase text-slate-400 block">
@@ -1952,6 +2021,10 @@ export default function App() {
                     {inspectPassTarget.tgDecidedAt ? (
                       <span className="font-mono text-emerald-700 font-semibold">
                         Approved • {formatIST(inspectPassTarget.tgDecidedAt)}
+                      </span>
+                    ) : inspectPassTarget.hodOverride === true ? (
+                      <span className="text-amber-800 font-semibold">
+                        TG Absent • Bypassed by HOD
                       </span>
                     ) : (
                       <span className="text-amber-700 font-semibold">Pending TG Review</span>

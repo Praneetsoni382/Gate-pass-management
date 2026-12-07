@@ -698,6 +698,11 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                                 >
                                   {effectiveStatusLabel}
                                 </span>
+                                {req.hodOverride === true && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-900 text-[10px] sm:text-[11px] font-extrabold">
+                                    HOD override (TG absent)
+                                  </span>
+                                )}
                               </div>
                               <p className="text-xs sm:text-sm text-slate-800 font-bold">
                                 {req.reason}
@@ -724,12 +729,16 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
                                 </div>
                                 <div
                                   className={`p-2 rounded-xl text-center ${
-                                    tgDone
+                                    req.hodOverride === true && !req.tgDecidedAt
+                                      ? 'bg-amber-50 text-amber-900'
+                                      : tgDone
                                       ? 'bg-emerald-50 text-emerald-800'
                                       : 'bg-amber-50 text-amber-800'
                                   }`}
                                 >
-                                  2. TG {tgDone ? 'Approved' : 'Pending'}
+                                  {req.hodOverride === true && !req.tgDecidedAt
+                                    ? '2. TG Absent (Override)'
+                                    : `2. TG ${tgDone ? 'Approved' : 'Pending'}`}
                                 </div>
                                 <div
                                   className={`p-2 rounded-xl text-center ${
@@ -746,6 +755,11 @@ export const StudentDashboardShell: React.FC<StudentDashboardShellProps> = ({
 
                               <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-xs font-semibold text-slate-600 tabular-nums">
                                 <span>TG: {req.tgName}</span>
+                                {req.hodOverride === true && !req.tgDecidedAt && (
+                                  <span className="text-amber-800 font-bold">
+                                    HOD override (TG absent)
+                                  </span>
+                                )}
                                 {req.tgDecidedAt && (
                                   <span>TG Decision: {formatIST(req.tgDecidedAt)}</span>
                                 )}

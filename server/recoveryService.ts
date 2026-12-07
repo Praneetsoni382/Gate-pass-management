@@ -21,6 +21,7 @@ import {
 } from './adminFirebase.js';
 import type { SharedRateLimitScope } from './adminFirebase.js';
 import { createPushRouter, purgeUserNotificationRecords } from './pushService.js';
+import { createRequestsRouter } from './requestsService.js';
 
 export { FIXED_HOD_EMAIL, loadAppletConfig };
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
@@ -3306,6 +3307,7 @@ export function createApiApp(): express.Express {
 
   app.use('/api/recovery', createRecoveryRouter());
   app.use('/api/push', createPushRouter());
+  app.use('/api/requests', createRequestsRouter());
 
   // Final Express error handler — guarantees every route error returns structured JSON
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {

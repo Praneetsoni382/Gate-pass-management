@@ -384,9 +384,10 @@ describe('5. Permanent Removal of Rejection Workflow & Lock Preservation', () =>
     );
   });
 
-  it('removes tgReject/hodReject service methods and all Reject UI controls in src/', () => {
+  it('keeps client-side REJECTED_* status writes removed while routing tgReject through the server purge endpoint', () => {
     const passServiceText = fs.readFileSync(path.join(rootDir, 'src/services/passService.ts'), 'utf8');
-    expect(passServiceText).not.toContain('async tgReject(');
+    expect(passServiceText).toContain('async tgReject(');
+    expect(passServiceText).toContain('/api/requests/tg-reject');
     expect(passServiceText).not.toContain('async hodReject(');
     expect(passServiceText).not.toContain('REJECTED_TG');
     expect(passServiceText).not.toContain('REJECTED_HOD');
@@ -395,6 +396,12 @@ describe('5. Permanent Removal of Rejection Workflow & Lock Preservation', () =>
     expect(appText).not.toContain('openRejectModal');
     expect(appText).not.toContain('submitRejectModal');
     expect(appText).not.toContain('Reject Gate Pass');
+
+    const tgShellText = fs.readFileSync(
+      path.join(rootDir, 'src/components/tg/TgDashboardShell.tsx'),
+      'utf8'
+    );
+    expect(tgShellText).not.toContain('tgRejectionReason');
   });
 });
 
@@ -512,7 +519,7 @@ describe('8. Firebase Email Link Verification, Immutable Profiles & Institutiona
       /match \/users\/\{uid\}[\s\S]*allow delete: if isHOD\(\)[\s\S]*uid != request\.auth\.uid[\s\S]*existing\(\)\.role in \['TG', 'STUDENT'\]/
     );
     expect(rulesText).toMatch(
-      /match \/gatePassRequests\/\{requestId\}[\s\S]*allow delete: if isHOD\(\) && isValidId\(requestId\);/
+      /match \/gatePassRequests\/\{requestId\}[\s\S]*allow delete: if isValidId\(requestId\) && \([\s\S]*isHOD\(\) \|\|/
     );
     expect(rulesText).toMatch(
       /match \/recoveryRateLimits\/\{limitId\}[\s\S]*allow read, write: if false;/
@@ -1409,5 +1416,60 @@ describe('15. Guard Role, QR Nonce Integrity & Gate Scan Security Contracts', ()
     expect(blueprint.firestore['/gateScans/{scanId}']).toBeUndefined();
   });
 });
+
+describe('16. HOD Override Activate (TG Absent) Rules & Schema Contract', () => {
+  it('permits optional hodOverride boolean in isValidGatePassRequestUpdate and adds the strict HOD override branch', () => {
+    expect(rulesText).toContain("isOptionalBool(data, 'hodOverride')");
+    expect(rulesText).toContain('// Action: HOD Override Activate (TG absent: PENDING_TG -> APPROVED_ACTIVE)');
+
+    const gatePassBlock = rulesText.match(/match \/gatePassRequests\/\{requestId\}[\s\S]*?\n    \}/)?.[0] || '';
+    const overrideIdx = gatePassBlock.indexOf('// Action: HOD Override Activate');
+    const expireIdx = gatePassBlock.indexOf('// Action: Expire Pass');
+    expect(overrideIdx).toBeGreaterThan(-1);
+    expect(expireIdx).toBeGreaterThan(overrideIdx);
+
+    const overrideBranch = gatePassBlock.slice(overrideIdx, expireIdx);
+    expect(overrideBranch).toContain('isHOD()');
+    expect(overrideBranch).toContain("existing().status == 'PENDING_TG'");
+    expect(overrideBranch).toContain("incoming().status == 'APPROVED_ACTIVE'");
+    expect(overrideBranch).toContain('incoming().hodUid == request.auth.uid');
+    expect(overrideBranch).toContain("incoming().hodDecision == 'APPROVED'");
+    expect(overrideBranch).toContain('incoming().hodDecidedAt == request.time');
+    expect(overrideBranch).toContain('incoming().passActivatedAt == request.time');
+    expect(overrideBranch).toContain('incoming().hodOverride == true');
+    expect(overrideBranch).toContain("!('qrNonce' in existing())");
+    expect(overrideBranch).toContain("incoming().qrNonce.matches('^[a-f0-9]{32}$')");
+    expect(overrideBranch).toContain("!('tgDecision' in existing())");
+    expect(overrideBranch).toContain("!('tgDecision' in incoming())");
+    expect(overrideBranch).toContain("'hodOverride'");
+    expect(overrideBranch).toContain("'APPROVED_ACTIVE'");
+
+    // studentRequestLocks update rule already permits HOD transitioning PENDING_TG -> APPROVED_ACTIVE
+    const lockBlock = rulesText.match(/match \/studentRequestLocks\/\{uid\}[\s\S]*?\n    \}/)?.[0] || '';
+    expect(lockBlock).toContain("existing().status in ['PENDING_TG', 'PENDING_HOD', 'APPROVED_ACTIVE']");
+    expect(lockBlock).toContain("incoming().status == 'APPROVED_ACTIVE'");
+  });
+});
+
+describe('17. Atomic TG Reject Purge Rules Contract', () => {
+  it('allows assigned completed TG to atomically delete only PENDING_TG requests together with the matching studentRequestLock', () => {
+    const lockBlock = rulesText.match(/match \/studentRequestLocks\/\{uid\}[\s\S]*?\n    \}/)?.[0] || '';
+    const gatePassBlock = rulesText.match(/match \/gatePassRequests\/\{requestId\}[\s\S]*?\n    \}/)?.[0] || '';
+
+    const lockDeleteBlock = lockBlock.match(/allow delete:[\s\S]*?;/)?.[0] || '';
+    expect(lockDeleteBlock).toContain('isCompletedTG()');
+    expect(lockDeleteBlock).toContain('existing().tgUid == request.auth.uid');
+    expect(lockDeleteBlock).toContain("existing().status == 'PENDING_TG'");
+    expect(lockDeleteBlock).toContain('!existsAfter(/databases/$(database)/documents/gatePassRequests/$(existing().activeRequestId))');
+
+    const gatePassDeleteBlock = gatePassBlock.match(/allow delete:[\s\S]*?;/)?.[0] || '';
+    expect(gatePassDeleteBlock).toContain('isHOD()');
+    expect(gatePassDeleteBlock).toContain('isCompletedTG()');
+    expect(gatePassDeleteBlock).toContain('existing().tgUid == request.auth.uid');
+    expect(gatePassDeleteBlock).toContain("existing().status == 'PENDING_TG'");
+    expect(gatePassDeleteBlock).toContain('!existsAfter(/databases/$(database)/documents/studentRequestLocks/$(existing().studentUid))');
+  });
+});
+
 
 

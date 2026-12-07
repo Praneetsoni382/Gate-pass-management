@@ -1028,5 +1028,135 @@ describe.skipIf(!hasEmulator)(
       await assertFails(getDoc(doc(hodDb, 'gatePassAuditEvents', 'audit_hod_1')));
       await assertFails(getDocs(query(collection(hodDb, 'gatePassAuditEvents'), limit(10))));
     });
+
+    it('34. Enforces HOD Override Activate (PENDING_TG -> APPROVED_ACTIVE) rules and blocks unauthorized overrides', async () => {
+      const stu1Db = testEnv.authenticatedContext(STU1_UID, passwordClaims('aarav1111@sistec.com')).firestore();
+      const tg1Db = testEnv.authenticatedContext(TG1_UID, passwordClaims('sharma1234@tg.com')).firestore();
+      const hodDb = testEnv.authenticatedContext(HOD_UID, passwordClaims(HOD_EMAIL, true)).firestore();
+      const guardDb = testEnv.authenticatedContext(GUARD_UID, passwordClaims('gate.guard@gmail.com')).firestore();
+
+      const passId = 'GP2026-OVRD1122';
+      const validNonce = 'abcdef0123456789abcdef0123456789';
+
+      await assertSucceeds(
+        runTransaction(stu1Db, async (tx) => {
+          tx.set(doc(stu1Db, 'gatePassRequests', passId), {
+            id: passId,
+            gatePassNo: passId,
+            studentUid: STU1_UID,
+            studentName: 'Aarav Patel',
+            studentLoginId: 'aarav1111@sistec.com',
+            branch: 'CSE',
+            academicBatch: '2025-29',
+            parentContact: '9876543211',
+            photoUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+            reason: 'Urgent family appointment',
+            status: 'PENDING_TG',
+            tgUid: TG1_UID,
+            tgName: 'Prof. Sharma',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(stu1Db, 'studentRequestLocks', STU1_UID), {
+            studentUid: STU1_UID,
+            activeRequestId: passId,
+            status: 'PENDING_TG',
+            tgUid: TG1_UID,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // TG, Student, and Guard cannot perform HOD override activate
+      for (const actorDb of [tg1Db, stu1Db, guardDb]) {
+        await assertFails(
+          runTransaction(actorDb, async (tx) => {
+            tx.update(doc(actorDb, 'gatePassRequests', passId), {
+              status: 'APPROVED_ACTIVE',
+              hodUid: HOD_UID,
+              hodName: 'Dr. HOD Admin',
+              hodDecision: 'APPROVED',
+              hodDecidedAt: serverTimestamp(),
+              passActivatedAt: serverTimestamp(),
+              qrNonce: validNonce,
+              hodOverride: true,
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(doc(actorDb, 'studentRequestLocks', STU1_UID), {
+              status: 'APPROVED_ACTIVE',
+              passActivatedAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          })
+        );
+      }
+
+      // HOD cannot activate PENDING_TG without hodOverride: true
+      await assertFails(
+        runTransaction(hodDb, async (tx) => {
+          tx.update(doc(hodDb, 'gatePassRequests', passId), {
+            status: 'APPROVED_ACTIVE',
+            hodUid: HOD_UID,
+            hodName: 'Dr. HOD Admin',
+            hodDecision: 'APPROVED',
+            hodDecidedAt: serverTimestamp(),
+            passActivatedAt: serverTimestamp(),
+            qrNonce: validNonce,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(hodDb, 'studentRequestLocks', STU1_UID), {
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // HOD cannot set tgDecision during override activate
+      await assertFails(
+        runTransaction(hodDb, async (tx) => {
+          tx.update(doc(hodDb, 'gatePassRequests', passId), {
+            status: 'APPROVED_ACTIVE',
+            tgDecision: 'APPROVED',
+            hodUid: HOD_UID,
+            hodName: 'Dr. HOD Admin',
+            hodDecision: 'APPROVED',
+            hodDecidedAt: serverTimestamp(),
+            passActivatedAt: serverTimestamp(),
+            qrNonce: validNonce,
+            hodOverride: true,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(hodDb, 'studentRequestLocks', STU1_UID), {
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // HOD override activate succeeds atomically with valid payload and matching lock
+      await assertSucceeds(
+        runTransaction(hodDb, async (tx) => {
+          tx.update(doc(hodDb, 'gatePassRequests', passId), {
+            status: 'APPROVED_ACTIVE',
+            hodUid: HOD_UID,
+            hodName: 'Dr. HOD Admin',
+            hodDecision: 'APPROVED',
+            hodDecidedAt: serverTimestamp(),
+            passActivatedAt: serverTimestamp(),
+            qrNonce: validNonce,
+            hodOverride: true,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(hodDb, 'studentRequestLocks', STU1_UID), {
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+    });
   }
 );

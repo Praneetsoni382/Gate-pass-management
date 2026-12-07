@@ -142,18 +142,33 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({
 
           {/* Approval Badges */}
           <div className="grid grid-cols-2 gap-3">
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between">
-              <div>
-                <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <Users className="w-4 h-4 text-blue-600" />
-                  <span>TG Approved</span>
+            {pass.hodOverride === true && !pass.tgDecidedAt ? (
+              <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-amber-700" />
+                    <span>TG Absent</span>
+                  </div>
+                  <div className="mt-1 inline-flex items-center px-2 py-0.5 rounded-md border border-amber-300 bg-amber-100/80 text-amber-900 text-[10px] font-extrabold">
+                    HOD override (TG absent)
+                  </div>
                 </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  {formatIST(pass.tgDecidedAt)}
-                </div>
+                <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0" />
               </div>
-              <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
-            </div>
+            ) : (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-blue-600" />
+                    <span>TG Approved</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {formatIST(pass.tgDecidedAt)}
+                  </div>
+                </div>
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+              </div>
+            )}
 
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between">
               <div>
@@ -225,10 +240,17 @@ export const DigitalGatePassView: React.FC<DigitalGatePassViewProps> = ({
                 <span className="text-slate-400">Request Submitted:</span>
                 <span className="font-medium text-slate-700">{formatIST(pass.createdAt)}</span>
               </div>
-              <div className="flex justify-between sm:justify-start gap-2">
-                <span className="text-slate-400">TG Approved:</span>
-                <span className="font-medium text-slate-700">{formatIST(pass.tgDecidedAt)}</span>
-              </div>
+              {pass.hodOverride === true && !pass.tgDecidedAt ? (
+                <div className="flex justify-between sm:justify-start gap-2">
+                  <span className="text-slate-400">Approval Route:</span>
+                  <span className="font-semibold text-amber-800">HOD override (TG absent)</span>
+                </div>
+              ) : (
+                <div className="flex justify-between sm:justify-start gap-2">
+                  <span className="text-slate-400">TG Approved:</span>
+                  <span className="font-medium text-slate-700">{formatIST(pass.tgDecidedAt)}</span>
+                </div>
+              )}
               <div className="flex justify-between sm:justify-start gap-2">
                 <span className="text-slate-400">HOD Approved:</span>
                 <span className="font-medium text-slate-700">{formatIST(pass.hodDecidedAt)}</span>

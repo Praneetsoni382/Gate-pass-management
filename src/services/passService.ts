@@ -19,6 +19,7 @@ import {
   DocumentReference,
 } from 'firebase/firestore';
 import {
+  auth,
   db,
   OperationType,
   handleFirestoreError,
@@ -249,6 +250,7 @@ function mapRequestDoc(data: Record<string, unknown>, id: string): GatePassReque
     passActivatedAt,
     expiresAt,
     qrNonce: typeof data.qrNonce === 'string' ? data.qrNonce : undefined,
+    hodOverride: typeof data.hodOverride === 'boolean' ? data.hodOverride : undefined,
   };
 }
 
@@ -1020,6 +1022,190 @@ export const passService = {
       entityId: requestId,
     });
     dispatchNotificationReliably(requestId, 'HOD_APPROVED');
+  },
+
+  async hodOverrideActivate(
+    requestId: string,
+    studentUid: string,
+    hodUid: string,
+    hodName: string
+  ): Promise<void> {
+    const reqRef = doc(db, REQUESTS_COL, requestId);
+    const lockRef = doc(db, LOCKS_COL, studentUid);
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const [reqSnap, lockSnap] = await Promise.all([tx.get(reqRef), tx.get(lockRef)]);
+
+        if (!reqSnap.exists() || reqSnap.data()?.status !== 'PENDING_TG') {
+          throw new RequestRejectedError('This request is no longer waiting for TG review.');
+        }
+
+        const cleanHodName = (hodName || '').trim().slice(0, 100) || 'Dr. Vivek Sharma (HOD)';
+        const qrNonce = generateQrNonce();
+        const now = serverTimestamp();
+        tx.update(reqRef, {
+          status: 'APPROVED_ACTIVE',
+          hodUid,
+          hodName: cleanHodName,
+          hodDecision: 'APPROVED',
+          hodDecidedAt: now,
+          passActivatedAt: now,
+          qrNonce,
+          hodOverride: true,
+          updatedAt: now,
+        });
+
+        if (lockSnap.exists() && lockSnap.data()?.activeRequestId === requestId) {
+          tx.update(lockRef, {
+            status: 'APPROVED_ACTIVE',
+            passActivatedAt: now,
+            updatedAt: now,
+          });
+        }
+      });
+
+      const refreshed = await getDoc(reqRef).catch(() => null);
+      if (refreshed?.exists()) {
+        const activatedMs = timestampToMillis(refreshed.data()?.passActivatedAt);
+        if (activatedMs > 0) {
+          recordServerClockSample(activatedMs);
+        }
+      }
+    } catch (error) {
+      if (error instanceof RequestRejectedError) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.UPDATE, `${REQUESTS_COL}/${requestId}`);
+    }
+
+    quotaDiagnosticsService.recordWriteInitiated('hodOverrideActivate', 2);
+    void cacheInvalidationService.invalidate('requests', {
+      uid: studentUid,
+      entityId: requestId,
+    });
+    dispatchNotificationReliably(requestId, 'HOD_APPROVED');
+  },
+
+  async tgReject(requestId: string, studentUid?: string): Promise<void> {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new RequestRejectedError('Please sign in again to reject this request.');
+    }
+
+    let idToken = '';
+    try {
+      idToken = await currentUser.getIdToken();
+    } catch {
+      throw new RequestRejectedError('Unable to verify your session. Please sign in again.');
+    }
+
+    let shouldFallbackToClientTx = false;
+    let resolvedStudentUid = (studentUid || '').trim();
+
+    try {
+      const response = await fetch('/api/requests/tg-reject', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ requestId }),
+      });
+
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        code?: string;
+        error?: string;
+        message?: string;
+      } | null;
+      const isJsonObject = Boolean(payload && typeof payload === 'object');
+
+      if (response.ok && payload?.ok === true) {
+        void cacheInvalidationService.invalidate('requests', {
+          uid: resolvedStudentUid || currentUser.uid,
+          entityId: requestId,
+        });
+        return;
+      }
+
+      const fallbackServerCodes = new Set([
+        'MISSING_ADMIN_CREDENTIALS',
+        'ADMIN_INIT_FAILED',
+        'FIRESTORE_PERMISSION_DENIED',
+      ]);
+
+      const isUnreachableHtmlOrGateway =
+        !isJsonObject ||
+        (response.status === 404 && !payload?.code) ||
+        response.status === 405 ||
+        response.status === 502 ||
+        response.status === 504 ||
+        (response.status === 503 &&
+          (!payload?.code || fallbackServerCodes.has(payload.code)));
+
+      if (isUnreachableHtmlOrGateway) {
+        shouldFallbackToClientTx = true;
+      } else {
+        throw new RequestRejectedError(
+          payload?.error || payload?.message || 'Failed to reject gate pass request.'
+        );
+      }
+    } catch (err) {
+      if (err instanceof RequestRejectedError) {
+        throw err;
+      }
+      shouldFallbackToClientTx = true;
+    }
+
+    if (!shouldFallbackToClientTx) {
+      return;
+    }
+
+    // Fallback: atomic client-side Firestore purge (enforced by firestore.rules when /api is unreachable on mobile/static hosts)
+    const reqRef = doc(db, REQUESTS_COL, requestId);
+    try {
+      await runTransaction(db, async (tx) => {
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists()) {
+          throw new RequestRejectedError('Gate pass request not found.');
+        }
+
+        const reqData = reqSnap.data();
+        if (String(reqData?.tgUid || '') !== currentUser.uid) {
+          throw new RequestRejectedError('You are not the assigned Teacher Guardian for this request.');
+        }
+        if (reqData?.status !== 'PENDING_TG') {
+          throw new RequestRejectedError('This request is no longer pending TG review.');
+        }
+
+        const lockStudentUid = resolvedStudentUid || String(reqData?.studentUid || '').trim();
+        resolvedStudentUid = lockStudentUid;
+        const lockRef = lockStudentUid ? doc(db, LOCKS_COL, lockStudentUid) : null;
+        const lockSnap = lockRef ? await tx.get(lockRef) : null;
+
+        tx.delete(reqRef);
+        if (
+          lockRef &&
+          lockSnap &&
+          lockSnap.exists() &&
+          String(lockSnap.data()?.activeRequestId || '') === requestId
+        ) {
+          tx.delete(lockRef);
+        }
+      });
+    } catch (error) {
+      if (error instanceof RequestRejectedError) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.DELETE, `${REQUESTS_COL}/${requestId}`);
+    }
+
+    quotaDiagnosticsService.recordWriteInitiated('tgReject', 2);
+    void cacheInvalidationService.invalidate('requests', {
+      uid: resolvedStudentUid || currentUser.uid,
+      entityId: requestId,
+    });
   },
 
   async expirePass(

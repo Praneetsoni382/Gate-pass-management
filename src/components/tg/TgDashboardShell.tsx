@@ -56,6 +56,7 @@ interface TgDashboardShellProps {
   busyId: string | null;
   highlightedRequestId: string | null;
   onTgApprove: (req: GatePassRequest) => void;
+  onTgReject?: (req: GatePassRequest) => Promise<void> | void;
   hasMoreHistory?: boolean;
   loadingMoreHistory?: boolean;
   onLoadMoreHistory?: () => void;
@@ -95,6 +96,7 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
   busyId,
   highlightedRequestId,
   onTgApprove,
+  onTgReject,
   hasMoreHistory = false,
   loadingMoreHistory = false,
   onLoadMoreHistory,
@@ -116,6 +118,9 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
     DEFAULT_TG_HISTORY_FILTERS
   );
   const [inspectPassTarget, setInspectPassTarget] = useState<GatePassRequest | null>(
+    null
+  );
+  const [rejectConfirmTarget, setRejectConfirmTarget] = useState<GatePassRequest | null>(
     null
   );
 
@@ -523,19 +528,27 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-2.5">
+                        <div className="grid grid-cols-3 gap-2">
                           <button
                             type="button"
                             onClick={() => setInspectPassTarget(req)}
-                            className="py-2.5 px-3 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-xs font-extrabold transition-colors"
+                            className="py-2.5 px-2.5 border border-slate-300 bg-white hover:bg-slate-50 text-[#0b235a] rounded-xl text-xs font-extrabold transition-colors"
                           >
                             Inspect
                           </button>
                           <button
                             type="button"
                             disabled={busyId === req.id}
+                            onClick={() => setRejectConfirmTarget(req)}
+                            className="py-2.5 px-2.5 border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-xs font-extrabold transition-colors disabled:opacity-50"
+                          >
+                            Reject
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === req.id}
                             onClick={() => onTgApprove(req)}
-                            className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all disabled:opacity-50"
+                            className="py-2.5 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all disabled:opacity-50"
                           >
                             {busyId === req.id ? 'Processing…' : 'Approve to HOD'}
                           </button>
@@ -877,6 +890,11 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                                 <span className="block text-[11px] text-slate-500 mt-0.5">
                                   {meta.detail}
                                 </span>
+                                {req.hodOverride === true && (
+                                  <span className="mt-1 block w-fit px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-extrabold">
+                                    HOD override (TG absent)
+                                  </span>
+                                )}
                               </td>
                               <td className="px-4 py-3.5 text-right whitespace-nowrap">
                                 <button
@@ -1104,18 +1122,32 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                   </div>
                   <div>
                     <span className="text-slate-400 block">Approval Status</span>
-                    <span className="font-bold text-[#0b235a]">
-                      {getTgRequestDisplayStatus(inspectPassTarget).detail}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                      <span className="font-bold text-[#0b235a]">
+                        {getTgRequestDisplayStatus(inspectPassTarget).detail}
+                      </span>
+                      {inspectPassTarget.hodOverride === true && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-extrabold">
+                          HOD override (TG absent)
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  {inspectPassTarget.tgDecidedAt && (
+                  {inspectPassTarget.tgDecidedAt ? (
                     <div>
                       <span className="text-slate-400 block">TG Approved On</span>
                       <span className="font-mono font-semibold text-emerald-700">
                         {formatIST(inspectPassTarget.tgDecidedAt)}
                       </span>
                     </div>
-                  )}
+                  ) : inspectPassTarget.hodOverride === true ? (
+                    <div>
+                      <span className="text-slate-400 block">TG Review</span>
+                      <span className="font-semibold text-amber-800">
+                        TG Absent • Bypassed by HOD
+                      </span>
+                    </div>
+                  ) : null}
                   {inspectPassTarget.hodDecidedAt && (
                     <div>
                       <span className="text-slate-400 block">HOD Approved On</span>
@@ -1136,19 +1168,119 @@ export const TgDashboardShell: React.FC<TgDashboardShellProps> = ({
                   Close
                 </button>
                 {inspectPassTarget.status === 'PENDING_TG' && (
-                  <button
-                    type="button"
-                    disabled={busyId === inspectPassTarget.id}
-                    onClick={async () => {
-                      const target = inspectPassTarget;
-                      onTgApprove(target);
-                      setInspectPassTarget(null);
-                    }}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold disabled:opacity-50"
-                  >
-                    {busyId === inspectPassTarget.id ? 'Processing…' : 'Approve to HOD'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyId === inspectPassTarget.id}
+                      onClick={() => {
+                        const target = inspectPassTarget;
+                        setInspectPassTarget(null);
+                        setRejectConfirmTarget(target);
+                      }}
+                      className="px-4 py-2 border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-xs font-extrabold disabled:opacity-50"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === inspectPassTarget.id}
+                      onClick={async () => {
+                        const target = inspectPassTarget;
+                        onTgApprove(target);
+                        setInspectPassTarget(null);
+                      }}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold disabled:opacity-50"
+                    >
+                      {busyId === inspectPassTarget.id ? 'Processing…' : 'Approve to HOD'}
+                    </button>
+                  </>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TG IN-PAGE REJECT CONFIRMATION MODAL (FULL PURGE, NO REASON FIELD) */}
+      {rejectConfirmTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 no-print">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="tg-reject-confirm-title"
+            className="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200"
+          >
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+                <div>
+                  <h3 id="tg-reject-confirm-title" className="font-bold text-sm sm:text-base">
+                    Reject Gate Pass Request
+                  </h3>
+                  <p className="text-xs text-yellow-400 font-mono">
+                    {rejectConfirmTarget.gatePassNo}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyId === rejectConfirmTarget.id}
+                onClick={() => setRejectConfirmTarget(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs sm:text-sm">
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 font-semibold leading-relaxed">
+                Reject and delete this request? The student can create a new request. This cannot be undone.
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Student</span>
+                  <span className="font-extrabold text-[#0b235a]">
+                    {rejectConfirmTarget.studentName}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Branch / Batch</span>
+                  <span className="font-bold text-slate-800">
+                    {rejectConfirmTarget.branch} • {rejectConfirmTarget.academicBatch}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Reason</span>
+                  <span className="font-semibold text-slate-800 text-right truncate max-w-[220px]">
+                    {rejectConfirmTarget.reason}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={busyId === rejectConfirmTarget.id}
+                  onClick={() => setRejectConfirmTarget(null)}
+                  className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-extrabold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId === rejectConfirmTarget.id}
+                  onClick={async () => {
+                    const target = rejectConfirmTarget;
+                    await onTgReject?.(target);
+                    setRejectConfirmTarget(null);
+                  }}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all disabled:opacity-50"
+                >
+                  {busyId === rejectConfirmTarget.id
+                    ? 'Rejecting…'
+                    : 'Confirm Reject'}
+                </button>
               </div>
             </div>
           </div>

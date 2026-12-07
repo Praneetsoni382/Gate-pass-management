@@ -68,6 +68,7 @@ interface HodDashboardShellProps {
   allRequests: GatePassRequest[];
   busyId: string | null;
   onInspectPass: (req: GatePassRequest) => void;
+  onHodOverrideActivate?: (req: GatePassRequest) => Promise<void> | void;
   batches: AcademicBatch[];
   tgs: TGProfile[];
   hasMoreHistory?: boolean;
@@ -103,7 +104,9 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   pendingHodRequests,
   pendingTgRequests,
   allRequests,
+  busyId,
   onInspectPass,
+  onHodOverrideActivate,
   batches,
   tgs,
   hasMoreHistory = false,
@@ -120,6 +123,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
   const [pendingSearchQuery, setPendingSearchQuery] = useState('');
   const [pendingPageSize, setPendingPageSize] = useState(25);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [overrideConfirmTarget, setOverrideConfirmTarget] = useState<GatePassRequest | null>(null);
 
   const filteredPendingHodRequests = useMemo(
     () => filterPendingHodRequests(pendingHodRequests, pendingSearchQuery),
@@ -800,6 +804,7 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
                               <th className="px-5 py-3.5">Purpose</th>
                               <th className="px-5 py-3.5">Status</th>
                               <th className="px-5 py-3.5">Requested On (IST)</th>
+                              <th className="px-5 py-3.5 text-right">Action</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 font-semibold text-slate-700">
@@ -827,6 +832,21 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
                                   </td>
                                   <td className="px-5 py-3.5 font-mono text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
                                     {formatIST(req.createdAt)}
+                                  </td>
+                                  <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      disabled={busyId === req.id}
+                                      onClick={() => setOverrideConfirmTarget(req)}
+                                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all disabled:opacity-50"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      <span>
+                                        {busyId === req.id
+                                          ? 'Activating…'
+                                          : 'Activate Pass (TG absent)'}
+                                      </span>
+                                    </button>
                                   </td>
                                 </tr>
                               ))}
@@ -894,6 +914,91 @@ export const HodDashboardShell: React.FC<HodDashboardShellProps> = ({
           void onRefreshHodData?.(['batches', 'tgs', 'counts', 'staleHods'])
         }
       />
+
+      {overrideConfirmTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="hod-override-confirm-title"
+            className="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200"
+          >
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                <div>
+                  <h3 id="hod-override-confirm-title" className="font-bold text-sm sm:text-base">
+                    Activate Pass (TG absent)
+                  </h3>
+                  <p className="text-xs text-yellow-400 font-mono">
+                    {overrideConfirmTarget.gatePassNo}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyId === overrideConfirmTarget.id}
+                onClick={() => setOverrideConfirmTarget(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs sm:text-sm">
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 font-semibold leading-relaxed">
+                The assigned TG has not approved this request. Activating will create a 30-minute pass directly.
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Student</span>
+                  <span className="font-extrabold text-[#0b235a]">
+                    {overrideConfirmTarget.studentName}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Assigned TG</span>
+                  <span className="font-bold text-slate-800">
+                    {overrideConfirmTarget.tgName}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Purpose</span>
+                  <span className="font-semibold text-slate-800 text-right truncate max-w-[220px]">
+                    {overrideConfirmTarget.reason}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={busyId === overrideConfirmTarget.id}
+                  onClick={() => setOverrideConfirmTarget(null)}
+                  className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-extrabold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId === overrideConfirmTarget.id}
+                  onClick={async () => {
+                    const target = overrideConfirmTarget;
+                    await onHodOverrideActivate?.(target);
+                    setOverrideConfirmTarget(null);
+                  }}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all disabled:opacity-50"
+                >
+                  {busyId === overrideConfirmTarget.id
+                    ? 'Activating Pass…'
+                    : 'Confirm & Activate (30m)'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

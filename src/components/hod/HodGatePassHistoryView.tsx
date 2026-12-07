@@ -376,6 +376,11 @@ export const HodGatePassHistoryView: React.FC<HodGatePassHistoryViewProps> = ({
                           >
                             {statusMeta.label}
                           </span>
+                          {req.hodOverride === true && (
+                            <span className="mt-1 block w-fit px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-extrabold">
+                              HOD override (TG absent)
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-3.5 text-right whitespace-nowrap">
                           <button

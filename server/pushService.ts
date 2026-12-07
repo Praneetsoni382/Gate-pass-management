@@ -119,6 +119,7 @@ export interface GatePassSnapshotData {
   hodUid?: string;
   hodName?: string;
   hodDecision?: string;
+  hodOverride?: boolean;
 }
 
 export interface DispatchCopyResult {
@@ -237,7 +238,7 @@ export function validateDispatchRequestEligibility(params: {
     if (
       reqData.status !== 'APPROVED_ACTIVE' ||
       reqData.hodDecision !== 'APPROVED' ||
-      reqData.tgDecision !== 'APPROVED'
+      (reqData.tgDecision !== 'APPROVED' && reqData.hodOverride !== true)
     ) {
       return {
         allowed: false,
@@ -1054,6 +1055,7 @@ export function createPushRouter(): Router {
         hodUid: typeof raw.hodUid === 'string' ? raw.hodUid : undefined,
         hodName: typeof raw.hodName === 'string' ? raw.hodName : undefined,
         hodDecision: typeof raw.hodDecision === 'string' ? raw.hodDecision : undefined,
+        hodOverride: typeof raw.hodOverride === 'boolean' ? raw.hodOverride : undefined,
       };
 
       const eligibility = validateDispatchRequestEligibility({

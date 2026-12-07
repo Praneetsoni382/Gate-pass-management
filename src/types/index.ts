@@ -144,6 +144,7 @@ export interface GatePassRequest {
   expiresAt?: number;
   passActivatedAt?: number;
   qrNonce?: string;
+  hodOverride?: boolean;
 }
 
 export type GateScanResult = 'VERIFIED' | 'REJECTED';
